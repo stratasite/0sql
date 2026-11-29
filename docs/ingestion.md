@@ -43,8 +43,9 @@ The warehouse stores nothing. A query source is the one thing that
 reads it, and it only reads.
 
 **Datasets are small.** A snapshot and an output are capped in rows and
-bytes, so that the server's own engine never holds more than it was
-sized for. A source or a node that would pass the cap fails, saying so.
+in bytes of Parquet on disk, so that the server's own engine never holds
+more than it was sized for; the engine's own memory limit and the bound
+on what a query hands back hold what they come to in memory. A source or a node that would pass the cap fails, saying so.
 
 ## Who may use it
 
@@ -454,8 +455,8 @@ any case, and anything else as null. `switch(x, 'NY', 'New York',
 equals, then the default, if one is given; `ifs(amount > 100, 'big',
 amount > 10, 'mid', 'small')` the result of the first true condition. A
 `retype_column` stays strict. It does not reuse `calc(...)` from the query
-shorthand, which carries raw SQL. DuckDB is opened in memory, and data prep writes every snapshot and
-output itself. The engine reads a job's input files in place, with its
+shorthand, which carries raw SQL. DuckDB is opened in memory, and data
+prep writes every snapshot and output itself. The engine reads a job's input files in place, with its
 own Parquet reader, as the session opens: one statement of data prep's
 per input, its path bound as a parameter, before any step or formula
 is compiled into the session. Then external access goes off and the
@@ -754,7 +755,8 @@ dataset at a time, and one job takes a snapshot of a source at a time; a
 second upload is told it is busy, and a second run's pull waits its turn
 (two minutes at most) rather than lose what it pulled. The caps are
 `ZSQL_DATASET_MAX_ROWS` (a million) and `ZSQL_DATASET_MAX_BYTES`
-(256 MB).
+(256 MB of the Parquet file kept, which is zstd-compressed: a few times
+that in memory).
 
 What bounds a job, beyond the caps:
 

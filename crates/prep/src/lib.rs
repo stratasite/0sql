@@ -852,6 +852,10 @@ impl Prep {
                 &staging.join("blend.json"),
                 &BlendKept { org: scope.org.clone(), project: scope.project.clone(), datasets: datasets.clone() },
             )?;
+            // One kept by an older build, in rows this one does not read.
+            if kept.exists() {
+                store::remove(&kept)?;
+            }
             std::fs::rename(&staging, &kept).map_err(|e| Error::io(&kept, e))
         })();
         if let Err(e) = keep {

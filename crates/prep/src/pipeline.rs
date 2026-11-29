@@ -492,6 +492,9 @@ fn run_node(
     match &p.plan {
         Plan::Load { table, chain } => {
             let l = loaded.ok_or_else(|| Error::Internal("an input was not resolved".into()))?;
+            if let Some(e) = session.take_failed(table) {
+                return Err(e);
+            }
             if session.preloaded(table).is_none() {
                 let typed: Vec<(String, ColumnType)> = l.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
                 session.load(table, &typed, &first_rows(&l.rows, options.sample)?)?;

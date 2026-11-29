@@ -2,7 +2,8 @@
 //! itself.
 //!
 //! A session is opened for one job and dropped with it. It is opened
-//! with extensions neither installed nor loaded, a memory limit, a
+//! with no extension installed or loaded but the Parquet reader built
+//! into it, a memory limit, a
 //! thread count and a directory to spill to; external access is then
 //! turned off and its configuration locked, so nothing run in it can
 //! change any of that, before it is handed out. Past that it reads no
@@ -88,6 +89,8 @@ pub struct Session {
     /// The tables read from their files before it was sealed, and how
     /// long each took.
     preloaded: HashMap<String, Duration>,
+    /// The input that failed to load as it opened, and why.
+    failed: std::sync::Mutex<Option<(String, Error)>>,
     _spill: Spill,
 }
 
@@ -154,21 +157,37 @@ impl Engine {
     /// their own, then sealed as every session is. An input whose path
     /// the engine would read as a pattern is left for its job to load
     /// from batches: [`Session::preloaded`] says which were read.
+    ///
+    /// An input that fails to load ends the loading: the session is
+    /// sealed and handed out all the same, and the failure is the job's to
+    /// meet when it reaches that input ([`Session::take_failed`]), as it
+    /// would have met it loading the input itself.
     pub fn session_loading(&self, deadline: Instant, inputs: &[Preload<'_>]) -> Result<Session> {
         let mut s = self.open(deadline)?;
         for i in inputs {
-            let Some(path) = in_place(i.path)? else { continue };
             if s.preloaded.contains_key(&i.table) {
-                continue;
+                return Err(Error::Internal(format!("the input table {} was given twice", i.table)));
             }
+            let path = match in_place(i.path) {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                Err(e) => {
+                    s.failed = std::sync::Mutex::new(Some((i.table.clone(), e)));
+                    break;
+                }
+            };
             let t0 = Instant::now();
             let defs: Vec<String> = i.columns.iter().map(|(n, t)| format!("{} {}", ident(n), t.sql())).collect();
             let limit = i.limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
-            s.ran(|| {
+            let loaded = s.ran(|| {
                 s.conn.execute_batch(&format!("CREATE TABLE {} ({})", ident(&i.table), defs.join(", ")))?;
                 s.conn.prepare(&format!("INSERT INTO {} SELECT * FROM read_parquet(?, hive_partitioning = false, union_by_name = false, filename = false){limit}", ident(&i.table)))?.execute([path])?;
                 Ok(())
-            })?;
+            });
+            if let Err(e) = loaded {
+                s.failed = std::sync::Mutex::new(Some((i.table.clone(), e)));
+                break;
+            }
             s.preloaded.insert(i.table.clone(), t0.elapsed());
         }
         s.seal()?;
@@ -210,7 +229,15 @@ impl Engine {
             expired.store(BY_STOP, Ordering::SeqCst);
         }
         let watch = Watch { expired, limit: self.limits.job, done: Some(done), thread: Some(thread) };
-        Ok(Session { watch, conn, bound: self.bound, deadline, preloaded: HashMap::new(), _spill: spill })
+        Ok(Session {
+            watch,
+            conn,
+            bound: self.bound,
+            deadline,
+            preloaded: HashMap::new(),
+            failed: std::sync::Mutex::new(None),
+            _spill: spill,
+        })
     }
 
     /// The engine's own version, for lineage.
@@ -239,11 +266,21 @@ impl Session {
     /// again, and the session comes back sealed, with nothing more to run.
     fn seal(&mut self) -> Result<()> {
         const SEAL: &str = "SET enable_external_access = false; SET lock_configuration = true";
-        match self.conn.execute_batch(SEAL) {
-            Err(_) if self.expired() => self.conn.execute_batch(SEAL)?,
-            r => r?,
+        let sealed = match self.conn.execute_batch(SEAL) {
+            Err(_) if self.expired() => self.conn.execute_batch(SEAL),
+            r => r,
+        };
+        sealed.map_err(|e| if self.expired() { self.stopped() } else { e.into() })
+    }
+
+    /// Why `table` failed to load as the session opened, once: the job
+    /// meets the failure where it would have loaded the table.
+    pub fn take_failed(&self, table: &str) -> Option<Error> {
+        let mut failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failed.as_ref().is_some_and(|(t, _)| t == table) {
+            return failed.take().map(|(_, e)| e);
         }
-        Ok(())
+        None
     }
 
     /// Whether `table` was read from its file as the session opened, and
@@ -473,6 +510,16 @@ pub(crate) mod tests {
             assert!(s.execute(&sql).is_err(), "{sql} ran");
         }
         assert_eq!(crate::store::read_rows(&file).unwrap().num_rows(), 5000, "the file is as it was");
+        // An input that does not load is the job's to meet there, once;
+        // the session comes back sealed all the same.
+        let wrong = vec![("a".to_string(), ColumnType::Integer)];
+        let bad = [Preload { table: "bad".into(), columns: wrong, path: &file, limit: None }, input("after", &file, None)];
+        let s = e.session_loading(Instant::now() + JOB_LIMIT, &bad).unwrap();
+        assert!(s.preloaded("bad").is_none() && s.preloaded("after").is_none(), "loading stops at the failure");
+        assert!(s.take_failed("bad").is_some() && s.take_failed("bad").is_none());
+        assert!(s.execute(&format!("SELECT * FROM read_parquet('{path}')")).is_err(), "sealed");
+        let twice = [input("t", &file, None), input("t", &file, Some(1))];
+        assert!(matches!(e.session_loading(Instant::now() + JOB_LIMIT, &twice), Err(Error::Internal(_))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
