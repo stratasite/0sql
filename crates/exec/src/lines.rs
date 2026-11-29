@@ -86,13 +86,19 @@ fn arrow(what: &str) -> impl Fn(arrow_schema::ArrowError) -> Error + '_ {
 
 // ---------------------------------------------------------------- writing
 
-/// Rows being written into a directory, a member at a time.
+/// Rows being written into a directory, a member at a time. A member's
+/// rows are turned into JSON and compressed on the shared pool while
+/// the next ones arrive; the members are put in the file in order.
 pub(crate) struct LineWriter {
     dir: PathBuf,
     file: std::io::BufWriter<std::fs::File>,
     schema: SchemaRef,
-    member: GzEncoder<Vec<u8>>,
-    in_member: u64,
+    /// The rows of the member being gathered: slices of the batches as
+    /// they came, nothing copied.
+    pending: Vec<RecordBatch>,
+    pending_rows: u64,
+    /// Members handed to the pool, oldest first, each with its rows.
+    in_flight: std::collections::VecDeque<(u64, std::sync::mpsc::Receiver<Result<Vec<u8>>>)>,
     offset: u64,
     rows: u64,
     members: Vec<Member>,
@@ -106,8 +112,9 @@ impl LineWriter {
             dir: dir.to_path_buf(),
             file: std::io::BufWriter::with_capacity(256 * 1024, file),
             schema: schema.clone(),
-            member: new_member(),
-            in_member: 0,
+            pending: Vec::new(),
+            pending_rows: 0,
+            in_flight: std::collections::VecDeque::new(),
             offset: 0,
             rows: 0,
             members: Vec::new(),
@@ -115,34 +122,64 @@ impl LineWriter {
     }
 
     pub(crate) fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        crate::json::each_line(batch, |line| {
-            if let Err(e) = self.member.write_all(line) {
-                return Err(Error::Io(rows_file(&self.dir).display().to_string(), e));
+        let n = batch.num_rows() as u64;
+        let mut at = 0;
+        while at < n {
+            let take = (MEMBER_ROWS - self.pending_rows).min(n - at);
+            self.pending.push(batch.slice(at as usize, take as usize));
+            self.pending_rows += take;
+            self.rows += take;
+            at += take;
+            if self.pending_rows == MEMBER_ROWS {
+                self.hand_off()?;
             }
-            self.in_member += 1;
-            self.rows += 1;
-            if self.in_member == MEMBER_ROWS {
-                self.close_member()?;
-            }
-            Ok(())
-        })
-    }
-
-    fn close_member(&mut self) -> Result<()> {
-        let path = rows_file(&self.dir);
-        let full = std::mem::replace(&mut self.member, new_member());
-        let bytes = full.finish().map_err(io(&path))?;
-        self.file.write_all(&bytes).map_err(io(&path))?;
-        self.members.push(Member { offset: self.offset, len: bytes.len() as u64, rows: self.in_member });
-        self.offset += bytes.len() as u64;
-        self.in_member = 0;
+        }
         Ok(())
     }
 
-    /// The last member, then the layout beside the rows.
+    /// The gathered rows to the pool as a member. Members that are done
+    /// at the front are put in the file; with too many in flight, this
+    /// waits for the oldest.
+    fn hand_off(&mut self) -> Result<()> {
+        let slices = std::mem::take(&mut self.pending);
+        let rows = std::mem::replace(&mut self.pending_rows, 0);
+        let named = rows_file(&self.dir).display().to_string();
+        self.in_flight.push_back((rows, pool::run(move || pack_member(&slices, &named))));
+        while let Some((_, front)) = self.in_flight.front() {
+            match front.try_recv() {
+                Ok(made) => self.put_front(Some(made))?,
+                Err(std::sync::mpsc::TryRecvError::Empty) if self.in_flight.len() >= pool::in_flight_max() => self.put_front(None)?,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.put_front(None)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The oldest member in flight into the file: `made` when it was
+    /// already taken, else waited for.
+    fn put_front(&mut self, made: Option<Result<Vec<u8>>>) -> Result<()> {
+        let path = rows_file(&self.dir);
+        let Some((rows, rx)) = self.in_flight.pop_front() else { return Ok(()) };
+        let made = match made {
+            Some(made) => made,
+            None => rx.recv().unwrap_or_else(|_| Err(Error::Io(path.display().to_string(), std::io::Error::other("a worker stopped")))),
+        };
+        let bytes = made?;
+        self.file.write_all(&bytes).map_err(io(&path))?;
+        self.members.push(Member { offset: self.offset, len: bytes.len() as u64, rows });
+        self.offset += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// The last member, every member in the file, then the layout
+    /// beside the rows.
     pub(crate) fn finish(mut self) -> Result<Layout> {
-        if self.in_member > 0 {
-            self.close_member()?;
+        if self.pending_rows > 0 {
+            self.hand_off()?;
+        }
+        while !self.in_flight.is_empty() {
+            self.put_front(None)?;
         }
         let path = rows_file(&self.dir);
         self.file.flush().map_err(io(&path))?;
@@ -150,6 +187,80 @@ impl LineWriter {
         let at = layout_file(&self.dir);
         std::fs::write(&at, serde_json::to_vec(&layout)?).map_err(io(&at))?;
         Ok(layout)
+    }
+}
+
+/// A member's rows as their JSON lines, gzipped.
+fn pack_member(slices: &[RecordBatch], named: &str) -> Result<Vec<u8>> {
+    let mut member = new_member();
+    for slice in slices {
+        crate::json::each_line(slice, |line| member.write_all(line).map_err(|e| Error::Io(named.to_string(), e)))?;
+    }
+    member.finish().map_err(|e| Error::Io(named.to_string(), e))
+}
+
+/// The threads every write packs its members on: one set for the
+/// process, a thread a core, so writes that run at once share the cores
+/// and do not each take all of them.
+mod pool {
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    struct Pool {
+        jobs: Option<mpsc::Sender<Job>>,
+        threads: usize,
+    }
+
+    fn pool() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let wanted = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let (tx, rx) = mpsc::channel::<Job>();
+            let rx = Arc::new(Mutex::new(rx));
+            let mut threads = 0;
+            for i in 0..wanted {
+                let rx = rx.clone();
+                let started = std::thread::Builder::new().name(format!("zsql-rows-{i}")).spawn(move || loop {
+                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    match job {
+                        // A job that panics loses its member, which its
+                        // writer is told; the thread goes on.
+                        Ok(job) => drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))),
+                        Err(_) => return,
+                    }
+                });
+                if started.is_ok() {
+                    threads += 1;
+                }
+            }
+            Pool { jobs: (threads > 0).then_some(tx), threads }
+        })
+    }
+
+    /// Members a write may have in flight: two a thread keeps every
+    /// thread busy and holds little.
+    pub(super) fn in_flight_max() -> usize {
+        pool().threads.max(1) * 2
+    }
+
+    /// `work` on the pool, its result on the receiver; done here, at
+    /// once, when there is no pool to do it.
+    pub(super) fn run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let job: Job = Box::new(move || {
+            let _ = tx.send(work());
+        });
+        match &pool().jobs {
+            Some(jobs) => {
+                if let Err(mpsc::SendError(job)) = jobs.send(job) {
+                    job();
+                }
+            }
+            None => job(),
+        }
+        rx
     }
 }
 
@@ -706,6 +817,34 @@ mod tests {
         assert_eq!(back.to_text().unwrap().rows, rows.to_text().unwrap().rows);
         assert_eq!(lines.page_batches(999, 3).unwrap().to_text().unwrap().rows, rows.to_text().unwrap().rows[999..1002]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Members packed on the pool land in order, however many are in
+    /// flight and however many writes share the pool at once.
+    #[test]
+    fn members_packed_at_once_land_in_order() {
+        let writes: Vec<_> = (0..3)
+            .map(|w| {
+                std::thread::spawn(move || {
+                    let d = dir(&format!("order-{w}"));
+                    let n = 60_000 + w * 123;
+                    let rows = numbered(n);
+                    let layout = write(&d, &rows);
+                    assert_eq!(layout.members.len() as i64, (n + 999) / 1000, "more members than are ever in flight at once");
+                    let mut at = 0;
+                    for m in &layout.members {
+                        assert_eq!(m.offset, at, "end to end, in order");
+                        at += m.len;
+                    }
+                    let back = Lines::open(&d).unwrap().batches().unwrap();
+                    assert_eq!(back.to_text().unwrap().rows, rows.to_text().unwrap().rows);
+                    let _ = std::fs::remove_dir_all(&d);
+                })
+            })
+            .collect();
+        for w in writes {
+            w.join().unwrap();
+        }
     }
 
     /// CSV, plain and gzipped, is the header and every row, quoted where

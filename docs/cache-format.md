@@ -112,12 +112,16 @@ to each thread at a time. Plain, without gzip: 0.71 s, 1.95 s and 0.20 s.
 
 ## What it costs
 
-- **Writes are about twelve times slower:** 3.1 s per million rows
-  against 0.25 s. They are paid once, when a run finishes, and next to
-  a warehouse returning a million rows they are small. Two ways to
-  bring them down, neither in this change: compress members on worker
-  threads as they fill, and answer the first page before the write
-  ends.
+- **Writes cost more than Arrow's did.** On one thread they were 3.1 s
+  per million rows against 0.25 s. So a member is turned into JSON and
+  compressed on a pool of worker threads, one for the process and a
+  thread a core, while the next rows arrive. The writer hands a
+  member's rows over as slices of the batches, nothing copied, keeps
+  two members a thread in flight at most, and puts finished members in
+  the file in order. End to end on TPC-DS at scale 1, 2,880,404 rows
+  from DuckDB: a cold run took 2.74 s with one thread and 0.93 s with
+  the pool, on twelve threads. DuckDB alone answers the statement in
+  about 0.26 s.
 - **Typed readers pay a parse**, as in decision 7.
 - **Lists and structs lose their types** to typed readers. A BigQuery
   result read through ADBC with a `List` column goes back to prep as
@@ -140,7 +144,12 @@ would have to say, column by column, which it is.
 
 ## Phases
 
-1. This change: the store, the layout, the object store, the readers,
-   the JSON splice, NDJSON, CSV, Arrow removed. Covered by `bin/ci`.
-2. Later, when measured to matter: parallel member compression on
-   write, and the first page sent before the write ends.
+1. The store, the layout, the object store, the readers, the JSON
+   splice, NDJSON, CSV, Arrow removed. Covered by `bin/ci`.
+2. Members packed on a pool of worker threads as they fill. Done; see
+   "What it costs".
+3. Not planned: answering the first page before the write ends. It
+   helps one page, not a whole result or an export, and it needs a
+   result that is partly written to be one that every reader, attached
+   request and node understands. Worth it only if a slow warehouse,
+   not the write, is what makes a first page late.
