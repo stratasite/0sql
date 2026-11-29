@@ -1,4 +1,5 @@
-//! Cache format benchmark: today's Arrow IPC store against chunked,
+//! Cache format benchmark: the Arrow IPC store ("today" below, the store
+//! before `docs/cache-format.md`) against chunked,
 //! gzipped JSON lines kept as the bytes a response sends.
 //!
 //!   cargo run --release -p zsql-exec --example cache_bench [rows...]
@@ -78,9 +79,7 @@ fn generate(rows: usize) -> Batches {
         cols.push(Arc::new(Int64Array::from_iter_values((0..n).map(|_| rng.below(10_000) as i64))));
         cols.push(Arc::new(Int64Array::from_iter_values((0..n).map(|_| rng.below(2_000) as i64))));
         cols.push(Arc::new(
-            Decimal128Array::from_iter_values((0..n).map(|_| rng.below(100_000_000) as i128))
-                .with_precision_and_scale(18, 2)
-                .unwrap(),
+            Decimal128Array::from_iter_values((0..n).map(|_| rng.below(100_000_000) as i128)).with_precision_and_scale(18, 2).unwrap(),
         ));
         cols.push(Arc::new(Float64Array::from_iter((0..n).map(|_| {
             if rng.below(20) == 0 {
@@ -156,7 +155,7 @@ fn write_jsonl(path: &Path, rows: &Batches, chunk: u64, level: u32) -> Vec<Chunk
 /// Today: the page as the server's JSON rows array, uncompressed (the
 /// server has no response compression), and gzip 1 for comparison.
 fn hit_today(path: &Path, offset: u64, limit: u64, gzip: bool) -> usize {
-    let page = zsql_exec::page(path, offset, limit).unwrap();
+    let page = ipc_page(path, offset, limit);
     let rows = zsql_exec::json::rows(&page).unwrap();
     let body = serde_json::to_vec(&Value::Array(rows)).unwrap();
     if gzip {
@@ -166,6 +165,30 @@ fn hit_today(path: &Path, offset: u64, limit: u64, gzip: bool) -> usize {
     } else {
         body.len()
     }
+}
+
+/// The page the Arrow store read, as it read it: every batch before
+/// the page decoded and skipped.
+fn ipc_page(path: &Path, offset: u64, limit: u64) -> Batches {
+    let file = std::fs::File::open(path).unwrap();
+    let mut reader = arrow_ipc::reader::FileReader::try_new(std::io::BufReader::new(file), None).unwrap();
+    let schema = reader.schema();
+    let (mut skip, mut left) = (offset, limit);
+    let mut batches = Vec::new();
+    while left > 0 {
+        let Some(batch) = reader.next() else { break };
+        let batch = batch.unwrap();
+        let rows = batch.num_rows() as u64;
+        if skip >= rows {
+            skip -= rows;
+            continue;
+        }
+        let take = (rows - skip).min(left);
+        batches.push(batch.slice(skip as usize, take as usize));
+        left -= take;
+        skip = 0;
+    }
+    Batches { schema, batches }
 }
 
 fn read_member(file: &mut std::fs::File, c: &Chunk) -> Vec<u8> {
@@ -423,7 +446,8 @@ fn main() {
         }
     };
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let dir: PathBuf = std::env::var_os("BENCH_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap().join("bench-data"));
+    let dir: PathBuf =
+        std::env::var_os("BENCH_DIR").map(PathBuf::from).unwrap_or_else(|| std::env::current_dir().unwrap().join("bench-data"));
     std::fs::create_dir_all(&dir).unwrap();
     println!("cache format bench: {threads} threads available, files in {}\n", dir.display());
 

@@ -124,7 +124,10 @@ driver and another way without.
 - [x] **Phase 2 — results stored as Arrow.** A stored result is
   `rows.arrow`, an Arrow IPC file, LZ4-compressed; manifest format 2
   records the transport and each column's Arrow type. Results written
-  before are still read.
+  before are still read. **Replaced** in November 2026 by
+  `docs/cache-format.md`: a result is kept as gzipped JSON lines, the
+  bytes a response sends, with its Arrow schema beside them; manifest
+  format 3; an Arrow result is a miss.
 - [x] **Phase 3 — an OAuth token as the credential.**
   `Secrets::oauth_token`, taken by Snowflake, BigQuery, Databricks,
   Trino and SQL Server; `takes_oauth_token(adapter)` says which. Whoever

@@ -88,7 +88,7 @@ fn a_result_goes_to_the_store_and_another_node_reads_it_from_there() {
     let made = ran(&a, cluster.submit("SELECT id, name FROM t ORDER BY id", &["t"], 3600));
     assert_eq!(made.status, Status::Succeeded, "{made:?}");
     let key = made.object_store_path.clone().expect("it says where it is in the store");
-    assert!(key.ends_with(&format!("cache/{}/rows.arrow", made.id)), "under cache/, by its id: {key}");
+    assert!(key.ends_with(&format!("cache/{}/rows.jsonl.gz", made.id)), "under cache/, by its id: {key}");
     assert!(cluster.in_store(&made).exists());
 
     // The other node finds it, though it holds none of its rows, and
@@ -175,7 +175,7 @@ fn a_full_disk_evicts_copies_when_there_is_a_store_and_refuses_when_there_is_not
     let first = ran(&a, cluster.submit("SELECT id FROM t WHERE id < 100", &["t"], 3600));
     let second = ran(&a, cluster.submit("SELECT id FROM t WHERE id < 200", &["t"], 3600));
     assert_eq!((first.status, second.status), (Status::Succeeded, Status::Succeeded));
-    let local = |r: &Record| cluster.root.join("node-a").join("r-").join(&r.id).join("rows.arrow");
+    let local = |r: &Record| cluster.root.join("node-a").join("r-").join(&r.id).join("rows.jsonl.gz");
     assert!(!local(&first).exists() && local(&second).exists(), "the older copy went to make room for the newer");
     assert_eq!(zsql_exec::page(&a.rows(&first).unwrap(), 0, 1_000).unwrap().num_rows(), 100, "and comes back from the store");
 
@@ -211,7 +211,7 @@ fn an_option_the_store_does_not_have_is_refused_by_name() {
         ],
     )
     .unwrap();
-    assert_eq!(s3.key_of("r-1"), "prefix/cache/r-1/rows.arrow", "under the store's own prefix, then cache/");
+    assert_eq!(s3.key_of("r-1"), "prefix/cache/r-1/rows.jsonl.gz", "under the store's own prefix, then cache/");
     assert!(Objects::open("file:///tmp/zsql-none", &[("aws_region".into(), "x".into())]).is_err(), "a directory takes no options");
     assert!(Objects::open("not a url", &[]).is_err());
 }

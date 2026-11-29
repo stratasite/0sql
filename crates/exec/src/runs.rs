@@ -10,10 +10,11 @@
 
 use crate::engine::{rfc3339, unix_now};
 use crate::error::{Error, Result};
+use crate::lines::{layout_file, rows_file, ROWS_FILE};
 use crate::objects::Objects;
 use crate::record::{Kind, Record, Status};
 use crate::registry::{Registry, RESTARTED};
-use crate::store::{rows_file, Store};
+use crate::store::Store;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -366,8 +367,8 @@ impl Runs {
         Ok(Some(record))
     }
 
-    /// Where a finished run's rows are on this node's disk, once they
-    /// are: a result another node made is fetched from the object store
+    /// The directory a finished run's rows are in on this node's disk,
+    /// once they are: a result another node made is fetched from the object store
     /// first, and later readers find it here.
     pub fn rows(&self, record: &Record) -> Result<PathBuf> {
         self.inner.rows(record)
@@ -500,12 +501,14 @@ impl Inner {
     /// Whether a stored result can be read from here: its rows are on
     /// this disk, or in a store this node can fetch them from.
     fn readable(&self, record: &Record) -> bool {
-        rows_file(&self.store.dir_of(&record.id)).exists() || (self.objects.is_some() && record.object_store_path.is_some())
+        layout_file(&self.store.dir_of(&record.id)).exists()
+            || (self.objects.is_some() && record.object_store_path.as_deref().is_some_and(|key| key.ends_with(ROWS_FILE)))
     }
 
     fn rows(&self, record: &Record) -> Result<PathBuf> {
-        let path = rows_file(&self.store.dir_of(&record.id));
-        if !path.exists() {
+        let dir = self.store.dir_of(&record.id);
+        let path = rows_file(&dir);
+        if !layout_file(&dir).exists() {
             let (Some(objects), Some(key)) = (&self.objects, &record.object_store_path) else {
                 return Err(Error::NotFound(format!(
                     "{}: its rows are on another node ({}) and there is no object store to read them from",
@@ -513,13 +516,13 @@ impl Inner {
                 )));
             };
             self.make_room()?;
-            objects.download(key, &path)?;
+            objects.download(key, &dir)?;
         }
         // Read now: the last to be read is the last to be evicted.
         if let Ok(file) = std::fs::File::open(&path) {
             let _ = file.set_modified(std::time::SystemTime::now());
         }
-        Ok(path)
+        Ok(dir)
     }
 
     /// Each result on this disk: its id, its size and when it was last read.
@@ -697,7 +700,7 @@ impl Inner {
                     // until it is there: other nodes read it from there,
                     // and whoever configured it meant it to be used.
                     if let Some(objects) = &self.objects {
-                        match objects.upload(&record.id, &rows_file(&dir)) {
+                        match objects.upload(&record.id, &dir) {
                             Ok(key) => record.object_store_path = Some(key),
                             Err(e) => {
                                 let _ = std::fs::remove_dir_all(&dir);

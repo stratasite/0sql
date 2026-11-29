@@ -145,7 +145,7 @@ fn the_records_of_runs_in_postgres() {
     let mut kept = record("r-20261124-kept", Some(&other), Status::Succeeded, "node-a", "2026-11-24T11:00:00Z");
     kept.finished_at = Some("2026-11-24T11:00:01Z".into());
     kept.expires_at = Some("2999-01-01T00:00:00Z".into());
-    kept.object_store_path = Some("cache/r-20261124-kept/rows.arrow".into());
+    kept.object_store_path = Some("cache/r-20261124-kept/rows.jsonl.gz".into());
     db.insert(&kept).unwrap();
     assert!(db.stale_objects(10).unwrap().iter().all(|r| r.id != "r-20261124-kept"), "it still answers");
     assert_eq!(db.mark_dirty(DEFAULT_ORG, Some("elsewhere"), "wh", &["sales.items".into()]).unwrap(), 0);

@@ -101,13 +101,9 @@ fn a_run_is_recorded_first_then_runs_and_its_rows_are_paged() {
     assert_eq!(zsql_exec::json::rows(&page).unwrap(), vec![serde_json::json!(["4998", null]), serde_json::json!(["4999", "row 4999"])]);
     assert_eq!(zsql_exec::json::columns(&page.schema)[0], serde_json::json!({"name": "id", "type": "string", "arrow_type": "Utf8"}));
     assert_eq!(zsql_exec::page(&runs.rows(&done).unwrap(), 9_000, 10).unwrap().num_rows(), 0, "past the end is no rows");
-    let mut seen = 0;
-    zsql_exec::each_batch(&runs.rows(&done).unwrap(), |_, batch| {
-        seen += batch.map(|b| b.num_rows()).unwrap_or(0);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(seen, 5_000);
+    let kept = zsql_exec::Lines::open(&runs.rows(&done).unwrap()).unwrap();
+    assert_eq!((kept.rows(), kept.batches().unwrap().num_rows()), (5_000, 5_000));
+    assert_eq!(kept.layout().members.len(), 5, "in members of a thousand rows");
 
     // A wait that runs out says how things stand, and an id nobody has
     // is nobody's.

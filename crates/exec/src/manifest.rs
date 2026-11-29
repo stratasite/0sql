@@ -1,11 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MANIFEST_FORMAT: u32 = 2;
-/// What this build writes.
-pub const ROWS_FORMAT: &str = "arrow";
-/// What builds before 0.7 wrote, still read.
-pub const ROWS_FORMAT_TEXT: &str = "jsonl.gz";
+pub const MANIFEST_FORMAT: u32 = 3;
+/// What this build writes and reads: JSON lines in gzip members, with
+/// their layout beside them. A result in any other format is a miss.
+pub const ROWS_FORMAT: &str = "jsonl.gz-members";
 
 /// What a stored result is: the question, where it ran, what came back.
 #[derive(Debug, Clone, Serialize, Deserialize)]

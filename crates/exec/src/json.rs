@@ -46,6 +46,27 @@ fn kind(t: &DataType) -> &'static str {
     }
 }
 
+/// Each row of a batch as one line of JSON, an array of its values in
+/// column order, a line break at its end: what `rows` gives, written
+/// out, without a value made for the row.
+pub fn each_line(batch: &RecordBatch, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let columns = column_values(batch)?;
+    let mut line = Vec::with_capacity(256);
+    for row in 0..batch.num_rows() {
+        line.clear();
+        line.push(b'[');
+        for (i, column) in columns.iter().enumerate() {
+            if i > 0 {
+                line.push(b',');
+            }
+            serde_json::to_writer(&mut line, &column[row])?;
+        }
+        line.extend_from_slice(b"]\n");
+        each(&line)?;
+    }
+    Ok(())
+}
+
 /// The rows of a page, each an array of its values in column order.
 pub fn rows(page: &Batches) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(page.num_rows());

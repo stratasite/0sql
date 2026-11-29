@@ -658,8 +658,8 @@ async fn arrived(app: &Shared, scope: &Scope, query: &Query, record: Record) -> 
     let (app, scope, query) = (app.clone(), scope.clone(), query.clone());
     blocking(move || {
         let model = app.model(&scope.org, &scope.project, &query.branch)?;
-        let path = app.runs.rows(&record).map_err(crate::exec::internal)?;
-        let rows = zsql_exec::page(&path, 0, u64::MAX).map_err(crate::exec::internal)?;
+        let dir = app.runs.rows(&record).map_err(crate::exec::internal)?;
+        let rows = zsql_exec::Lines::open(&dir).and_then(|lines| lines.batches()).map_err(crate::exec::internal)?;
         let mut roles = std::collections::BTreeMap::new();
         let mut fields = std::collections::BTreeMap::new();
         for f in rows.schema.fields() {
@@ -942,8 +942,8 @@ pub(crate) async fn blend(
     }
     let plan = zsql_prep::blend::Blend { datasets: req.datasets, joins: req.blend, outputs: split.outputs };
     blocking(move || {
-        let path = app.runs.rows(&record).map_err(crate::exec::internal)?;
-        let rows = zsql_exec::page(&path, 0, u64::MAX).map_err(crate::exec::internal)?;
+        let dir = app.runs.rows(&record).map_err(crate::exec::internal)?;
+        let rows = zsql_exec::Lines::open(&dir).and_then(|lines| lines.batches()).map_err(crate::exec::internal)?;
         let part = zsql_prep::blend::ModelPart { rows, keys: split.keys };
         // Kept by the model's run, whose cache says when it is run again.
         let b = prep.blend(&scope, &plan, &part, &record.id)?;

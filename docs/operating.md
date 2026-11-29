@@ -513,7 +513,7 @@ Everything the server keeps lives in one data directory: `--data-dir`,
 | `<org>/<project>/<branch>/` | a deployed branch: the compiled model (`snapshot.json.gz`), its tests and sampled values. `default/` is the org of a deploy that names none, and is made at startup |
 | `<org>/<project>/<branch>/secrets.json` | the secrets the branch's datasources were deployed with, in the clear, readable by the server's user alone; absent when there are none |
 | `lock` | held by the running server; its pid, address and public URL, which `zsql server status` reads |
-| `.cache/results/` | the rows of each run the server made, an Arrow file each |
+| `.cache/results/` | the rows of each run the server made: gzipped JSON lines (`rows.jsonl.gz`) and their layout (`rows.json`) each |
 | `.cache/records/` | the record of each run, when the records are not in a database |
 | `<org>/<project>/.datasets/` | the project's sources and their snapshots, datasets and their output versions, and the records of runs (`docs/ingestion.md`). Never taken for a branch; removed with the project |
 | `.cache/prep/` | where a data prep engine spills what does not fit in its memory |
