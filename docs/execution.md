@@ -211,9 +211,9 @@ role is ambient by nature and still serves both.
 
 ## The answer
 
-JSON, unless the first type the request's `Accept` names is
-`application/x-ndjson` or `text/csv`. Arrow is not served
-(`docs/cache-format.md`).
+JSON, unless the request's `Accept` prefers `application/x-ndjson` or
+`text/csv`. Arrow is not served: asked for alone, it is refused with
+406 (`docs/cache-format.md`).
 
 ```json
 {

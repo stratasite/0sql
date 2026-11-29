@@ -1410,9 +1410,24 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     assert_eq!(csv.headers["content-type"], "text/csv");
     assert_eq!(text, "Category,Revenue\nbooks,30.50\ngames,5.25\ntoys,1.00\n");
     assert_eq!(whole("text/csv", true).await.1, text);
-    // Arrow is not served: it is the JSON answer.
-    let arrow = s.send(Method::GET, &format!("/results/{id}"), &[("accept", "application/vnd.apache.arrow.stream")], None).await;
-    assert_eq!((arrow.headers["content-type"].to_str().unwrap(), &arrow.body["rows"]), ("application/json", &a.body["rows"]));
+    assert_eq!(csv.headers["vary"], "accept, accept-encoding");
+    // Arrow is not served: asked for alone, it is refused, not answered
+    // with a page of JSON a client would take for the whole result.
+    let at = format!("/results/{id}");
+    let arrow = s.send(Method::GET, &at, &[("accept", "application/vnd.apache.arrow.stream")], None).await;
+    assert_eq!((arrow.status, &arrow.body["error"]["class"]), (StatusCode::NOT_ACCEPTABLE, &json!("NotAcceptable")), "{}", arrow.body);
+    let either = s.send(Method::GET, &at, &[("accept", "application/vnd.apache.arrow.stream, application/json;q=0.5")], None).await;
+    assert_eq!((either.status, &either.body["rows"]), (StatusCode::OK, &a.body["rows"]), "with JSON beside it, JSON");
+    // Qualities decide, and a refused one is refused.
+    let refused = s.send(Method::GET, &at, &[("accept", "text/csv;q=0, application/json")], None).await;
+    assert_eq!(
+        (refused.headers["content-type"].to_str().unwrap(), refused.headers["vary"].to_str().unwrap()),
+        ("application/json", "accept")
+    );
+    let better = s.send(Method::GET, &at, &[("accept", "application/json;q=0.4, text/csv;q=0.9")], None).await;
+    assert_eq!(better.headers["content-type"], "text/csv");
+    let plain = s.send(Method::GET, &at, &[("accept", "text/csv"), ("accept-encoding", "gzip;Q=0, br")], None).await;
+    assert!(plain.headers.get("content-encoding").is_none() && plain.raw.starts_with(b"Category"), "gzip refused is not sent");
 
     // A table the result read has changed: it stops answering.
     let invalidate = |body: Value| s.post("/cache/invalidate", body);

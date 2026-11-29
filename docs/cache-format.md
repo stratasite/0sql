@@ -86,17 +86,21 @@ to each thread at a time. Plain, without gzip: 0.71 s, 1.95 s and 0.20 s.
    quote or a line break in it. Anything else is the text its JSON
    value has.
 6. **Arrow goes out of the answer.** `Accept:
-   application/vnd.apache.arrow.stream` is no longer served; it gets
-   the JSON answer like any other request. `zsql_exec::arrow_stream` and
-   `each_batch` go.
+   application/vnd.apache.arrow.stream` is no longer served. Asked for
+   alone, it is refused with 406, so a client that read a whole result
+   as Arrow is never handed one page of JSON in its place. Beside
+   another type, the other is answered. `Accept` is read by quality,
+   `q=0` refusing a type, and so is `Accept-Encoding`; every answer
+   says `Vary`. `zsql_exec::arrow_stream` and `each_batch` go.
 7. **Typed rows are read back by the schema.** Data prep (a model part
    in a blend, a query pulled into a dataset) and the command line need
    Arrow batches, not text. They get the batches decoded from the lines
    by the layout's schema, a group of members per thread:
    - integers, floats, booleans and text become their own types, and a
      float JSON could not say (`"NaN"`, `"inf"`) becomes that float;
-   - a decimal, date, time or timestamp is parsed from its text by
-     Arrow's own cast, which refuses anything it cannot parse exactly;
+   - a decimal of any width, date, time or timestamp is parsed from its
+     text by Arrow's own cast, which refuses anything it cannot parse
+     exactly; a dictionary of text is cast back into one;
    - everything else, lists, structs, binary, intervals and durations
      included, comes back as `Utf8`: the text it was sent as, or a
      nested value's JSON.
@@ -108,7 +112,14 @@ to each thread at a time. Plain, without gzip: 0.71 s, 1.95 s and 0.20 s.
    key is not a `rows.jsonl.gz`, is a miss. The question runs again and
    the new result replaces the old. The manifest goes to format 3,
    with `rows_format: "jsonl.gz-members"`. The reader for the gzipped
-   JSON lines that builds before 0.7 wrote is removed.
+   JSON lines that builds before 0.7 wrote is removed. An old result is
+   not listed by `zsql results`. Its record's rows are not found, with
+   a message that says why. The sweep clears its directory away, and
+   until then it counts against the disk like any other.
+9. **A result opened is read to its end.** The rows file is opened once,
+   with the layout, and checked against it. Every read of a page or a
+   whole result goes through that handle, so one evicted, swept or
+   replaced while it streams is still the one that was opened.
 
 ## What it costs
 

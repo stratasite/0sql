@@ -34,7 +34,7 @@ fn kind(t: &DataType) -> &'static str {
         DataType::Float16 | DataType::Float32 | DataType::Float64 => "float",
         DataType::Boolean => "boolean",
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string",
-        DataType::Decimal128(..) | DataType::Decimal256(..) => "decimal",
+        DataType::Decimal32(..) | DataType::Decimal64(..) | DataType::Decimal128(..) | DataType::Decimal256(..) => "decimal",
         DataType::Date32 | DataType::Date64 => "date",
         DataType::Time32(_) | DataType::Time64(_) => "time",
         DataType::Timestamp(..) => "timestamp",

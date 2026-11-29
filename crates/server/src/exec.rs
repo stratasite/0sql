@@ -42,6 +42,8 @@ const PAGE_MAX: u64 = 100_000;
 
 /// What CSV is asked for as.
 const CSV: &str = "text/csv";
+/// What Arrow was asked for as, before it stopped being served.
+const ARROW: &str = "application/vnd.apache.arrow.stream";
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -353,38 +355,68 @@ enum Shape {
     Csv,
 }
 
-/// The shape the first media type the request accepts names: CSV,
-/// NDJSON, or JSON for anything else.
-fn shape_of(headers: &HeaderMap) -> Shape {
-    for t in headers
-        .get_all(header::ACCEPT)
+/// A header's entries, each with its quality: `q=0` refuses it, and
+/// one without a `q` is `q=1`.
+fn weighted(headers: &HeaderMap, name: header::HeaderName) -> Vec<(String, f32)> {
+    headers
+        .get_all(name)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .filter_map(|v| v.split(';').next())
-        .map(str::trim)
-    {
-        if t.eq_ignore_ascii_case(CSV) {
-            return Shape::Csv;
-        }
-        if t.eq_ignore_ascii_case(crate::deploy::NDJSON) {
-            return Shape::Ndjson;
-        }
-        if t.eq_ignore_ascii_case("application/json") || t == "*/*" {
-            return Shape::Json;
-        }
-    }
-    Shape::Json
+        .filter_map(|entry| {
+            let mut parts = entry.split(';');
+            let value = parts.next()?.trim().to_ascii_lowercase();
+            let q = parts
+                .filter_map(|p| p.split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("q"))
+                .map_or(Some(1.0), |(_, v)| v.trim().parse::<f32>().ok())?;
+            (!value.is_empty()).then_some((value, q))
+        })
+        .collect()
 }
 
-/// Whether the request takes a gzipped body.
+/// The shape the request accepts best, the first of equals: CSV, NDJSON
+/// or JSON, and JSON when it names none of them. Asking only for Arrow,
+/// which is no longer served, is refused, so that a client that read a
+/// whole result as Arrow is not handed one page of JSON instead.
+fn shape_of(headers: &HeaderMap) -> Result<Shape, ApiError> {
+    let accepted = weighted(headers, header::ACCEPT);
+    let mut best: Option<(Shape, f32)> = None;
+    let mut arrow = false;
+    for (t, q) in &accepted {
+        let shape = match t.as_str() {
+            CSV => Shape::Csv,
+            crate::deploy::NDJSON => Shape::Ndjson,
+            "application/json" | "application/*" | "*/*" => Shape::Json,
+            ARROW => {
+                arrow |= *q > 0.0;
+                continue;
+            }
+            _ => continue,
+        };
+        if *q > 0.0 && best.is_none_or(|(_, b)| *q > b) {
+            best = Some((shape, *q));
+        }
+    }
+    match best {
+        Some((shape, _)) => Ok(shape),
+        None if arrow => Err(ApiError(
+            StatusCode::NOT_ACCEPTABLE,
+            "NotAcceptable",
+            "Arrow is no longer served: ask for application/json (a page), application/x-ndjson or text/csv (the whole result)".into(),
+        )),
+        None => Ok(Shape::Json),
+    }
+}
+
+/// Whether the request takes a gzipped body: `gzip` or `*` with a
+/// quality above zero.
 fn takes_gzip(headers: &HeaderMap) -> bool {
-    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|v| {
-        let mut parts = v.split(';');
-        let coding = parts.next().unwrap_or("").trim();
-        let refused = parts.any(|p| matches!(p.trim().replace(' ', "").as_str(), "q=0" | "q=0.0" | "q=0.00" | "q=0.000"));
-        (coding.eq_ignore_ascii_case("gzip") || coding == "*") && !refused
-    })
+    let codings = weighted(headers, header::ACCEPT_ENCODING);
+    match codings.iter().find(|(c, _)| c == "gzip").or_else(|| codings.iter().find(|(c, _)| c == "*")) {
+        Some((_, q)) => *q > 0.0,
+        None => false,
+    }
 }
 
 /// The record as an answer: with its rows when it has them, 202 while
@@ -399,7 +431,7 @@ async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)
     // Fetched from the object store first, when another node made it.
     let lines = blocking(move || runs.rows(&read).and_then(|dir| zsql_exec::Lines::open(&dir)).map_err(internal)).await?;
     let gzip = takes_gzip(headers);
-    match shape_of(headers) {
+    match shape_of(headers)? {
         Shape::Csv => Ok(streamed(&record, CSV, gzip, move |emit| lines.csv(gzip, emit))),
         Shape::Ndjson => {
             let mut first = head(&record, how)?;
@@ -435,6 +467,7 @@ async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)
             bytes.extend_from_slice(b"]}");
             let mut response = (status, bytes).into_response();
             response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+            response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept"));
             Ok(response)
         }
     }
@@ -568,6 +601,8 @@ fn streamed(
     if gzip {
         response.headers_mut().insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
     }
+    // A shared cache keeps one answer per shape and per encoding.
+    response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept, accept-encoding"));
     if let Ok(id) = header::HeaderValue::from_str(&record.id) {
         response.headers_mut().insert("zsql-result-id", id);
     }

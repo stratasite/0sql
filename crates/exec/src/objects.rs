@@ -96,7 +96,8 @@ impl Objects {
     /// Where the layout of the rows at `rows_key` is: beside them. A key
     /// that is not a result's rows in this build's format has none.
     pub fn layout_key(rows_key: &str) -> Option<String> {
-        rows_key.strip_suffix(ROWS_FILE).map(|at| format!("{at}{LAYOUT_FILE}"))
+        let at = rows_key.strip_suffix(ROWS_FILE)?;
+        (at.is_empty() || at.ends_with('/')).then(|| format!("{at}{LAYOUT_FILE}"))
     }
 
     fn on<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -275,7 +276,7 @@ impl Objects {
         for rest in &below {
             let mut full: Vec<&str> = path.to_vec();
             full.extend(rest.iter().map(String::as_str));
-            self.delete(&self.path_key(&full))?;
+            self.delete_one(&self.path_key(&full))?;
         }
         Ok(below.len())
     }

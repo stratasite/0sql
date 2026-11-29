@@ -212,6 +212,9 @@ fn an_option_the_store_does_not_have_is_refused_by_name() {
     )
     .unwrap();
     assert_eq!(s3.key_of("r-1"), "prefix/cache/r-1/rows.jsonl.gz", "under the store's own prefix, then cache/");
+    assert_eq!(Objects::layout_key("prefix/cache/r-1/rows.jsonl.gz").as_deref(), Some("prefix/cache/r-1/rows.json"));
+    assert_eq!(Objects::layout_key("prefix/cache/r-1/xrows.jsonl.gz"), None, "only a file of that name");
+    assert_eq!(Objects::layout_key("cache/r-1/rows.arrow"), None, "an earlier build's rows have none");
     assert!(Objects::open("file:///tmp/zsql-none", &[("aws_region".into(), "x".into())]).is_err(), "a directory takes no options");
     assert!(Objects::open("not a url", &[]).is_err());
 }

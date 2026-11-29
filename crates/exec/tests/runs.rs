@@ -412,3 +412,32 @@ fn a_burst_of_runs_each_takes_a_seat() {
         runs.cancel(id).unwrap();
     }
 }
+
+/// Rows an earlier build kept, in a format this one does not read, are
+/// no result: the record's rows are not found, the same question runs
+/// again, and the directory is cleared away by the sweep.
+#[test]
+fn rows_an_earlier_build_kept_are_no_result() {
+    let scratch = Scratch::new("earlier");
+    let runs = scratch.runs(4, 10);
+    let sql = "SELECT id, name FROM t ORDER BY id";
+    let (queued, _) = runs.submit(scratch.submit(sql)).unwrap();
+    let done = runs.wait(&queued.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!(done.status, Status::Succeeded, "{done:?}");
+    let dir = runs.rows(&done).unwrap();
+    // What 0.7 left: an Arrow file, and nothing this build writes.
+    for name in [zsql_exec::ROWS_FILE, zsql_exec::LAYOUT_FILE] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    std::fs::write(dir.join("rows.arrow"), vec![0u8; 4096]).unwrap();
+
+    let said = runs.rows(&done).unwrap_err().to_string();
+    assert!(said.contains("an earlier build"), "{said}");
+    let (again, how) = runs.submit(scratch.submit(sql)).unwrap();
+    assert_eq!(how, How::Started, "the question runs again");
+    assert_ne!(again.id, done.id);
+    runs.wait(&again.id, Duration::from_secs(20)).unwrap().unwrap();
+    runs.sweep().unwrap();
+    assert!(!dir.exists(), "the earlier build's rows were cleared away");
+    assert!(runs.rows(&runs.get(&again.id).unwrap().unwrap()).is_ok(), "and this build's are left");
+}

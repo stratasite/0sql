@@ -50,7 +50,9 @@ impl Store {
         Ok(Some(Stored { manifest, dir }))
     }
 
-    /// Every committed result, newest first.
+    /// Every committed result this build reads, newest first. One an
+    /// earlier build kept in another format is not listed: it is no
+    /// result here, and the question it answered runs again.
     pub fn list(&self) -> Result<Vec<Stored>> {
         let mut out = Vec::new();
         let Ok(shards) = std::fs::read_dir(&self.root) else { return Ok(out) };
@@ -60,6 +62,9 @@ impl Store {
                 let path = entry.path().join("manifest.json");
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
                 let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else { continue };
+                if manifest.rows_format != ROWS_FORMAT {
+                    continue;
+                }
                 out.push(Stored { manifest, dir: entry.path() });
             }
         }
@@ -479,6 +484,7 @@ mod tests {
         let old = Manifest { format: 2, key: old_key.clone(), rows_format: "arrow".into(), ..manifest.clone() };
         std::fs::write(old_dir.join("manifest.json"), serde_json::to_string(&old).unwrap()).unwrap();
         assert!(store.lookup(&old_key).unwrap().is_none(), "an old result is a miss");
+        assert!(store.list().unwrap().iter().all(|s| s.manifest.key != old_key), "and is not listed");
         let unknown = Stored { manifest: old, dir: old_dir.clone() };
         assert!(matches!(unknown.batches().unwrap_err(), Error::RowsFormat(_, f) if f == "arrow"));
         store.remove(&old_key).unwrap();

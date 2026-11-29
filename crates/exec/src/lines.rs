@@ -28,7 +28,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zsql_datasource::Batches;
@@ -270,22 +270,36 @@ fn new_member() -> GzEncoder<Vec<u8>> {
 
 // ---------------------------------------------------------------- reading
 
-/// A result's rows, opened by their layout.
+/// A result's rows, opened by their layout. The rows file is opened
+/// once, with the layout, and every read goes through that one handle:
+/// a result evicted or replaced while it is read is still the result
+/// that was opened, to the last byte.
 #[derive(Debug, Clone)]
 pub struct Lines {
     dir: PathBuf,
     layout: Layout,
+    file: Arc<std::fs::File>,
 }
 
 impl Lines {
     pub fn open(dir: &Path) -> Result<Lines> {
-        let at = layout_file(dir);
-        let text = std::fs::read(&at).map_err(io(&at))?;
-        let layout: Layout = serde_json::from_slice(&text)?;
-        if layout.layout_format != LAYOUT_FORMAT {
-            return Err(Error::RowsFormat(dir.display().to_string(), format!("layout format {}", layout.layout_format)));
+        let (rows_path, at) = (rows_file(dir), layout_file(dir));
+        // The rows first, then the layout, which is checked against them:
+        // a result of the same key landing between the two would give a
+        // layout that is not these rows', and the two are opened again.
+        for _ in 0..3 {
+            let file = std::fs::File::open(&rows_path).map_err(io(&rows_path))?;
+            let text = std::fs::read(&at).map_err(io(&at))?;
+            let layout: Layout = serde_json::from_slice(&text)?;
+            if layout.layout_format != LAYOUT_FORMAT {
+                return Err(Error::RowsFormat(dir.display().to_string(), format!("layout format {}", layout.layout_format)));
+            }
+            let size = file.metadata().map_err(io(&rows_path))?.len();
+            if size == layout.members.iter().map(|m| m.len).sum::<u64>() {
+                return Ok(Lines { dir: dir.to_path_buf(), layout, file: Arc::new(file) });
+            }
         }
-        Ok(Lines { dir: dir.to_path_buf(), layout })
+        Err(Error::Io(rows_path.display().to_string(), std::io::Error::other("the rows are not the ones their layout describes")))
     }
 
     pub fn layout(&self) -> &Layout {
@@ -319,17 +333,12 @@ impl Lines {
     }
 
     fn read_members(&self, members: &[(Member, u64)]) -> Result<Vec<Vec<u8>>> {
+        use std::os::unix::fs::FileExt;
         let path = rows_file(&self.dir);
-        let mut file = std::fs::File::open(&path).map_err(io(&path))?;
         let mut out = Vec::with_capacity(members.len());
-        let mut at = None;
         for (m, _) in members {
-            if at != Some(m.offset) {
-                file.seek(std::io::SeekFrom::Start(m.offset)).map_err(io(&path))?;
-            }
             let mut bytes = vec![0; m.len as usize];
-            file.read_exact(&mut bytes).map_err(io(&path))?;
-            at = Some(m.offset + m.len);
+            self.file.read_exact_at(&mut bytes, m.offset).map_err(io(&path))?;
             out.push(bytes);
         }
         Ok(out)
@@ -369,17 +378,17 @@ impl Lines {
     /// The whole of the rows as gzip, the file as it lies, a piece at a
     /// time.
     pub fn each_gzip(&self, mut emit: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
+        use std::os::unix::fs::FileExt;
         let path = rows_file(&self.dir);
-        let mut file = std::fs::File::open(&path).map_err(io(&path))?;
-        loop {
-            let mut piece = vec![0; 256 * 1024];
-            let n = read_full(&mut file, &mut piece).map_err(io(&path))?;
-            if n == 0 {
-                return Ok(());
-            }
-            piece.truncate(n);
+        let size: u64 = self.layout.members.iter().map(|m| m.len).sum();
+        let mut at = 0;
+        while at < size {
+            let mut piece = vec![0; (size - at).min(256 * 1024) as usize];
+            self.file.read_exact_at(&mut piece, at).map_err(io(&path))?;
+            at += piece.len() as u64;
             emit(piece)?;
         }
+        Ok(())
     }
 
     /// The whole of the rows as their lines, unpacked a member at a time.
@@ -415,7 +424,7 @@ impl Lines {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         for window in all.chunks(threads * 4) {
             let raw = self.read_members(window)?;
-            for made in in_parallel(raw, threads, &work) {
+            for made in in_parallel(raw, threads, &rows_file(&self.dir), &work) {
                 emit(made?)?;
             }
         }
@@ -438,33 +447,22 @@ impl Lines {
         };
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         let schema = self.schema();
-        let raws = in_parallel(groups, threads, &|group: Vec<Vec<u8>>| {
+        let raws = in_parallel(groups, threads, &path, &|group: Vec<Vec<u8>>| {
             let mut text = Vec::new();
             for bytes in &group {
                 text.extend_from_slice(&unpack(bytes, &path)?);
             }
-            raw_columns(&schema, &text)
+            raw_columns(&schema, &text, &path)
         });
-        typed(&schema, raws.into_iter().collect::<Result<Vec<_>>>()?)
+        typed(&schema, raws.into_iter().collect::<Result<Vec<_>>>()?, &path)
     }
 
     /// Rows `offset..offset + limit`, typed.
     pub fn page_batches(&self, offset: u64, limit: u64) -> Result<Batches> {
         let (text, _) = self.page(offset, limit)?;
         let schema = self.schema();
-        typed(&schema, vec![raw_columns(&schema, &text)?])
+        typed(&schema, vec![raw_columns(&schema, &text, &rows_file(&self.dir))?], &rows_file(&self.dir))
     }
-}
-
-fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match file.read(&mut buf[n..])? {
-            0 => break,
-            k => n += k,
-        }
-    }
-    Ok(n)
 }
 
 fn unpack(member: &[u8], path: &Path) -> Result<Vec<u8>> {
@@ -481,7 +479,7 @@ fn pack(text: &[u8], path: &Path) -> Result<Vec<u8>> {
 
 /// `work` over each item on up to `threads` threads, the results in the
 /// items' order.
-fn in_parallel<I: Send, T: Send>(items: Vec<I>, threads: usize, work: &(impl Fn(I) -> Result<T> + Sync)) -> Vec<Result<T>> {
+fn in_parallel<I: Send, T: Send>(items: Vec<I>, threads: usize, path: &Path, work: &(impl Fn(I) -> Result<T> + Sync)) -> Vec<Result<T>> {
     let n = items.len();
     if threads <= 1 || n <= 1 {
         return items.into_iter().map(work).collect();
@@ -508,7 +506,7 @@ fn in_parallel<I: Send, T: Send>(items: Vec<I>, threads: usize, work: &(impl Fn(
         .map(|s| {
             s.into_inner()
                 .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or_else(|| Err(Error::Io("a stored result".into(), std::io::Error::other("a worker stopped"))))
+                .unwrap_or_else(|| Err(Error::Io(path.display().to_string(), std::io::Error::other("a worker stopped"))))
         })
         .collect()
 }
@@ -591,7 +589,11 @@ fn way(t: &DataType) -> Way {
         DataType::Boolean => Way::Bool,
         DataType::Null => Way::Null,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Way::Text,
-        DataType::Decimal128(..)
+        // A dictionary of text is its text, cast back into a dictionary.
+        DataType::Dictionary(_, values) if matches!(values.as_ref(), DataType::Utf8 | DataType::LargeUtf8) => Way::Text,
+        DataType::Decimal32(..)
+        | DataType::Decimal64(..)
+        | DataType::Decimal128(..)
         | DataType::Decimal256(..)
         | DataType::Date32
         | DataType::Date64
@@ -604,13 +606,13 @@ fn way(t: &DataType) -> Way {
 
 /// The columns of some lines in the shape JSON gives them: integers,
 /// floats, booleans, or text.
-fn raw_columns(schema: &Schema, text: &[u8]) -> Result<Vec<ArrayRef>> {
+fn raw_columns(schema: &Schema, text: &[u8], path: &Path) -> Result<Vec<ArrayRef>> {
     let n = schema.fields().len();
     let ways: Vec<Way> = schema.fields().iter().map(|f| way(f.data_type())).collect();
     let mut cells: Vec<Vec<Value>> = vec![Vec::new(); n];
-    let wrong = |what: &str| Error::Io("a stored result".into(), std::io::Error::other(what.to_string()));
+    let wrong = |what: &str| Error::Io(path.display().to_string(), std::io::Error::other(what.to_string()));
     for line in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        let values: Vec<Value> = serde_json::from_slice(line).map_err(|e| bad_line(Path::new("a stored result"), e))?;
+        let values: Vec<Value> = serde_json::from_slice(line).map_err(|e| bad_line(path, e))?;
         if values.len() != n {
             return Err(wrong(&format!("a row of {} values in a result of {n} columns", values.len())));
         }
@@ -676,7 +678,7 @@ fn raw_columns(schema: &Schema, text: &[u8]) -> Result<Vec<ArrayRef>> {
 /// that is parsed from its text is parsed in every group or, if any
 /// group refuses, left as text in all of them, so every batch has one
 /// schema.
-fn typed(schema: &SchemaRef, groups: Vec<Vec<ArrayRef>>) -> Result<Batches> {
+fn typed(schema: &SchemaRef, groups: Vec<Vec<ArrayRef>>, path: &Path) -> Result<Batches> {
     let options = arrow_cast::CastOptions { safe: false, ..Default::default() };
     let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
     let mut columns: Vec<Vec<ArrayRef>> = vec![Vec::with_capacity(schema.fields().len()); groups.len()];
@@ -711,7 +713,7 @@ fn typed(schema: &SchemaRef, groups: Vec<Vec<ArrayRef>>) -> Result<Batches> {
     let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     let batches = columns
         .into_iter()
-        .map(|cols| RecordBatch::try_new(schema.clone(), cols).map_err(arrow("a stored result")))
+        .map(|cols| RecordBatch::try_new(schema.clone(), cols).map_err(|e| Error::Arrow(path.display().to_string(), e)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Batches { schema, batches })
 }
@@ -816,6 +818,37 @@ mod tests {
         assert_eq!(back.num_rows(), 2_500);
         assert_eq!(back.to_text().unwrap().rows, rows.to_text().unwrap().rows);
         assert_eq!(lines.page_batches(999, 3).unwrap().to_text().unwrap().rows, rows.to_text().unwrap().rows[999..1002]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A result opened is read to its end even if it is removed while it
+    /// is read, as an evicted or swept one is; and rows that are not the
+    /// ones their layout describes are refused at open.
+    #[test]
+    fn an_open_result_outlives_its_removal() {
+        let d = dir("removed");
+        write(&d, &numbered(5_000));
+        let lines = Lines::open(&d).unwrap();
+        let mut first = true;
+        let mut text = Vec::new();
+        lines
+            .csv(false, |piece| {
+                if first {
+                    std::fs::remove_dir_all(&d).unwrap();
+                    first = false;
+                }
+                text.extend_from_slice(&piece);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!d.exists());
+        assert_eq!(String::from_utf8(text).unwrap().lines().count(), 5_001, "every row, after the directory went");
+
+        let d = dir("mismatch");
+        write(&d, &numbered(2_000));
+        std::fs::OpenOptions::new().append(true).open(rows_file(&d)).unwrap().write_all(b"more").unwrap();
+        let said = Lines::open(&d).unwrap_err().to_string();
+        assert!(said.contains("not the ones their layout describes"), "{said}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
