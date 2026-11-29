@@ -146,12 +146,12 @@ fn an_upload_is_a_source_and_a_dataset_over_it_copies_nothing() {
 
     let root = dir.0.join("default/shop").join(DIR);
     for f in
-        [format!(".sources/{}/source.json", s.id), format!(".sources/{}/snapshots/1/rows.arrow", s.id), format!("{}/dataset.json", d.id)]
+        [format!(".sources/{}/source.json", s.id), format!(".sources/{}/snapshots/1/rows.parquet", s.id), format!("{}/dataset.json", d.id)]
     {
         assert!(root.join(&f).exists(), "{f}");
     }
     assert!(root.join(&d.id).join("v1/manifest.json").exists());
-    assert!(!root.join(&d.id).join("v1/rows.arrow").exists(), "the output is the snapshot: no rows are copied");
+    assert!(!root.join(&d.id).join("v1/rows.parquet").exists(), "the output is the snapshot: no rows are copied");
     let page = prep.page(&ann, &d.id, None, 0, 10, &View::default()).unwrap();
     assert_eq!((page.total, json_rows(&page)[0].clone()), (2, json!(["EMEA", "2026-01-01", 100])));
     assert_eq!(json_rows(&prep.page(&ann, &d.id, None, 1, 10, &View::default()).unwrap()).len(), 1);
@@ -1545,12 +1545,12 @@ fn every_source_and_dataset_is_copied_to_the_object_store_and_restored_from_it()
     ]));
     ran(&prep, &ann, &d.id, fix);
     let copied: Vec<String> = objects.list(&["datasets", "default", "shop", &d.id]).unwrap().into_iter().map(|k| k.join("/")).collect();
-    for f in ["dataset.json", "v1/manifest.json", "v2/rows.arrow", "v2/lineage.json", "v2/graph.json", "v2/run.json"] {
+    for f in ["dataset.json", "v1/manifest.json", "v2/rows.parquet", "v2/lineage.json", "v2/graph.json", "v2/run.json"] {
         assert!(copied.contains(&f.to_string()), "{f} not in {copied:?}");
     }
     let sent: Vec<String> =
         objects.list(&["datasets", "default", "shop", "sources", &s.id]).unwrap().into_iter().map(|k| k.join("/")).collect();
-    assert!(sent.contains(&"source.json".to_string()) && sent.contains(&"snapshots/1/rows.arrow".to_string()), "{sent:?}");
+    assert!(sent.contains(&"source.json".to_string()) && sent.contains(&"snapshots/1/rows.parquet".to_string()), "{sent:?}");
 
     // The disk is lost; a restore brings both back whole, the source first.
     std::fs::remove_dir_all(data.join("default")).unwrap();

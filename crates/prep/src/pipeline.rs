@@ -10,7 +10,7 @@
 
 use crate::compile::{self, Chain, Cols, Describe, JoinSpec, Joined, Rel, StageSql};
 use crate::edits::{Edit, Outcome};
-use crate::engine::{Engine, Session};
+use crate::engine::{Engine, Preload, Session};
 use crate::error::{Error, Result};
 use crate::graph::{CheckKind, Code, Contract, Graph, Node, OnFail, Problem, Suggestion};
 use crate::lineage::Origin;
@@ -393,7 +393,12 @@ pub(crate) fn execute(
     for p in planned {
         let node = &graph.nodes[p.node];
         let id = node.id();
-        let t0 = Instant::now();
+        // An input read as the session opened took its time then.
+        let read = match &p.plan {
+            Plan::Load { table, .. } => session.preloaded(table).unwrap_or_default(),
+            _ => std::time::Duration::ZERO,
+        };
+        let t0 = Instant::now().checked_sub(read).unwrap_or_else(Instant::now);
         let mut rec = NodeRecord { id: id.to_string(), kind: node.kind().to_string(), ..Default::default() };
         rec.rows_in = node.inputs().iter().map(|i| rows_of.get(*i).copied().unwrap_or(0)).collect();
         let ran = run_node(engine, session, p, loaded.get(&p.node), options, &mut rec);
@@ -450,6 +455,23 @@ pub(crate) fn execute(
     Ok(done)
 }
 
+/// The inputs of compiled nodes, for the engine to read from their files
+/// as the session they run in opens: all of a run's or only a sample's.
+pub(crate) fn preloads<'a>(planned: &[Planned], loaded: &'a HashMap<usize, Loaded>, sample: Option<usize>) -> Vec<Preload<'a>> {
+    planned
+        .iter()
+        .filter_map(|p| match (&p.plan, loaded.get(&p.node)) {
+            (Plan::Load { table, .. }, Some(l)) => Some(Preload {
+                table: table.clone(),
+                columns: l.columns.iter().map(|c| (c.name.clone(), c.ty)).collect(),
+                path: &l.rows,
+                limit: sample,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The rows of a rows file, or its first `n`: a sample reads no batch
 /// past them.
 fn first_rows(path: &std::path::Path, n: Option<usize>) -> Result<Vec<RecordBatch>> {
@@ -470,8 +492,13 @@ fn run_node(
     match &p.plan {
         Plan::Load { table, chain } => {
             let l = loaded.ok_or_else(|| Error::Internal("an input was not resolved".into()))?;
-            let typed: Vec<(String, ColumnType)> = l.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
-            session.load(table, &typed, &first_rows(&l.rows, options.sample)?)?;
+            if let Some(e) = session.take_failed(table) {
+                return Err(e);
+            }
+            if session.preloaded(table).is_none() {
+                let typed: Vec<(String, ColumnType)> = l.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+                session.load(table, &typed, &first_rows(&l.rows, options.sample)?)?;
+            }
             if let Some(chain) = chain {
                 run_chain(engine, session, chain, None)?;
             }
@@ -807,6 +834,9 @@ fn summary(node: &Node, rec: &NodeRecord, loaded: Option<&Loaded>, sample: bool)
     }
 }
 
+/// How many rows of each snapshot the overlap of their values is read from.
+const OVERLAP_ROWS: usize = 100_000;
+
 /// Columns a source's newest snapshot lacks that its snapshot before
 /// had, matched against the columns new in it by the values they share:
 /// "'area' is new, and 98% of the values 'region' had are in it". Adds a
@@ -816,20 +846,36 @@ pub(crate) fn overlaps(engine: &Engine, problems: &mut [Problem], loaded: &HashM
     if wanted.is_empty() {
         return Ok(());
     }
-    let session = engine.session()?;
+    // Only the inputs with a column gone that a problem names, and one new.
+    let mut matched = Vec::new();
     for (k, l) in loaded {
         let Some((prev_rows, prev_cols, prev_n)) = &l.previous else { continue };
         let has = |cs: &[Column], n: &str| cs.iter().any(|c| c.name.eq_ignore_ascii_case(n));
         let gone: Vec<&Column> =
             prev_cols.iter().filter(|c| !has(&l.columns, &c.name) && wanted.iter().any(|w| w.eq_ignore_ascii_case(&c.name))).collect();
         let new: Vec<&Column> = l.columns.iter().filter(|c| !has(prev_cols, &c.name)).collect();
-        if gone.is_empty() || new.is_empty() {
-            continue;
+        if !gone.is_empty() && !new.is_empty() {
+            matched.push((k, l, prev_rows, prev_cols, prev_n, gone, new));
         }
+    }
+    if matched.is_empty() {
+        return Ok(());
+    }
+    let typed = |cs: &[Column]| cs.iter().map(|c| (c.name.clone(), c.ty)).collect::<Vec<_>>();
+    let mut inputs = Vec::new();
+    for (k, l, prev_rows, prev_cols, ..) in &matched {
+        inputs.push(Preload { table: format!("prev{k}"), columns: typed(prev_cols), path: prev_rows, limit: Some(OVERLAP_ROWS) });
+        inputs.push(Preload { table: format!("cur{k}"), columns: typed(&l.columns), path: &l.rows, limit: Some(OVERLAP_ROWS) });
+    }
+    let session = engine.session_loading(Instant::now() + engine.job_limit(), &inputs)?;
+    for (k, l, prev_rows, prev_cols, prev_n, gone, new) in matched {
         let (a, b) = (format!("prev{k}"), format!("cur{k}"));
         let load = |table: &str, path: &PathBuf, cols: &[Column]| -> Result<()> {
+            if session.preloaded(table).is_some() {
+                return Ok(());
+            }
             let typed: Vec<(String, ColumnType)> = cols.iter().map(|c| (c.name.clone(), c.ty)).collect();
-            session.load(table, &typed, &first_rows(path, Some(100_000))?)
+            session.load(table, &typed, &first_rows(path, Some(OVERLAP_ROWS))?)
         };
         load(&a, prev_rows, prev_cols)?;
         load(&b, &l.rows, &l.columns)?;

@@ -31,8 +31,8 @@ never reads it.
   **snapshot**.
 - A dataset's **pipeline** is a graph of nodes from its inputs to one
   output. The application keeps it, and sends it with each run.
-- An **output** is what a run made, kept as an Arrow IPC file, as
-  results are: what the grid shows and what is queried. A source read
+- An **output** is what a run made, kept as a Parquet file, as
+  snapshots are: what the grid shows and what is queried. A source read
   as it is, to an output, is no copy: the output points at the snapshot.
 
 Editing in the grid adds to the graph, in an `edits` node; stored rows
@@ -43,8 +43,9 @@ The warehouse stores nothing. A query source is the one thing that
 reads it, and it only reads.
 
 **Datasets are small.** A snapshot and an output are capped in rows and
-bytes, so that the server's own engine never holds more than it was
-sized for. A source or a node that would pass the cap fails, saying so.
+in bytes of Parquet on disk, so that the server's own engine never holds
+more than it was sized for; the engine's own memory limit and the bound
+on what a query hands back hold what they come to in memory. A source or a node that would pass the cap fails, saying so.
 
 ## Who may use it
 
@@ -124,11 +125,11 @@ shares and the blends that name it stay.
 <org>/<project>/.datasets/
   .sources/src_7f3a…/        a source
     source.json                kind, name, read options, every version of them
-    snapshots/<n>/             rows.arrow + manifest (columns, types, parse report,
+    snapshots/<n>/             rows.parquet + manifest (columns, types, parse report,
                                the key of the statement pulled, for a query)
   ds_91fc…/                  a dataset
     dataset.json               name, roles, live output version
-    v<k>/                      an output: rows.arrow, or a pointer to a snapshot;
+    v<k>/                      an output: rows.parquet, or a pointer to a snapshot;
                                manifest, lineage, run record, the graph it ran
   .runs/<run id>.json        a run in flight, or answered, for a retry to find
 ```
@@ -454,11 +455,15 @@ any case, and anything else as null. `switch(x, 'NY', 'New York',
 equals, then the default, if one is given; `ifs(amount > 100, 'big',
 amount > 10, 'mid', 'small')` the result of the first true condition. A
 `retype_column` stays strict. It does not reuse `calc(...)` from the query
-shorthand, which carries raw SQL. DuckDB is opened in memory with
-external access off and its configuration locked, and it touches no
-file at all: data prep reads and writes every snapshot and
-output itself and hands the engine Arrow batches. No formula
+shorthand, which carries raw SQL. DuckDB is opened in memory, and data
+prep writes every snapshot and output itself. The engine reads a job's input files in place, with its
+own Parquet reader, as the session opens: one statement of data prep's
+per input, its path bound as a parameter, before any step or formula
+is compiled into the session. Then external access goes off and the
+configuration is locked, and nothing after touches a file. No formula
 and no step can read a file, a URL or a directory of data prep's.
+DuckDB's allowed paths are not used: a path allowed is one a statement
+can write, and the list cannot be emptied once access is off.
 
 ### Columns are a dependency graph
 
@@ -707,9 +712,9 @@ The data directory keeps the layout it has ("What is on disk" in
     <branch>/                        a deployed branch, as today
     .datasets/
       .sources/<src>/source.json     a source: kind, name, how it is read, every version of that
-      .sources/<src>/snapshots/<n>/  rows.arrow + manifest
+      .sources/<src>/snapshots/<n>/  rows.parquet + manifest
       <ds>/dataset.json              a dataset's manifest, written last
-      <ds>/v<k>/                     an output: rows.arrow, or a pointer to a snapshot;
+      <ds>/v<k>/                     an output: rows.parquet, or a pointer to a snapshot;
                                      manifest, lineage, run.json, graph.json
       .runs/<run>.json               a run's record, in flight or done; the newest 1,000 kept
   .cache/results/  .cache/records/  .cache/prep/  .cache/blends/
@@ -750,7 +755,8 @@ dataset at a time, and one job takes a snapshot of a source at a time; a
 second upload is told it is busy, and a second run's pull waits its turn
 (two minutes at most) rather than lose what it pulled. The caps are
 `ZSQL_DATASET_MAX_ROWS` (a million) and `ZSQL_DATASET_MAX_BYTES`
-(256 MB).
+(256 MB of the Parquet file kept, which is zstd-compressed: a few times
+that in memory).
 
 What bounds a job, beyond the caps:
 

@@ -15,7 +15,8 @@ pub struct View<'a> {
 
 /// A page of the rows file at `path`, which holds `total` rows with
 /// these columns: read straight from the file when the view neither
-/// sorts nor filters, only as far as the page; else through the engine.
+/// sorts nor filters, only as far as the page; else by the engine, which
+/// reads the file in place as its session opens.
 pub(crate) fn page_of(
     engine: &crate::engine::Engine,
     columns: &[Column],
@@ -34,11 +35,19 @@ pub(crate) fn page_of(
             return Ok((total, rows));
         }
     }
-    let rows = crate::store::read_rows(path)?;
-    page(engine, columns, &rows, offset, limit, view)
+    // A view that does not compile is refused before any row is read.
+    let sql = view_sql(columns, view)?;
+    let typed: Vec<(String, ColumnType)> = columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
+    let input = crate::engine::Preload { table: "v".into(), columns: typed.clone(), path, limit: None };
+    let session = engine.session_loading(std::time::Instant::now() + engine.job_limit(), &[input])?;
+    if session.preloaded("v").is_none() {
+        session.load("v", &typed, &crate::store::read_rows(path)?.batches)?;
+    }
+    page_in(&session, &sql, total, offset, limit)
 }
 
 /// A page of rows with these columns, and how many rows the view has.
+#[cfg(test)]
 pub(crate) fn page(
     engine: &crate::engine::Engine,
     columns: &[Column],
@@ -50,6 +59,11 @@ pub(crate) fn page(
     let session = engine.session()?;
     let typed: Vec<(String, ColumnType)> = columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
     session.load("v", &typed, &rows.batches)?;
+    page_in(&session, &view_sql(columns, view)?, rows.num_rows() as u64, offset, limit)
+}
+
+/// A view as SQL over table `v`: its filter, and its order.
+fn view_sql(columns: &[Column], view: &View<'_>) -> Result<(String, String)> {
     let pinned_at = crate::time::now();
     let filter = match view.filter {
         Some(f) => {
@@ -70,7 +84,19 @@ pub(crate) fn page(
         order.push(format!("{} {} NULLS LAST", ident(&c.name), if k.desc { "DESC" } else { "ASC" }));
     }
     let order = if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
-    let total = if filter.is_empty() { rows.num_rows() as u64 } else { session.count(&format!("SELECT count(*) FROM v{filter}"))? };
+    Ok((filter, order))
+}
+
+/// A page of table `v` of a session, which holds `total` rows, as a
+/// view's SQL has it, and how many rows the view has.
+fn page_in(
+    session: &crate::engine::Session,
+    (filter, order): &(String, String),
+    total: u64,
+    offset: u64,
+    limit: u64,
+) -> Result<(u64, Batches)> {
+    let total = if filter.is_empty() { total } else { session.count(&format!("SELECT count(*) FROM v{filter}"))? };
     let page = session.query(&format!("SELECT * FROM v{filter}{order} LIMIT {limit} OFFSET {offset}"))?;
     Ok((total, page))
 }
@@ -114,13 +140,17 @@ mod tests {
         let held: Vec<_> = rows.schema.fields().iter().map(|f| f.data_type().clone()).collect();
         assert_eq!(held, columns.iter().map(|c| c.ty.arrow()).collect::<Vec<_>>(), "the file is read straight");
         let dir = std::env::temp_dir().join(format!("zsql-prep-page-{}-{}", std::process::id(), crate::time::nanos()));
-        let path = dir.join("rows.arrow");
+        let path = dir.join("rows.parquet");
         crate::store::write_rows(&path, &rows).unwrap();
         let json = |b: &Batches| zsql_exec::json::rows(b).unwrap();
-        for (offset, limit) in [(0, 100), (0, 0), (2040, 20), (2048, 3000), (4990, 100), (6000, 10), (0, 10_000)] {
-            let (n, fast) = page_of(&e, &columns, (&path, 5000), offset, limit, &View::default()).unwrap();
-            let (m, slow) = page(&e, &columns, &crate::store::read_rows(&path).unwrap(), offset, limit, &View::default()).unwrap();
-            assert_eq!((n, json(&fast)), (m, json(&slow)), "offset {offset}, limit {limit}");
+        let sort = [SortKey { column: "d".into(), desc: true }, SortKey { column: "i".into(), desc: false }];
+        let views = [View::default(), View { sort: &sort, filter: None }, View { sort: &sort, filter: Some("b") }];
+        for view in &views {
+            for (offset, limit) in [(0, 100), (0, 0), (2040, 20), (2048, 3000), (4990, 100), (6000, 10), (0, 10_000)] {
+                let (n, fast) = page_of(&e, &columns, (&path, 5000), offset, limit, view).unwrap();
+                let (m, slow) = page(&e, &columns, &rows, offset, limit, view).unwrap();
+                assert_eq!((n, json(&fast)), (m, json(&slow)), "offset {offset}, limit {limit}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

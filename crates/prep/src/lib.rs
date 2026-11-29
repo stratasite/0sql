@@ -826,12 +826,22 @@ impl Prep {
         if let Ok(rows) = store::read_rows(&kept.join(store::ROWS)) {
             return Ok(Blended { rows, datasets, hit: true });
         }
-        let session = self.engine.session()?;
+        let mut paths = Vec::new();
         for f in &found {
             let (dir, _) = self.find(scope, &f.id)?;
-            let (_, rows) = store::version_rows(&dir, f.version)?;
-            let cols: Vec<(String, ColumnType)> = f.columns.iter().map(|c| (c.name.clone(), c.ty)).collect();
-            session.load(&f.alias, &cols, &rows.batches)?;
+            paths.push(store::version_rows_path(&dir, f.version)?.1);
+        }
+        let typed = |f: &blend::Found| -> Vec<(String, ColumnType)> { f.columns.iter().map(|c| (c.name.clone(), c.ty)).collect() };
+        let inputs: Vec<engine::Preload<'_>> = found
+            .iter()
+            .zip(&paths)
+            .map(|(f, path)| engine::Preload { table: f.alias.clone(), columns: typed(f), path, limit: None })
+            .collect();
+        let session = self.engine.session_loading(std::time::Instant::now() + self.engine.job_limit(), &inputs)?;
+        for (f, path) in found.iter().zip(&paths) {
+            if session.preloaded(&f.alias).is_none() {
+                session.load(&f.alias, &typed(f), &store::read_rows(path)?.batches)?;
+            }
         }
         let rows = blend::run(&session, plan, model, &found)?;
         // Kept whole or not at all; a failure to keep is not a failure to answer.
@@ -842,6 +852,10 @@ impl Prep {
                 &staging.join("blend.json"),
                 &BlendKept { org: scope.org.clone(), project: scope.project.clone(), datasets: datasets.clone() },
             )?;
+            // One kept by an older build, in rows this one does not read.
+            if kept.exists() {
+                store::remove(&kept)?;
+            }
             std::fs::rename(&staging, &kept).map_err(|e| Error::io(&kept, e))
         })();
         if let Err(e) = keep {
@@ -925,3 +939,6 @@ mod tests;
 
 #[cfg(test)]
 mod bench;
+
+#[cfg(test)]
+mod format_bench;
