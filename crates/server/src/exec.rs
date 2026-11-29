@@ -423,6 +423,10 @@ fn takes_gzip(headers: &HeaderMap) -> bool {
 /// it has not ended. As JSON, a page of the rows; as NDJSON or CSV, all
 /// of them, sent as they are kept or made from them a member at a time.
 async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64), headers: &HeaderMap) -> Result<Response, ApiError> {
+    // What the request accepts is settled first: one that takes only
+    // Arrow is refused before anything is fetched, and whether the run
+    // has ended yet or not.
+    let shape = shape_of(headers)?;
     let status = if record.status.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
     if record.status != Status::Succeeded {
         return Ok((status, Json(head(&record, how)?)).into_response());
@@ -431,7 +435,7 @@ async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)
     // Fetched from the object store first, when another node made it.
     let lines = blocking(move || runs.rows(&read).and_then(|dir| zsql_exec::Lines::open(&dir)).map_err(internal)).await?;
     let gzip = takes_gzip(headers);
-    match shape_of(headers)? {
+    match shape {
         Shape::Csv => Ok(streamed(&record, CSV, gzip, move |emit| lines.csv(gzip, emit))),
         Shape::Ndjson => {
             let mut first = head(&record, how)?;

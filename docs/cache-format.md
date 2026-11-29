@@ -101,6 +101,12 @@ to each thread at a time. Plain, without gzip: 0.71 s, 1.95 s and 0.20 s.
    - a decimal of any width, date, time or timestamp is parsed from its
      text by Arrow's own cast, which refuses anything it cannot parse
      exactly; a dictionary of text is cast back into one;
+   - an infinite date or timestamp, the largest value its type holds or
+     the smallest (DuckDB's and Postgres's `infinity`), is written as
+     `infinity` or `-infinity` and read back as the largest value and its
+     negation, DuckDB's own. Any other value Arrow's formatter cannot
+     print is written as `null`, never as the formatter's error;
+   - a column that comes back as text keeps its field's metadata;
    - everything else, lists, structs, binary, intervals and durations
      included, comes back as `Utf8`: the text it was sent as, or a
      nested value's JSON.

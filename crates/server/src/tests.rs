@@ -1497,6 +1497,10 @@ async fn a_run_is_answered_by_its_id_and_a_failure_is_recorded() {
     assert_eq!((failed.status, &failed.body["status"]), (StatusCode::OK, &json!("failed")), "{}", failed.body);
     assert!(failed.body["error"].as_str().unwrap().contains("absent.duckdb"), "{}", failed.body);
     assert!(failed.body.get("rows").is_none() && failed.body["expires_at"].is_null());
+    // Arrow alone is refused whether or not the run has rows to send.
+    let at = format!("/results/{}", failed.body["id"].as_str().unwrap());
+    let arrow = s.send(Method::GET, &at, &[("accept", "application/vnd.apache.arrow.stream")], None).await;
+    assert_eq!(arrow.status, StatusCode::NOT_ACCEPTABLE, "{}", arrow.body);
     // A failure does not answer the next request.
     let next = s.post(&run, json!({ "expr": "category, revenue", "connection": { "file": file.to_str().unwrap() } })).await;
     assert_eq!(

@@ -79,10 +79,11 @@ on what a query hands back hold what they come to in memory. A source or a node 
   typed by the schema the warehouse answered with: integers, floats,
   booleans and text as themselves; decimals, dates, times and
   timestamps parsed from their text; lists, structs, binary, intervals
-  and durations as their text, which a dataset holds them as anyway. A
-  column with any value that does not parse back exactly, such as a
-  timestamp past the year 9999 or DuckDB's `infinity`, comes back as
-  text whole, and is met with the source's established type as any
+  and durations as their text, which a dataset holds them as anyway. An
+  infinite date or timestamp is kept as `infinity` or `-infinity` and
+  comes back as the value it was. A column with any value that does not
+  parse back exactly, such as a timestamp past the year 9999, comes back
+  as text whole, and is met with the source's established type as any
   snapshot is: a source that holds it as a timestamp refuses the
   snapshot and names the values. A blend's model part is read the same
   way.
