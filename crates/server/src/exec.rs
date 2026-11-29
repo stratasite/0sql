@@ -40,7 +40,9 @@ pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(80);
 const PAGE: u64 = 10_000;
 const PAGE_MAX: u64 = 100_000;
 
-/// What Arrow is asked for as.
+/// What CSV is asked for as.
+const CSV: &str = "text/csv";
+/// What Arrow was asked for as, before it stopped being served.
 const ARROW: &str = "application/vnd.apache.arrow.stream";
 
 #[derive(Deserialize, Default)]
@@ -294,7 +296,7 @@ pub(crate) async fn sql_exec(
     let running = app.clone();
     let (record, wait) = blocking(move || submit_sql(&running, &org, &uid, &branch, req)).await?;
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, None, page, wants_arrow(&headers)).await
+    answer(&app, record, None, page, &headers).await
 }
 
 /// A spec run as `/run` runs it: answered from a kept result unless
@@ -342,26 +344,147 @@ async fn of_org(app: &Shared, org: &str, id: &str) -> Result<Record, ApiError> {
     record.filter(|r| r.org_uid == org).ok_or_else(|| gone(id))
 }
 
-fn wants_arrow(headers: &HeaderMap) -> bool {
-    headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|accept| accept.contains(ARROW))
+/// What a finished run's rows are asked for as.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shape {
+    /// The record and a page of its rows, one JSON object.
+    Json,
+    /// The record on the first line, then every row, one a line.
+    Ndjson,
+    /// A header line, then every row.
+    Csv,
 }
 
-/// The record as an answer: with a page of rows when it has them, 202
-/// while it has not ended, and as Arrow when that was asked for.
-async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64), arrow: bool) -> Result<Response, ApiError> {
-    let status = if record.status.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
-    if record.status == Status::Succeeded && arrow {
-        let (runs, read) = (app.runs.clone(), record.clone());
-        let path = blocking(move || runs.rows(&read).map_err(internal)).await?;
-        return Ok(arrow_stream(path, &record));
+/// A header's entries, each with its quality: `q=0` refuses it, and
+/// one without a `q` is `q=1`.
+fn weighted(headers: &HeaderMap, name: header::HeaderName) -> Vec<(String, f32)> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|entry| {
+            let mut parts = entry.split(';');
+            let value = parts.next()?.trim().to_ascii_lowercase();
+            let q = parts
+                .filter_map(|p| p.split_once('='))
+                .find(|(k, _)| k.trim().eq_ignore_ascii_case("q"))
+                .map_or(Some(1.0), |(_, v)| v.trim().parse::<f32>().ok())?;
+            (!value.is_empty()).then_some((value, q))
+        })
+        .collect()
+}
+
+/// The shape the request accepts best, the first of equals: CSV, NDJSON
+/// or JSON, and JSON when it names none of them. Asking only for Arrow,
+/// which is no longer served, is refused, so that a client that read a
+/// whole result as Arrow is not handed one page of JSON instead.
+fn shape_of(headers: &HeaderMap) -> Result<Shape, ApiError> {
+    let accepted = weighted(headers, header::ACCEPT);
+    let mut best: Option<(Shape, f32)> = None;
+    let mut arrow = false;
+    for (t, q) in &accepted {
+        let shape = match t.as_str() {
+            CSV => Shape::Csv,
+            crate::deploy::NDJSON => Shape::Ndjson,
+            "application/json" | "application/*" | "*/*" => Shape::Json,
+            ARROW => {
+                arrow |= *q > 0.0;
+                continue;
+            }
+            _ => continue,
+        };
+        if *q > 0.0 && best.is_none_or(|(_, b)| *q > b) {
+            best = Some((shape, *q));
+        }
     }
-    Ok((status, Json(described(app, record, how, page).await?)).into_response())
+    match best {
+        Some((shape, _)) => Ok(shape),
+        None if arrow => Err(ApiError(
+            StatusCode::NOT_ACCEPTABLE,
+            "NotAcceptable",
+            "Arrow is no longer served: ask for application/json (a page), application/x-ndjson or text/csv (the whole result)".into(),
+        )),
+        None => Ok(Shape::Json),
+    }
 }
 
-/// The record as JSON, with how the request was met and, when the run
-/// succeeded, a page of its rows.
-pub(crate) async fn described(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)) -> Result<Value, ApiError> {
-    let mut body = serde_json::to_value(&record).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+/// Whether the request takes a gzipped body: `gzip` or `*` with a
+/// quality above zero.
+fn takes_gzip(headers: &HeaderMap) -> bool {
+    let codings = weighted(headers, header::ACCEPT_ENCODING);
+    match codings.iter().find(|(c, _)| c == "gzip").or_else(|| codings.iter().find(|(c, _)| c == "*")) {
+        Some((_, q)) => *q > 0.0,
+        None => false,
+    }
+}
+
+/// The record as an answer: with its rows when it has them, 202 while
+/// it has not ended. As JSON, a page of the rows; as NDJSON or CSV, all
+/// of them, sent as they are kept or made from them a member at a time.
+async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64), headers: &HeaderMap) -> Result<Response, ApiError> {
+    let status = if record.status.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
+    if record.status != Status::Succeeded {
+        return Ok((status, Json(head(&record, how)?)).into_response());
+    }
+    let (runs, read) = (app.runs.clone(), record.clone());
+    // Fetched from the object store first, when another node made it.
+    let lines = blocking(move || runs.rows(&read).and_then(|dir| zsql_exec::Lines::open(&dir)).map_err(internal)).await?;
+    let gzip = takes_gzip(headers);
+    match shape_of(headers)? {
+        Shape::Csv => Ok(streamed(&record, CSV, gzip, move |emit| lines.csv(gzip, emit))),
+        Shape::Ndjson => {
+            let mut first = head(&record, how)?;
+            first["columns"] = Value::Array(zsql_exec::json::columns(&lines.schema()));
+            let mut first =
+                serde_json::to_vec(&first).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+            first.push(b'\n');
+            Ok(streamed(&record, crate::deploy::NDJSON, gzip, move |emit| {
+                if gzip {
+                    emit(gzipped(&first)?)?;
+                    lines.each_gzip(emit)
+                } else {
+                    emit(first)?;
+                    lines.each_plain(emit)
+                }
+            }))
+        }
+        Shape::Json => {
+            let (body, text) = blocking(move || paged(&record, how, &lines, page)).await?;
+            // The rows are spliced in as the lines they are kept as: each
+            // is a JSON array already, and none is parsed to be written
+            // out again.
+            let mut bytes =
+                serde_json::to_vec(&body).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+            bytes.pop();
+            bytes.extend_from_slice(b",\"rows\":[");
+            for (i, line) in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()).enumerate() {
+                if i > 0 {
+                    bytes.push(b',');
+                }
+                bytes.extend_from_slice(line);
+            }
+            bytes.extend_from_slice(b"]}");
+            let mut response = (status, bytes).into_response();
+            response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+            response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept"));
+            Ok(response)
+        }
+    }
+}
+
+fn gzipped(bytes: &[u8]) -> zsql_exec::Result<Vec<u8>> {
+    use std::io::Write;
+    let io = |e| zsql_exec::Error::Io("the response".into(), e);
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(bytes).map_err(io)?;
+    e.finish().map_err(io)
+}
+
+/// The record without its rows: how the request was met and how long
+/// the result answers.
+fn head(record: &Record, how: Option<How>) -> Result<Value, ApiError> {
+    let mut body = serde_json::to_value(record).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
     if let Some(how) = how {
         body["cache"] = json!(match how {
             How::Hit => "hit",
@@ -383,28 +506,45 @@ pub(crate) async fn described(app: &Shared, record: Record, how: Option<How>, pa
             };
         }
     }
-    if record.status == Status::Succeeded {
-        let (runs, read) = (app.runs.clone(), record.clone());
-        let (offset, limit) = page;
-        let total = record.row_count.unwrap_or(0);
-        let (columns, rows) = blocking(move || {
-            // Fetched from the object store first, when another node made it.
-            let path = runs.rows(&read).map_err(internal)?;
-            let page = zsql_exec::page(&path, offset, limit).map_err(internal)?;
-            Ok((zsql_exec::json::columns(&page.schema), zsql_exec::json::rows(&page).map_err(internal)?))
-        })
-        .await?;
-        body["offset"] = json!(offset);
-        body["limit"] = json!(limit);
-        // Whether this page reaches the end of the result: it came back
-        // short, or it ends where the rows do. A statement that changed
-        // rows and returned none is complete, whatever it changed.
-        let returned = rows.len() as u64;
-        body["complete"] = json!(returned < limit || offset + returned >= total);
-        body["columns"] = Value::Array(columns);
-        body["rows"] = Value::Array(rows);
-    }
     Ok(body)
+}
+
+/// The record with a page's place and columns, and the page's rows as
+/// the lines they are kept as.
+fn paged(record: &Record, how: Option<How>, lines: &zsql_exec::Lines, (offset, limit): (u64, u64)) -> Result<(Value, Vec<u8>), ApiError> {
+    let mut body = head(record, how)?;
+    let (text, returned) = lines.page(offset, limit).map_err(internal)?;
+    let total = record.row_count.unwrap_or(0);
+    body["offset"] = json!(offset);
+    body["limit"] = json!(limit);
+    // Whether this page reaches the end of the result: it came back
+    // short, or it ends where the rows do. A statement that changed
+    // rows and returned none is complete, whatever it changed.
+    body["complete"] = json!(returned < limit || offset + returned >= total);
+    body["columns"] = Value::Array(zsql_exec::json::columns(&lines.schema()));
+    Ok((body, text))
+}
+
+/// The record as JSON, with how the request was met and, when the run
+/// succeeded, a page of its rows: for a tool, which is handed a value.
+pub(crate) async fn described(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)) -> Result<Value, ApiError> {
+    if record.status != Status::Succeeded {
+        return head(&record, how);
+    }
+    let runs = app.runs.clone();
+    blocking(move || {
+        let lines = runs.rows(&record).and_then(|dir| zsql_exec::Lines::open(&dir)).map_err(internal)?;
+        let (mut body, text) = paged(&record, how, &lines, page)?;
+        let rows = text
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(serde_json::from_slice)
+            .collect::<Result<Vec<Value>, _>>()
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+        body["rows"] = Value::Array(rows);
+        Ok(body)
+    })
+    .await
 }
 
 /// A run asked for by a tool: a spec under the context the connection
@@ -438,21 +578,31 @@ pub(crate) async fn result_for_tool(app: &Shared, org: &str, id: String, wait: D
     described(app, record, None, page).await
 }
 
-/// The whole result as an Arrow stream, read from its file and sent a
-/// batch at a time: neither end holds more than the batch in hand.
-fn arrow_stream(path: std::path::PathBuf, record: &Record) -> Response {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(4);
+/// A whole result made on a blocking thread and sent as it is made:
+/// neither end holds more than a few pieces of it.
+fn streamed(
+    record: &Record,
+    content_type: &'static str,
+    gzip: bool,
+    make: impl FnOnce(&mut dyn FnMut(Vec<u8>) -> zsql_exec::Result<()>) -> zsql_exec::Result<()> + Send + 'static,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
     tokio::task::spawn_blocking(move || {
-        let sent = zsql_exec::arrow_stream(&path, |bytes| {
+        let mut emit = |bytes: Vec<u8>| {
             tx.blocking_send(Ok(bytes))
                 .map_err(|_| zsql_exec::Error::Io("the response".into(), std::io::Error::other("the reader went away")))
-        });
-        if let Err(e) = sent {
+        };
+        if let Err(e) = make(&mut emit) {
             let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
         }
     });
     let mut response = Response::new(Body::from_stream(Chunks(rx)));
-    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(ARROW));
+    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type));
+    if gzip {
+        response.headers_mut().insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
+    }
+    // A shared cache keeps one answer per shape and per encoding.
+    response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept, accept-encoding"));
     if let Ok(id) = header::HeaderValue::from_str(&record.id) {
         response.headers_mut().insert("zsql-result-id", id);
     }
@@ -481,7 +631,7 @@ pub(crate) async fn run(
     let planning = app.clone();
     let (record, how, wait) = blocking(move || submit(&planning, &org, &uid, &branch, req)).await?;
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, Some(how), page, wants_arrow(&headers)).await
+    answer(&app, record, Some(how), page, &headers).await
 }
 
 pub(crate) async fn result(
@@ -495,7 +645,7 @@ pub(crate) async fn result(
     let wait = wait_of(q.wait, Duration::ZERO)?;
     let record = of_org(&app, &org, &id).await?;
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, None, page, wants_arrow(&headers)).await
+    answer(&app, record, None, page, &headers).await
 }
 
 pub(crate) async fn cancel(State(app): State<Shared>, Org(org): Org, Params((id,)): Params<(String,)>) -> Result<Response, ApiError> {
@@ -506,7 +656,7 @@ pub(crate) async fn cancel(State(app): State<Shared>, Org(org): Org, Params((id,
     // A running statement stops when its read next looks; give it a
     // moment, so the usual answer says `cancelled` and not `running`.
     let record = settled(&app, record, Duration::from_secs(2)).await?;
-    answer(&app, record, None, (0, 1), false).await
+    answer(&app, record, None, (0, 1), &HeaderMap::new()).await
 }
 
 /// What changed, for results that read it to stop answering.

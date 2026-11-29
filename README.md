@@ -150,7 +150,7 @@ the model, joins and security in about ten minutes.
   fields; a near miss is corrected and reported.
 - **Runs it, when you want it to.** The server runs the statement it
   planned on the datasource the plan chose and returns typed rows, as
-  JSON or Arrow, now or by an id to ask again with. Or it only plans,
+  JSON, NDJSON or CSV, now or by an id to ask again with. Or it only plans,
   and you run the statement yourself: nothing connects until a run is
   asked for.
 - **Remembers the answer.** A result answers the same question again
@@ -198,7 +198,7 @@ still take on, and `fields`, `tables` and `values` read the catalog.
 5. The request waits `query_wait_time` (ten seconds unless the
    datasource says). Ready in time, the rows are in the answer.
    Otherwise the answer is the id, and `GET /results/{id}` returns the
-   rows a page at a time, or whole as Arrow; `DELETE` cancels.
+   rows a page at a time, or whole as NDJSON or CSV; `DELETE` cancels.
 
 `POST .../sql-exec` runs one statement of the caller's own, as
 written. It is never cached and it may write: what a credential may do

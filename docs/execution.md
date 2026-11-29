@@ -211,7 +211,9 @@ role is ambient by nature and still serves both.
 
 ## The answer
 
-JSON unless the request's `Accept` asks for Arrow.
+JSON, unless the request's `Accept` prefers `application/x-ndjson` or
+`text/csv`. Arrow is not served: asked for alone, it is refused with
+406 (`docs/cache-format.md`).
 
 ```json
 {
@@ -225,7 +227,11 @@ Values are typed: numbers, booleans, `null`, strings; a decimal as a
 string, since a JSON number loses digits; dates and timestamps as ISO
 strings; arrays and structs as JSON arrays and objects. JSON is paged
 with `offset` and `limit`, 10,000 rows a page by default and 100,000 at
-most. Arrow is the whole result as a stream.
+most. NDJSON is the whole result: the record and its columns on the
+first line, then a row a line. CSV is the whole result too: a header of
+the column names, then a row a line, a null an empty field. Either is
+gzipped when the request's `Accept-Encoding` takes gzip, and NDJSON's
+rows are then the stored gzip members, sent as they are on disk.
 
 ## What an operator sets
 

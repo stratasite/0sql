@@ -10,6 +10,7 @@
 //! become a warehouse login.
 
 use crate::error::{Error, Result};
+use crate::lines::{layout_file, rows_file, LAYOUT_FILE, ROWS_FILE};
 use futures_util::StreamExt;
 use object_store::path::Path as Key;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
@@ -86,10 +87,17 @@ impl Objects {
         &self.named
     }
 
-    /// Where a result's rows go: `cache/<id>/rows.arrow` under the
-    /// store's own prefix.
+    /// Where a result's rows go: `cache/<id>/rows.jsonl.gz` under the
+    /// store's own prefix. Their layout goes beside them.
     pub fn key_of(&self, id: &str) -> String {
-        self.base.clone().join(PREFIX).join(id).join("rows.arrow").to_string()
+        self.base.clone().join(PREFIX).join(id).join(ROWS_FILE).to_string()
+    }
+
+    /// Where the layout of the rows at `rows_key` is: beside them. A key
+    /// that is not a result's rows in this build's format has none.
+    pub fn layout_key(rows_key: &str) -> Option<String> {
+        let at = rows_key.strip_suffix(ROWS_FILE)?;
+        (at.is_empty() || at.ends_with('/')).then(|| format!("{at}{LAYOUT_FILE}"))
     }
 
     fn on<T>(&self, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -97,10 +105,21 @@ impl Objects {
         runtime.block_on(work)
     }
 
-    /// Sends a result's file, whole or in parts, and says where it went.
-    /// Nothing is at the key until all of it is.
-    pub fn upload(&self, id: &str, file: &Path) -> Result<String> {
+    /// Sends a result's rows and then their layout, from the directory
+    /// they were written to, and says where the rows went. A reader goes
+    /// by the layout, which is not there until the rows are.
+    pub fn upload(&self, id: &str, dir: &Path) -> Result<String> {
         let key = self.key_of(id);
+        self.upload_file(&key, &rows_file(dir))?;
+        let layout = Self::layout_key(&key).unwrap_or_default();
+        self.upload_file(&layout, &layout_file(dir))?;
+        Ok(key)
+    }
+
+    /// Sends a file, whole or in parts. Nothing is at the key until all
+    /// of it is.
+    fn upload_file(&self, key: &str, file: &Path) -> Result<()> {
+        let key = key.to_string();
         let at = Key::parse(&key).map_err(|e| failed(&key, e))?;
         let size = std::fs::metadata(file).map_err(|e| Error::Io(file.display().to_string(), e))?.len();
         let mut source = std::fs::File::open(file).map_err(|e| Error::Io(file.display().to_string(), e))?;
@@ -126,8 +145,7 @@ impl Objects {
             }
             parts.finish().await.map_err(|e| failed(&key, e))?;
             Ok(())
-        })?;
-        Ok(key)
+        })
     }
 
     /// Puts `bytes` at `path` beneath the store's own prefix, whole,
@@ -168,9 +186,18 @@ impl Objects {
         .map(|put| put.then_some(key))
     }
 
-    /// Fetches a result's rows to `to`, written beside it and renamed,
-    /// so a reader finds the whole file or none.
-    pub fn download(&self, key: &str, to: &Path) -> Result<()> {
+    /// Fetches a result's rows and then their layout into `dir`. Each
+    /// is written beside where it goes and renamed, the layout last, so
+    /// a reader that finds the layout finds the rows whole.
+    pub fn download(&self, key: &str, dir: &Path) -> Result<()> {
+        let Some(layout) = Self::layout_key(key) else {
+            return Err(Error::RowsFormat(key.to_string(), "not rows this build reads".into()));
+        };
+        self.download_file(key, &rows_file(dir))?;
+        self.download_file(&layout, &layout_file(dir))
+    }
+
+    fn download_file(&self, key: &str, to: &Path) -> Result<()> {
         let at = Key::parse(key).map_err(|e| failed(key, e))?;
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.display().to_string(), e))?;
@@ -249,13 +276,21 @@ impl Objects {
         for rest in &below {
             let mut full: Vec<&str> = path.to_vec();
             full.extend(rest.iter().map(String::as_str));
-            self.delete(&self.path_key(&full))?;
+            self.delete_one(&self.path_key(&full))?;
         }
         Ok(below.len())
     }
 
-    /// Removes a result's rows. One that is already gone is gone.
+    /// Removes a result's rows and their layout. What is already gone is
+    /// gone.
     pub fn delete(&self, key: &str) -> Result<()> {
+        if let Some(layout) = Self::layout_key(key) {
+            self.delete_one(&layout)?;
+        }
+        self.delete_one(key)
+    }
+
+    fn delete_one(&self, key: &str) -> Result<()> {
         let at = Key::parse(key).map_err(|e| failed(key, e))?;
         self.on(async {
             match self.store.delete(&at).await {

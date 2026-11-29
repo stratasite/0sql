@@ -39,8 +39,6 @@ duckdb = { version = "1.20000.0", features = ["bundled"] }
 regex = "1"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-# Reading an Arrow answer back, to see that it is one.
-arrow-ipc = "60"
 
 [lints]
 workspace = true

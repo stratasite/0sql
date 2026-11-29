@@ -303,6 +303,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
 dependencies = [
  "bitflags 2.13.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -4724,7 +4726,6 @@ name = "zsql-server"
 version = "0.7.4"
 dependencies = [
  "anyhow",
- "arrow-ipc",
  "axum",
  "duckdb",
  "flate2",

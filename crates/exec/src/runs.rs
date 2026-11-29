@@ -10,10 +10,11 @@
 
 use crate::engine::{rfc3339, unix_now};
 use crate::error::{Error, Result};
+use crate::lines::{layout_file, rows_file, ROWS_FILE};
 use crate::objects::Objects;
 use crate::record::{Kind, Record, Status};
 use crate::registry::{Registry, RESTARTED};
-use crate::store::{rows_file, Store};
+use crate::store::Store;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -366,8 +367,8 @@ impl Runs {
         Ok(Some(record))
     }
 
-    /// Where a finished run's rows are on this node's disk, once they
-    /// are: a result another node made is fetched from the object store
+    /// The directory a finished run's rows are in on this node's disk,
+    /// once they are: a result another node made is fetched from the object store
     /// first, and later readers find it here.
     pub fn rows(&self, record: &Record) -> Result<PathBuf> {
         self.inner.rows(record)
@@ -500,12 +501,23 @@ impl Inner {
     /// Whether a stored result can be read from here: its rows are on
     /// this disk, or in a store this node can fetch them from.
     fn readable(&self, record: &Record) -> bool {
-        rows_file(&self.store.dir_of(&record.id)).exists() || (self.objects.is_some() && record.object_store_path.is_some())
+        layout_file(&self.store.dir_of(&record.id)).exists()
+            || (self.objects.is_some() && record.object_store_path.as_deref().is_some_and(|key| key.ends_with(ROWS_FILE)))
     }
 
     fn rows(&self, record: &Record) -> Result<PathBuf> {
-        let path = rows_file(&self.store.dir_of(&record.id));
-        if !path.exists() {
+        let dir = self.store.dir_of(&record.id);
+        let path = rows_file(&dir);
+        if !layout_file(&dir).exists() {
+            // Rows an earlier build kept in another format are no rows here:
+            // the question runs again.
+            let earlier = Error::NotFound(format!(
+                "{}: its rows were kept by an earlier build in a format this one does not read; ask the question again",
+                record.id
+            ));
+            if record.object_store_path.as_deref().is_some_and(|key| Objects::layout_key(key).is_none()) || foreign(&dir) {
+                return Err(earlier);
+            }
             let (Some(objects), Some(key)) = (&self.objects, &record.object_store_path) else {
                 return Err(Error::NotFound(format!(
                     "{}: its rows are on another node ({}) and there is no object store to read them from",
@@ -513,16 +525,17 @@ impl Inner {
                 )));
             };
             self.make_room()?;
-            objects.download(key, &path)?;
+            objects.download(key, &dir)?;
         }
         // Read now: the last to be read is the last to be evicted.
         if let Ok(file) = std::fs::File::open(&path) {
             let _ = file.set_modified(std::time::SystemTime::now());
         }
-        Ok(path)
+        Ok(dir)
     }
 
-    /// Each result on this disk: its id, its size and when it was last read.
+    /// Each result on this disk: its id, the size of all its files and
+    /// when it was last read.
     fn on_disk(&self) -> Vec<(String, PathBuf, u64, std::time::SystemTime)> {
         let mut found = Vec::new();
         let Ok(shards) = std::fs::read_dir(self.store.root()) else { return found };
@@ -534,9 +547,14 @@ impl Inner {
                 if id.contains(".tmp-") {
                     continue;
                 }
-                let meta = std::fs::metadata(rows_file(&dir.path()));
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let read = meta.and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                // Every file of it counts, whatever build wrote it.
+                let size = std::fs::read_dir(dir.path())
+                    .map(|files| files.flatten().filter_map(|f| f.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
+                    .unwrap_or(0);
+                let read = std::fs::metadata(rows_file(&dir.path()))
+                    .or_else(|_| std::fs::metadata(dir.path()))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
                 found.push((id, dir.path(), size, read));
             }
         }
@@ -625,7 +643,8 @@ impl Inner {
                         && !r.dirty
                         && r.expires_at.as_deref().and_then(crate::engine::parse_rfc3339).is_some_and(|until| until > now))
             });
-            if !answers && std::fs::remove_dir_all(&dir).is_ok() {
+            // Rows an earlier build kept in another format never answer.
+            if (!answers || foreign(&dir)) && std::fs::remove_dir_all(&dir).is_ok() {
                 cleared += 1;
             }
         }
@@ -697,7 +716,7 @@ impl Inner {
                     // until it is there: other nodes read it from there,
                     // and whoever configured it meant it to be used.
                     if let Some(objects) = &self.objects {
-                        match objects.upload(&record.id, &rows_file(&dir)) {
+                        match objects.upload(&record.id, &dir) {
                             Ok(key) => record.object_store_path = Some(key),
                             Err(e) => {
                                 let _ = std::fs::remove_dir_all(&dir);
@@ -816,4 +835,11 @@ fn disk_bytes(dir: &Path) -> Option<u64> {
 #[cfg(not(unix))]
 fn disk_bytes(_dir: &Path) -> Option<u64> {
     None
+}
+
+/// Whether a result's directory holds rows an earlier build kept: the
+/// Arrow file 0.7 wrote, and no layout of this build's beside it. Only
+/// that: a directory a fetch has just made is empty for a moment.
+fn foreign(dir: &std::path::Path) -> bool {
+    dir.join("rows.arrow").exists() && !layout_file(dir).exists()
 }
