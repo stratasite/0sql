@@ -74,6 +74,18 @@ on what a query hands back hold what they come to in memory. A source or a node 
   one holds that context's view, whoever the application then lets read
   the dataset; the application should say so before such a dataset is
   shared. The server never keeps a context.
+- **A query's rows reach data prep through the run's cache,** which
+  keeps them as JSON lines (`docs/cache-format.md`). They are read back
+  typed by the schema the warehouse answered with: integers, floats,
+  booleans and text as themselves; decimals, dates, times and
+  timestamps parsed from their text; lists, structs, binary, intervals
+  and durations as their text, which a dataset holds them as anyway. A
+  column with any value that does not parse back exactly, such as a
+  timestamp past the year 9999 or DuckDB's `infinity`, comes back as
+  text whole, and is met with the source's established type as any
+  snapshot is: a source that holds it as a timestamp refuses the
+  snapshot and names the values. A blend's model part is read the same
+  way.
 - **Who may create one is decided in front** too: by the routes the
   application forwards. `ZSQL_DATASETS=off` turns the feature off as a
   whole.
