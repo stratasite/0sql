@@ -84,10 +84,13 @@ impl Batches {
         Batches { schema, batches }
     }
 
-    /// Every cell as the text it prints as; a null stays a null.
+    /// Every cell as the text it prints as; a null stays a null. An
+    /// infinite date or timestamp is `infinity` or `-infinity`, and any
+    /// other value the formatter cannot print, a date past the calendar
+    /// it knows, is a null rather than the formatter's error.
     pub fn to_text(&self) -> Result<Rows> {
         let fail = |e: arrow_schema::ArrowError| Error::Query("result".into(), format!("rendering a value: {e}"));
-        let options = FormatOptions::default();
+        let options = FormatOptions::default().with_display_error(false);
         let mut rows: Vec<Vec<Option<String>>> = Vec::with_capacity(self.num_rows());
         for batch in &self.batches {
             let columns: Vec<ArrayRef> = batch.columns().iter().map(printable).collect::<std::result::Result<_, _>>().map_err(fail)?;
@@ -107,7 +110,11 @@ impl Batches {
                             if c.is_null(i) {
                                 return None;
                             }
-                            let text = f.value(i).to_string();
+                            if let Some(word) = infinite(c.as_ref(), i) {
+                                return Some(word.to_string());
+                            }
+                            let mut text = String::new();
+                            f.value(i).write(&mut text).ok()?;
                             Some(if *trim { trim_zeros(text) } else { text })
                         })
                         .collect(),
@@ -170,6 +177,31 @@ fn trim_zeros(text: String) -> String {
 /// cannot be printed without a time zone database, which is not built
 /// in; it is the same instant at offset `+00:00`, which can, so that is
 /// how it is printed. Wherever it sits: a struct's field, a list's item.
+/// Whether a date or timestamp is infinite, and which way: the largest
+/// value its type holds, or the smallest. DuckDB's `-infinity` is the
+/// largest negated and Postgres's the minimum; both are `-infinity`.
+pub fn infinite(column: &dyn Array, i: usize) -> Option<&'static str> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::*;
+    use arrow_schema::TimeUnit;
+    let (v, max) = match column.data_type() {
+        DataType::Date32 => (column.as_primitive::<Date32Type>().value(i) as i64, i32::MAX as i64),
+        DataType::Date64 => (column.as_primitive::<Date64Type>().value(i), i64::MAX),
+        DataType::Timestamp(TimeUnit::Second, _) => (column.as_primitive::<TimestampSecondType>().value(i), i64::MAX),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => (column.as_primitive::<TimestampMillisecondType>().value(i), i64::MAX),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => (column.as_primitive::<TimestampMicrosecondType>().value(i), i64::MAX),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => (column.as_primitive::<TimestampNanosecondType>().value(i), i64::MAX),
+        _ => return None,
+    };
+    if v == max {
+        Some("infinity")
+    } else if v == -max || v == -max - 1 {
+        Some("-infinity")
+    } else {
+        None
+    }
+}
+
 fn printable(column: &ArrayRef) -> std::result::Result<ArrayRef, arrow_schema::ArrowError> {
     let wanted = printable_type(column.data_type());
     if &wanted == column.data_type() {
@@ -278,6 +310,39 @@ mod tests {
         assert_eq!(rows[0][2].as_deref(), Some("1970-01-01T05:30:00+05:30"), "an offset zone is printed as it was");
         // What is kept is what arrived: only the printing changes.
         assert_eq!(b.schema.field(0).data_type(), &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into())));
+    }
+
+    /// DuckDB's infinite dates and timestamps, as its Arrow hands them
+    /// over, print as `infinity` and `-infinity`; a value past what the
+    /// calendar knows that is not one of them prints as a null, never as
+    /// the formatter's error.
+    #[test]
+    fn infinite_dates_and_timestamps_print_as_words() {
+        let db = ::duckdb::Connection::open_in_memory().unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT * FROM (VALUES
+                    ('infinity'::DATE, 'infinity'::TIMESTAMP, 'infinity'::TIMESTAMPTZ, 'infinity'::TIMESTAMP_MS),
+                    ('-infinity'::DATE, '-infinity'::TIMESTAMP, '-infinity'::TIMESTAMPTZ, '-infinity'::TIMESTAMP_MS),
+                    ('2026-01-02'::DATE, '2026-01-02 03:04:05'::TIMESTAMP, NULL, NULL)
+                ) t(d, ts, tsz, ms)",
+            )
+            .unwrap();
+        let batches: Vec<RecordBatch> = stmt.query_arrow([]).unwrap().collect();
+        let b = Batches { schema: batches[0].schema(), batches };
+        let rows = b.to_text().unwrap().rows;
+        fn words(r: &[Option<String>]) -> Vec<Option<&str>> {
+            r.iter().map(|v| v.as_deref()).collect()
+        }
+        assert_eq!(words(&rows[0]), [Some("infinity"); 4]);
+        assert_eq!(words(&rows[1]), [Some("-infinity"); 4]);
+        assert_eq!(words(&rows[2]), [Some("2026-01-02"), Some("2026-01-02T03:04:05"), None, None]);
+
+        let past: ArrayRef = Arc::new(arrow_array::TimestampMicrosecondArray::from(vec![Some(i64::MAX - 1), Some(0)]));
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("ts", past.data_type().clone(), true)]));
+        let b = Batches { schema: schema.clone(), batches: vec![RecordBatch::try_new(schema, vec![past]).unwrap()] };
+        let rows = b.to_text().unwrap().rows;
+        assert_eq!((rows[0][0].as_deref(), rows[1][0].as_deref()), (None, Some("1970-01-01T00:00:00")));
     }
 
     /// A NUMERIC from BigQuery's driver: nine places whatever the value.

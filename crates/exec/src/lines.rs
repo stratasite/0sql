@@ -684,7 +684,7 @@ fn typed(schema: &SchemaRef, groups: Vec<Vec<ArrayRef>>, path: &Path) -> Result<
     let mut columns: Vec<Vec<ArrayRef>> = vec![Vec::with_capacity(schema.fields().len()); groups.len()];
     for (c, field) in schema.fields().iter().enumerate() {
         let target = field.data_type();
-        let as_text = || Field::new(field.name(), DataType::Utf8, field.is_nullable());
+        let as_text = || Field::new(field.name(), DataType::Utf8, field.is_nullable()).with_metadata(field.metadata().clone());
         let made: Option<Vec<ArrayRef>> = match way(target) {
             Way::AsText => None,
             Way::Parse => groups.iter().map(|g| parse(&g[c], target, &options)).collect(),
@@ -723,6 +723,55 @@ fn typed(schema: &SchemaRef, groups: Vec<Vec<ArrayRef>>, path: &Path) -> Result<
 /// then labeled with its zone: its values are the same instants either
 /// way, and the label needs no time zone database to put on.
 fn parse(text: &ArrayRef, target: &DataType, options: &arrow_cast::CastOptions) -> Option<ArrayRef> {
+    let words = infinities(text, target);
+    if words.is_empty() {
+        return parse_plain(text, target, options);
+    }
+    // `infinity` and `-infinity` are what an infinite date or timestamp
+    // was written as: parsed without them, then put back as the largest
+    // value and its negation, which is what DuckDB holds them as.
+    let s = text.as_any().downcast_ref::<StringArray>()?;
+    let nulled: StringArray =
+        (0..s.len()).map(|i| if words.iter().any(|(at, _)| *at == i) || s.is_null(i) { None } else { Some(s.value(i)) }).collect();
+    let parsed = parse_plain(&(Arc::new(nulled) as ArrayRef), target, options)?;
+    let t = parsed.data_type().clone();
+    let data = parsed.to_data();
+    let patched = if t == DataType::Date32 {
+        let a = arrow_array::Int32Array::from(data.into_builder().data_type(DataType::Int32).build().ok()?);
+        let mut v: Vec<Option<i32>> = a.iter().collect();
+        for &(at, up) in &words {
+            v[at] = Some(if up { i32::MAX } else { -i32::MAX });
+        }
+        arrow_array::Int32Array::from(v).into_data()
+    } else {
+        let a = Int64Array::from(data.into_builder().data_type(DataType::Int64).build().ok()?);
+        let mut v: Vec<Option<i64>> = a.iter().collect();
+        for &(at, up) in &words {
+            v[at] = Some(if up { i64::MAX } else { -i64::MAX });
+        }
+        Int64Array::from(v).into_data()
+    };
+    Some(make_array(patched.into_builder().data_type(t).build().ok()?))
+}
+
+/// Where a column of dates or timestamps says `infinity` (true) or
+/// `-infinity` (false).
+fn infinities(text: &ArrayRef, target: &DataType) -> Vec<(usize, bool)> {
+    if !matches!(target, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) {
+        return Vec::new();
+    }
+    let Some(s) = text.as_any().downcast_ref::<StringArray>() else { return Vec::new() };
+    (0..s.len())
+        .filter(|&i| !s.is_null(i))
+        .filter_map(|i| match s.value(i) {
+            "infinity" => Some((i, true)),
+            "-infinity" => Some((i, false)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_plain(text: &ArrayRef, target: &DataType, options: &arrow_cast::CastOptions) -> Option<ArrayRef> {
     match target {
         DataType::Timestamp(unit, Some(_)) => {
             let instants = arrow_cast::cast_with_options(text, &DataType::Timestamp(*unit, None), options).ok()?;
@@ -976,6 +1025,61 @@ mod tests {
         assert!(f.value(0).is_nan() && f.value(1) == f64::NEG_INFINITY, "the floats JSON cannot say");
         let st = b.column_by_name("st").unwrap().as_any().downcast_ref::<StringArray>().unwrap();
         assert_eq!((st.value(0), st.is_null(1)), (r#"{"a":7}"#, false), "a nested value is its JSON");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An infinite date or timestamp is kept as `infinity` or
+    /// `-infinity` and comes back as the value it was, so the column
+    /// keeps its type; a column that does fall back to text keeps its
+    /// field's metadata.
+    #[test]
+    fn infinities_come_back_and_text_keeps_its_metadata() {
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("d", Arc::new(Date32Array::from(vec![Some(i32::MAX), Some(-i32::MAX), Some(20_455), None]))),
+            (
+                "ts",
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Some(i64::MAX), Some(i64::MIN), Some(1_767_323_045_123_456), None])
+                        .with_timezone("UTC"),
+                ),
+            ),
+        ];
+        let mut fields: Vec<Field> = columns.iter().map(|(n, a)| Field::new(*n, a.data_type().clone(), true)).collect();
+        let mut lists = ListBuilder::new(Int64Builder::new());
+        for _ in 0..4 {
+            lists.append_value([Some(1)]);
+        }
+        let marked = std::collections::HashMap::from([("zsql.note".to_string(), "kept".to_string())]);
+        fields.push(Field::new("list", lists.finish().data_type().clone(), true).with_metadata(marked.clone()));
+        let mut lists = ListBuilder::new(Int64Builder::new());
+        for _ in 0..4 {
+            lists.append_value([Some(1)]);
+        }
+        let mut arrays: Vec<ArrayRef> = columns.into_iter().map(|(_, a)| a).collect();
+        arrays.push(Arc::new(lists.finish()));
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+        let rows = Batches { schema: schema.clone(), batches: vec![batch] };
+
+        let d = dir("infinite");
+        write(&d, &rows);
+        let lines = Lines::open(&d).unwrap();
+        let (text, _) = lines.page(0, 2).unwrap();
+        assert_eq!(lines_of(&text), [r#"["infinity","infinity",[1]]"#, r#"["-infinity","-infinity",[1]]"#]);
+        let back = lines.batches().unwrap();
+        assert_eq!(back.schema.field(0), schema.field(0), "dates stay dates");
+        assert_eq!(back.schema.field(1), schema.field(1), "timestamps stay timestamps");
+        let b = &back.batches[0];
+        let dates = b.column(0).as_any().downcast_ref::<Date32Array>().unwrap();
+        assert_eq!(dates.iter().collect::<Vec<_>>(), [Some(i32::MAX), Some(-i32::MAX), Some(20_455), None]);
+        let ts = b.column(1).as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
+        assert_eq!(
+            ts.iter().collect::<Vec<_>>(),
+            [Some(i64::MAX), Some(-i64::MAX), Some(1_767_323_045_123_456), None],
+            "-infinity is DuckDB's"
+        );
+        assert_eq!(back.schema.field(2).data_type(), &DataType::Utf8);
+        assert_eq!(back.schema.field(2).metadata().get("zsql.note").map(String::as_str), Some("kept"), "text keeps its field's metadata");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
