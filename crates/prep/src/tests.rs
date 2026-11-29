@@ -254,7 +254,7 @@ fn deletes_are_hard_and_a_source_gone_leaves_its_datasets_answering() {
 fn pushed_rows_are_a_source_and_say_where_they_came_from() {
     let (_dir, prep) = prep();
     let ann = scope();
-    let rows: Vec<serde_json::Map<String, Value>> = serde_json::from_value(json!([
+    let rows: Vec<Row> = serde_json::from_value(json!([
         { "deal": "Acme", "value": 1200, "won": true },
         { "deal": "Globex", "value": 99.5, "stage": "lost" },
     ]))
@@ -267,8 +267,30 @@ fn pushed_rows_are_a_source_and_say_where_they_came_from() {
     assert_eq!(types, [("deal", Text), ("value", Decimal(1)), ("won", Boolean), ("stage", Text)]);
     let page = prep.source_rows(&ann, &s.id, None, 0, 10, &View::default()).unwrap();
     assert_eq!(json_rows(&page)[1], json!(["Globex", "99.5", null, "lost"]));
-    let bad: Vec<serde_json::Map<String, Value>> = serde_json::from_value(json!([{ "a": 1, "A": 2 }])).unwrap();
+    let bad: Vec<Row> = serde_json::from_value(json!([{ "a": 1, "A": 2 }])).unwrap();
     assert!(prep.add_push(&ann, &s.id, Pushed { rows: bad, origin: None }).err().unwrap().to_string().contains("but for case"));
+}
+
+/// A pushed source's columns are in the order the rows first name them,
+/// not sorted, read from the body's own text; a column a row names
+/// twice keeps its first place and its last value.
+#[test]
+fn pushed_columns_keep_the_order_the_rows_give() {
+    let (_dir, prep) = prep();
+    let ann = scope();
+    let pushed: Pushed = serde_json::from_str(
+        r#"{ "rows": [
+            { "z": "last", "a": 1, "m": true },
+            { "q": "new", "a": 2, "a": 3, "z": "again" }
+        ] }"#,
+    )
+    .unwrap();
+    assert_eq!(pushed.rows[1].0.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["q", "a", "z"]);
+    let (s, snap) = prep.create_push(&ann, Named::default(), pushed).unwrap();
+    let names: Vec<&str> = snap.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["z", "a", "m", "q"]);
+    let page = prep.source_rows(&ann, &s.id, None, 0, 10, &View::default()).unwrap();
+    assert_eq!(json_rows(&page), [json!(["last", 1, true, null]), json!(["again", 3, null, "new"])]);
 }
 
 // ---------------------------------------------------------------- steps

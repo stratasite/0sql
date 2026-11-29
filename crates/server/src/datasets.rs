@@ -659,7 +659,11 @@ async fn arrived(app: &Shared, scope: &Scope, query: &Query, record: Record) -> 
     blocking(move || {
         let model = app.model(&scope.org, &scope.project, &query.branch)?;
         let dir = app.runs.rows(&record).map_err(crate::exec::internal)?;
-        let rows = zsql_exec::Lines::open(&dir).and_then(|lines| lines.batches()).map_err(crate::exec::internal)?;
+        let lines = zsql_exec::Lines::open(&dir).map_err(crate::exec::internal)?;
+        // The layout says how many rows there are: one too many for a
+        // dataset is refused before they are parsed.
+        prep(&app)?.query_rows_fit(lines.rows())?;
+        let rows = lines.batches().map_err(crate::exec::internal)?;
         let mut roles = std::collections::BTreeMap::new();
         let mut fields = std::collections::BTreeMap::new();
         for f in rows.schema.fields() {

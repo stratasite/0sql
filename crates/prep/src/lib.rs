@@ -68,7 +68,7 @@ pub use record::{InputPlan, NodeRecord, RunRecord, RunState};
 pub use runs::{query_key, Begun, Checked, Keys, NodeColumns, PreviewRequest, Previewed, Pull, RunRequest, Ticket};
 pub use schema::{Column, ColumnType, Role};
 pub use source::{CsvOptions, Kind, Query, SemanticRead};
-pub use sources::{Named, Pushed, SourceChange};
+pub use sources::{Named, Pushed, Row, SourceChange};
 pub use steps::{SortKey, Step};
 pub use store::{Dataset, Materialization, Snapshot, Source, Store, DIR};
 
@@ -483,6 +483,13 @@ impl Prep {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Refuses a query's result of `n` rows that no dataset could hold,
+    /// before anything reads them: a result kept as text costs a parse
+    /// to type, and one past the cap would be refused after it.
+    pub fn query_rows_fit(&self, n: u64) -> Result<()> {
+        snapshot::query_rows_fit(n, self.settings.max_rows)
     }
 
     /// Takes a source or dataset for one job, and leaves its marker. A

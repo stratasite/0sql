@@ -412,3 +412,39 @@ async fn datasets_can_be_turned_off() {
     assert_eq!(a.status, StatusCode::NOT_FOUND);
     assert!(a.error().contains("ZSQL_DATASETS=off"), "{}", a.body);
 }
+
+/// A pull of more rows than a dataset holds is refused by the count its
+/// result's layout gives, before the rows are read back.
+#[tokio::test]
+async fn a_pull_past_the_row_cap_is_refused() {
+    let data_dir = std::env::temp_dir().join(format!("zsqld-tests-{}-{}", std::process::id(), nanos()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let mut settings = test_prep_settings(&data_dir);
+    settings.max_rows = 2;
+    let dialects: &'static Dialects = Box::leak(Box::new(Dialects::builtin()));
+    let app: Shared = Arc::new(App {
+        dialects,
+        data_dir: data_dir.clone(),
+        models: RwLock::new(HashMap::new()),
+        admission: Admission::new(&AdmissionCounts::default()),
+        mcp: mcp::Settings::builtin(),
+        deploying: std::sync::Mutex::new(()),
+        runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
+        default_sql_limit: None,
+        prep: Some(Arc::new(zsql_prep::Prep::open(&data_dir, settings).unwrap())),
+    });
+    let s = Server { router: router(app.clone()), app, data_dir };
+    let a = s.deploy(CS, "main", archive(CS, "main")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    let file = sales("cap");
+    let connection = json!({ "file": file.to_str().unwrap() });
+    let a = s.post_json(&format!("/projects/{CS}/sources?kind=query"), json!({ "branch": "main", "expr": "category asc, revenue" })).await;
+    let src = a.body["source"]["id"].as_str().unwrap().to_string();
+    let id = s.post_json(&format!("/projects/{CS}/datasets"), json!({ "name": "revenue" })).await.body["id"].as_str().unwrap().to_string();
+    let graph = json!({ "nodes": [{ "id": "rev", "kind": "source", "source": src }, { "id": "out", "kind": "output", "input": "rev" }] });
+    let a = s
+        .post_json(&format!("/projects/{CS}/runs"), json!({ "id": "cap-1", "dataset": id, "graph": graph, "connection": connection }))
+        .await;
+    assert_eq!(a.body["state"], "failed", "{}", a.body);
+    assert!(a.body.to_string().contains("the query returned 3 rows, more than the 2 a dataset holds"), "{}", a.body);
+}
