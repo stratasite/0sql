@@ -39,9 +39,9 @@ pub struct Query {
 }
 
 /// What a semantic snapshot was made by: where and when the spec ran,
-/// as what SQL, and for whom. The context itself is never kept, only a
-/// fingerprint of it; nor is the run's result id, which expires with the
-/// cache.
+/// as what SQL, and for whom. The context itself is never kept, only the
+/// key of the statement it planned to; nor is the run's result id, which
+/// expires with the cache.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SemanticRead {
     pub branch: String,
@@ -52,7 +52,9 @@ pub struct SemanticRead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expr: Option<String>,
     pub sql_sha256: String,
-    /// The hash of the security context it ran under.
+    /// The key of the statement it ran: `query_key` of the datasource
+    /// and the planned SQL, into which the security context is already
+    /// folded. A later run reads the snapshot only under the same key.
     pub context: String,
     /// Each column's field in the model, by uid, where it is one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

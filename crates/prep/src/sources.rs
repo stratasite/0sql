@@ -19,9 +19,46 @@ const SNAPSHOTS_KEPT: usize = 20;
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pushed {
-    pub rows: Vec<serde_json::Map<String, serde_json::Value>>,
+    pub rows: Vec<Row>,
     #[serde(default)]
     pub origin: Option<serde_json::Value>,
+}
+
+/// A pushed row: its columns and values in the order the row gave them.
+/// `serde_json::Map` sorts its keys in this build, which would lose the
+/// order a source's columns are made in. A column named twice keeps its
+/// first place and its last value, as an object read into a map would.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row(pub Vec<(String, serde_json::Value)>);
+
+impl Row {
+    /// Sets `name` to `value`, where it already is or at the end.
+    pub fn set(&mut self, name: String, value: serde_json::Value) {
+        match self.0.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, v)) => *v = value,
+            None => self.0.push((name, value)),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Row {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Row, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Row;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a row: an object of column to value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Row, A::Error> {
+                let mut row = Row(Vec::with_capacity(map.size_hint().unwrap_or(0)));
+                while let Some((name, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    row.set(name, value);
+                }
+                Ok(row)
+            }
+        }
+        d.deserialize_map(Visit)
+    }
 }
 
 /// A new source's or dataset's name and description.

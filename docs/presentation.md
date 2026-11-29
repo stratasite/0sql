@@ -6,7 +6,7 @@ engine. A client formats a value first, then renders the formatted text
 by its display type, and leaves a hidden column out of what it shows.
 The engine checks all three where they are written, keeps each in one
 shape, and sends them out with every result column. It never applies one:
-rows come back raw in JSON, CSV and Arrow, as the warehouse returned them.
+rows come back raw in JSON, NDJSON and CSV, as the warehouse returned them.
 
 `crates/semantic/src/presentation.rs` holds the rules, and the loader,
 the spec and the planner all call it.

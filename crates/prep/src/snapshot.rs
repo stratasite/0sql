@@ -54,24 +54,23 @@ pub(crate) fn from_texts(
 /// to value, as columns of text and the types they are inferred as. A
 /// column is every name any row has, in the order first seen; a value
 /// that is not a scalar is kept as its JSON.
-pub(crate) fn pushed(
-    rows: &[serde_json::Map<String, serde_json::Value>],
-    max_rows: usize,
-) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Option<String>>>)> {
+pub(crate) fn pushed(rows: &[crate::sources::Row], max_rows: usize) -> Result<(Vec<(String, ColumnType)>, Vec<Vec<Option<String>>>)> {
     use crate::source::{COLUMN_LIMIT, FIELD_LIMIT};
     if rows.len() > max_rows {
         return Err(Error::Unprocessable(format!("{} rows were pushed, more than the {max_rows} a dataset holds", rows.len())));
     }
     let mut names: Vec<String> = Vec::new();
+    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for r in rows {
-        for k in r.keys() {
-            if !names.iter().any(|n| n == k) {
+        for (k, _) in &r.0 {
+            if !at.contains_key(k.as_str()) {
                 if names.iter().any(|n| n.eq_ignore_ascii_case(k)) {
                     return Err(Error::Unprocessable(format!("two columns are named '{k}', but for case")));
                 }
                 if k.trim().is_empty() {
                     return Err(Error::Unprocessable("a pushed row has a column with no name".into()));
                 }
+                at.insert(k.as_str(), names.len());
                 names.push(k.clone());
             }
         }
@@ -79,20 +78,20 @@ pub(crate) fn pushed(
             return Err(Error::Unprocessable(format!("the rows have more than {COLUMN_LIMIT} columns")));
         }
     }
-    let mut values: Vec<Vec<Option<String>>> = vec![Vec::with_capacity(rows.len()); names.len()];
-    for r in rows {
-        for (i, n) in names.iter().enumerate() {
-            let v = match r.get(n) {
-                None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::String(s)) => Some(s.clone()),
-                Some(serde_json::Value::Bool(b)) => Some(b.to_string()),
-                Some(serde_json::Value::Number(x)) => Some(x.to_string()),
-                Some(other) => Some(other.to_string()),
+    let mut values: Vec<Vec<Option<String>>> = vec![vec![None; rows.len()]; names.len()];
+    for (row, r) in rows.iter().enumerate() {
+        for (n, v) in &r.0 {
+            let v = match v {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                serde_json::Value::Number(x) => Some(x.to_string()),
+                other => Some(other.to_string()),
             };
             if v.as_ref().is_some_and(|t| t.len() > FIELD_LIMIT) {
                 return Err(Error::Unprocessable(format!("a value of '{n}' is more than {} KB", FIELD_LIMIT >> 10)));
             }
-            values[i].push(v);
+            values[at[n.as_str()]][row] = v;
         }
     }
     let columns = names
@@ -106,6 +105,14 @@ pub(crate) fn pushed(
     Ok((columns, values))
 }
 
+/// Whether `n` rows a query returned fit in a dataset.
+pub(crate) fn query_rows_fit(n: u64, max_rows: usize) -> Result<()> {
+    if n > max_rows as u64 {
+        return Err(Error::Unprocessable(format!("the query returned {n} rows, more than the {max_rows} a dataset holds")));
+    }
+    Ok(())
+}
+
 /// Rows a run returned, as a snapshot. Each column is cast to the type
 /// a dataset holds it as, then met with the source's types as an
 /// upload's are; `roles` are the model's, for columns new to the source.
@@ -116,9 +123,7 @@ pub(crate) fn from_rows(
     established: &[Column],
     max_rows: usize,
 ) -> Result<Taken> {
-    if rows.num_rows() > max_rows {
-        return Err(Error::Unprocessable(format!("the query returned {} rows, more than the {max_rows} a dataset holds", rows.num_rows())));
-    }
+    query_rows_fit(rows.num_rows() as u64, max_rows)?;
     let (incoming, batches) = held(rows)?;
     session.load("raw", &incoming, &batches)?;
     let (exprs, mut columns, changes) = meet_established(session, "raw", &incoming, established)?;

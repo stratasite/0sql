@@ -264,8 +264,8 @@ exposed on the old understanding.
 
 - **Go inside a long-lived server**: `docs/exec-layer.md` has the note.
 - **The `object_store` crate's option names**, against its
-  documentation, and reading an Arrow file from a store without
-  fetching all of it.
+  documentation, and reading a result's members from a store by range,
+  without fetching all of it (`docs/cache-format.md`).
 - **Cancellation** on the transports that only time out today.
 - **Which adapters restrict a connection to reads**, beyond DuckDB and
   ClickHouse, which were checked.
@@ -334,7 +334,8 @@ exposed on the old understanding.
    every transport; the record and the `Registry` trait with its local
    implementation; `run`, `GET` and `DELETE /results/{id}`;
    seats and the queue; `query_timeout`, `query_wait_time`, attach;
-   typed JSON, Arrow and paging.
+   typed JSON, Arrow and paging (Arrow since dropped from the answer;
+   `docs/cache-format.md`).
 3. **Postgres. Done, 2026-11-24.** `ops/zsql_results.sql` is the
    table; a second node joins a run in flight through its unique
    index; a result another node made is found in the table and, until

@@ -62,7 +62,7 @@ fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
     })
 }
 
-fn test_prep_settings(data_dir: &std::path::Path) -> zsql_prep::Settings {
+pub(super) fn test_prep_settings(data_dir: &std::path::Path) -> zsql_prep::Settings {
     let mut s = zsql_prep::Settings::defaults(data_dir);
     s.engine.memory = "256MB".into();
     s.engine.threads = 1;
