@@ -2,19 +2,30 @@
 //! itself.
 //!
 //! A session is opened for one job and dropped with it. It is opened
-//! with external access off, extensions neither installed nor loaded,
-//! a memory limit, a thread count and a directory to spill to, and its
-//! configuration is then locked so nothing run in it can change any of
-//! that. It reads no file and writes none: the rows it works on are
-//! handed to it as Arrow batches, and what it makes is handed back the
-//! same way. A step or a formula therefore cannot reach a file, a URL
-//! or another dataset, whatever it compiles to.
+//! with extensions neither installed nor loaded, a memory limit, a
+//! thread count and a directory to spill to; external access is then
+//! turned off and its configuration locked, so nothing run in it can
+//! change any of that, before it is handed out. Past that it reads no
+//! file and writes none: what it makes is handed back as Arrow batches.
+//! A step or a formula therefore cannot reach a file, a URL or another
+//! dataset, whatever it compiles to.
+//!
+//! The one thing read from a file is a job's inputs, and only before the
+//! session is sealed: [`Engine::session_loading`] runs one statement of
+//! this module's own per input, `INSERT INTO <table> SELECT * FROM
+//! read_parquet(?, ...)`, the path bound as a parameter, never spliced
+//! in, and read as the one file it is: no column made of a directory
+//! named `key=value` on the way to it, nor of its name.
+//! DuckDB's allowed paths are not used for this: a path allowed is a path
+//! that can be written, and they cannot be taken back once external
+//! access is off.
 
 use crate::error::{Error, Result};
 use crate::schema::{ident, ColumnType};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +65,15 @@ pub struct Engine {
     stopping: Arc<AtomicBool>,
 }
 
+/// An input a session reads from its file before it is sealed.
+pub struct Preload<'a> {
+    pub table: String,
+    pub columns: Vec<(String, ColumnType)>,
+    pub path: &'a Path,
+    /// Only its first rows, for a sample.
+    pub limit: Option<usize>,
+}
+
 /// Why a session's watch stopped it.
 const BY_DEADLINE: u8 = 1;
 const BY_STOP: u8 = 2;
@@ -65,6 +85,9 @@ pub struct Session {
     conn: duckdb::Connection,
     bound: Bound,
     deadline: Instant,
+    /// The tables read from their files before it was sealed, and how
+    /// long each took.
+    preloaded: HashMap<String, Duration>,
     _spill: Spill,
 }
 
@@ -110,6 +133,11 @@ impl Engine {
         self.stopping.store(true, Ordering::SeqCst);
     }
 
+    /// How long a job may run.
+    pub fn job_limit(&self) -> Duration {
+        self.limits.job
+    }
+
     pub fn session(&self) -> Result<Session> {
         self.session_until(Instant::now() + self.limits.job)
     }
@@ -117,6 +145,39 @@ impl Engine {
     /// A session that stops at `deadline`: one opened for a part of a
     /// job, which has no more time than the job.
     pub fn session_until(&self, deadline: Instant) -> Result<Session> {
+        let mut s = self.open(deadline)?;
+        s.seal()?;
+        Ok(s)
+    }
+
+    /// A session with these inputs read from their files into tables of
+    /// their own, then sealed as every session is. An input whose path
+    /// the engine would read as a pattern is left for its job to load
+    /// from batches: [`Session::preloaded`] says which were read.
+    pub fn session_loading(&self, deadline: Instant, inputs: &[Preload<'_>]) -> Result<Session> {
+        let mut s = self.open(deadline)?;
+        for i in inputs {
+            let Some(path) = in_place(i.path)? else { continue };
+            if s.preloaded.contains_key(&i.table) {
+                continue;
+            }
+            let t0 = Instant::now();
+            let defs: Vec<String> = i.columns.iter().map(|(n, t)| format!("{} {}", ident(n), t.sql())).collect();
+            let limit = i.limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
+            s.ran(|| {
+                s.conn.execute_batch(&format!("CREATE TABLE {} ({})", ident(&i.table), defs.join(", ")))?;
+                s.conn.prepare(&format!("INSERT INTO {} SELECT * FROM read_parquet(?, hive_partitioning = false, union_by_name = false, filename = false){limit}", ident(&i.table)))?.execute([path])?;
+                Ok(())
+            })?;
+            s.preloaded.insert(i.table.clone(), t0.elapsed());
+        }
+        s.seal()?;
+        Ok(s)
+    }
+
+    /// A session not yet sealed: external access is on. Never handed out
+    /// as it is.
+    fn open(&self, deadline: Instant) -> Result<Session> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = self.limits.spill.join(format!("s{}-{n}-{}", std::process::id(), crate::time::nanos()));
@@ -129,10 +190,6 @@ impl Engine {
             .with("temp_directory", spill.0.to_string_lossy())?
             .with("autoinstall_known_extensions", "false")?;
         let conn = duckdb::Connection::open_in_memory_with_flags(config)?;
-        // External access goes off once the spill directory is set,
-        // which it would refuse after; then nothing run from here on can
-        // turn any of it back.
-        conn.execute_batch("SET enable_external_access = false; SET lock_configuration = true")?;
         let expired = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let (done, waiting) = std::sync::mpsc::channel::<()>();
         let (handle, flag, stopping) = (conn.interrupt_handle(), expired.clone(), self.stopping.clone());
@@ -153,7 +210,7 @@ impl Engine {
             expired.store(BY_STOP, Ordering::SeqCst);
         }
         let watch = Watch { expired, limit: self.limits.job, done: Some(done), thread: Some(thread) };
-        Ok(Session { watch, conn, bound: self.bound, deadline, _spill: spill })
+        Ok(Session { watch, conn, bound: self.bound, deadline, preloaded: HashMap::new(), _spill: spill })
     }
 
     /// The engine's own version, for lineage.
@@ -163,7 +220,38 @@ impl Engine {
     }
 }
 
+/// The path the engine reads a rows file in place by, when it can: its
+/// whole path with no link in it, which the engine reads as that one
+/// file and not as a pattern of many.
+fn in_place(path: &Path) -> Result<Option<String>> {
+    let real = std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
+    let Some(text) = real.to_str() else { return Ok(None) };
+    let pattern = text.contains(['*', '?', '[', ']', '{', '}', '~']) || text.contains("://");
+    Ok((!pattern && real.is_absolute()).then(|| text.to_string()))
+}
+
 impl Session {
+    /// Turns external access off, once the spill directory is set, which
+    /// it would refuse after; then locks the configuration, so nothing
+    /// run from here on can turn any of it back.
+    ///
+    /// The deadline's watch interrupts once: a seal it cut short is run
+    /// again, and the session comes back sealed, with nothing more to run.
+    fn seal(&mut self) -> Result<()> {
+        const SEAL: &str = "SET enable_external_access = false; SET lock_configuration = true";
+        match self.conn.execute_batch(SEAL) {
+            Err(_) if self.expired() => self.conn.execute_batch(SEAL)?,
+            r => r?,
+        }
+        Ok(())
+    }
+
+    /// Whether `table` was read from its file as the session opened, and
+    /// how long that took.
+    pub fn preloaded(&self, table: &str) -> Option<Duration> {
+        self.preloaded.get(table).copied()
+    }
+
     /// When this session stops.
     pub fn deadline(&self) -> Instant {
         self.deadline
@@ -354,6 +442,38 @@ pub(crate) mod tests {
             assert!(s.execute(sql).is_err(), "{sql} ran");
         }
         assert!(!std::path::Path::new("/tmp/zsql-prep-escape.csv").exists());
+    }
+
+    #[test]
+    fn a_session_reads_its_inputs_in_place_and_no_file_after() {
+        let dir = std::env::temp_dir().join(format!("zsql-prep-preload-{}-{}", std::process::id(), crate::time::nanos()));
+        let e = engine();
+        let rows = e.session().unwrap().query("SELECT range AS a, 'v' || range AS b FROM range(5000)").unwrap();
+        // A directory named as a Hive partition makes no column of it.
+        let (file, odd) = (dir.join("env=prod").join("rows.parquet"), dir.join("r[1].parquet"));
+        crate::store::write_rows(&file, &rows).unwrap();
+        crate::store::write_rows(&odd, &rows).unwrap();
+        let columns = vec![("a".to_string(), ColumnType::Integer), ("b".to_string(), ColumnType::Text)];
+        let input = |table: &str, path, limit| Preload { table: table.into(), columns: columns.clone(), path, limit };
+        let inputs = [input("whole", &file, None), input("sample", &file, Some(10)), input("pattern", &odd, None)];
+        let s = e.session_loading(Instant::now() + JOB_LIMIT, &inputs).unwrap();
+        assert_eq!(s.count("SELECT count(*) FROM whole").unwrap(), 5000);
+        assert_eq!(s.count("SELECT count(*) FROM sample WHERE a < 10").unwrap(), 10, "a sample is the first rows");
+        assert_eq!(s.count("SELECT count(*) FROM pattern").err().map(|_| ()), Some(()), "a pattern is not read in place");
+        assert!(s.preloaded("whole").is_some() && s.preloaded("pattern").is_none());
+        // Sealed: the file it read is out of reach, to read or to write.
+        let path = file.display();
+        for sql in [
+            format!("SELECT * FROM read_parquet('{path}')"),
+            format!("SELECT * FROM '{path}'"),
+            format!("COPY (SELECT 1) TO '{path}' (FORMAT csv, USE_TMP_FILE false)"),
+            format!("ATTACH '{path}' AS x"),
+            "SET enable_external_access = true".to_string(),
+        ] {
+            assert!(s.execute(&sql).is_err(), "{sql} ran");
+        }
+        assert_eq!(crate::store::read_rows(&file).unwrap().num_rows(), 5000, "the file is as it was");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

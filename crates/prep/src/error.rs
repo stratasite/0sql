@@ -62,3 +62,9 @@ impl From<serde_json::Error> for Error {
         Error::Internal(format!("a stored record: {e}"))
     }
 }
+
+impl From<parquet::errors::ParquetError> for Error {
+    fn from(e: parquet::errors::ParquetError) -> Self {
+        Error::Internal(format!("parquet: {e}"))
+    }
+}

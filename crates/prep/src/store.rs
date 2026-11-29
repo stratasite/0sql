@@ -3,9 +3,9 @@
 //! ```text
 //! <data-dir>/<org>/<project>/.datasets/
 //!   .sources/<src>/source.json             a source: kind, name, how it is read
-//!   .sources/<src>/snapshots/<n>/          rows.arrow and its manifest
+//!   .sources/<src>/snapshots/<n>/          rows.parquet and its manifest
 //!   <ds>/dataset.json                      a dataset's manifest, written last
-//!   <ds>/v<k>/                             an output: rows.arrow, or a pointer to a
+//!   <ds>/v<k>/                             an output: rows.parquet, or a pointer to a
 //!                                          snapshot; manifest, lineage, run, graph
 //!   .runs/<run>.json                       a run's record, in flight or done
 //! ```
@@ -16,6 +16,10 @@
 //! what it points at, so a crash leaves things as they were before the
 //! job. The directory starts with a dot, which no branch name does, so
 //! the server's loader passes over it.
+//!
+//! Rows are kept as Parquet, zstd-compressed, in row groups of about a
+//! million rows with a page index, so a page is read without decoding
+//! what comes before it and the engine can read a file in place.
 
 use crate::error::{Error, Result};
 use crate::lineage::Lineage;
@@ -38,7 +42,8 @@ pub(crate) const RUNS: &str = ".runs";
 
 pub(crate) const MANIFEST: &str = "dataset.json";
 pub(crate) const SOURCE: &str = "source.json";
-pub(crate) const ROWS: &str = "rows.arrow";
+/// The rows file anything written now is.
+pub(crate) const ROWS: &str = "rows.parquet";
 
 /// A dataset's manifest: what is browsed, shared and blended.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -268,13 +273,6 @@ pub(crate) fn run_path(root: &Path, id: &str) -> PathBuf {
     root.join(RUNS).join(format!("{id}.json"))
 }
 
-/// An output's manifest and rows: its own, or the snapshot it points to.
-pub(crate) fn version_rows(dir: &Path, k: u32) -> Result<(Materialization, Batches)> {
-    let (m, path) = version_rows_path(dir, k)?;
-    let rows = read_rows(&path)?;
-    Ok((m, rows))
-}
-
 /// An output's manifest, and where its rows are.
 pub(crate) fn version_rows_path(dir: &Path, k: u32) -> Result<(Materialization, PathBuf)> {
     let v = version_dir(dir, k);
@@ -326,7 +324,19 @@ pub(crate) fn sync_dir(dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Rows as an Arrow IPC file, LZ4-compressed as results are; the
+/// How rows are written: zstd at its fastest level, which keeps files
+/// about a third the size of the Arrow they are read as; row groups of
+/// the writer's default, about a million rows, as a smaller one makes
+/// every read slower; statistics and a page index for every page.
+fn writer_properties() -> parquet::file::properties::WriterProperties {
+    use parquet::basic::{Compression, ZstdLevel};
+    parquet::file::properties::WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
+        .build()
+}
+
+/// Rows as a Parquet file, written beside `path` and renamed there; the
 /// number of bytes written.
 pub(crate) fn write_rows(path: &Path, rows: &Batches) -> Result<u64> {
     if let Some(parent) = path.parent() {
@@ -335,50 +345,44 @@ pub(crate) fn write_rows(path: &Path, rows: &Batches) -> Result<u64> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     {
         let file = std::fs::File::create(&tmp).map_err(|e| Error::io(&tmp, e))?;
-        let options = arrow_ipc::writer::IpcWriteOptions::default().try_with_compression(Some(arrow_ipc::CompressionType::LZ4_FRAME))?;
-        let mut writer = arrow_ipc::writer::FileWriter::try_new_with_options(std::io::BufWriter::new(file), &rows.schema, options)?;
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(std::io::BufWriter::new(file), rows.schema.clone(), Some(writer_properties()))?;
         for b in &rows.batches {
             writer.write(b)?;
         }
-        writer.finish()?;
+        writer.into_inner()?.into_inner().map_err(|e| Error::io(&tmp, e.into_error()))?.sync_all().map_err(|e| Error::io(&tmp, e))?;
     }
-    std::fs::File::open(&tmp).and_then(|f| f.sync_all()).map_err(|e| Error::io(&tmp, e))?;
     let bytes = std::fs::metadata(&tmp).map_err(|e| Error::io(&tmp, e))?.len();
     std::fs::rename(&tmp, path).map_err(|e| Error::io(path, e))?;
     sync_dir(path.parent())?;
     Ok(bytes)
 }
 
+/// How many rows a batch read from Parquet holds: as many as the
+/// engine's own.
+const READ_BATCH: usize = 8192;
+
 pub(crate) fn read_rows(path: &Path) -> Result<Batches> {
     let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
-    let reader = arrow_ipc::reader::FileReader::try_new(std::io::BufReader::new(file), None)?;
-    let schema = reader.schema();
-    let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
+    let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(READ_BATCH);
+    let schema = builder.schema().clone();
+    let batches: Vec<RecordBatch> = builder.build()?.collect::<std::result::Result<_, _>>()?;
     Ok(Batches { schema, batches })
 }
 
-/// The rows of a rows file from `offset`, at most `limit` of them,
-/// reading no batch past them.
+/// The rows of a rows file from `offset`, at most `limit` of them. A
+/// Parquet file is read only where they are: the row groups and pages
+/// before are skipped by its page index, not decoded.
 pub(crate) fn read_rows_range(path: &Path, offset: usize, limit: usize) -> Result<Batches> {
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
     let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
-    let reader = arrow_ipc::reader::FileReader::try_new(std::io::BufReader::new(file), None)?;
-    let schema = reader.schema();
-    let mut batches: Vec<RecordBatch> = Vec::new();
-    let (mut skip, mut left) = (offset, limit);
-    for b in reader {
-        if left == 0 {
-            break;
-        }
-        let b = b?;
-        if skip >= b.num_rows() {
-            skip -= b.num_rows();
-            continue;
-        }
-        let take = left.min(b.num_rows() - skip);
-        batches.push(if skip == 0 && take == b.num_rows() { b } else { b.slice(skip, take) });
-        skip = 0;
-        left -= take;
+    let options = ArrowReaderOptions::new().with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options)?.with_batch_size(READ_BATCH.min(limit.max(1)));
+    let schema = builder.schema().clone();
+    if limit == 0 {
+        return Ok(Batches { schema, batches: Vec::new() });
     }
+    let batches: Vec<RecordBatch> = builder.with_offset(offset).with_limit(limit).build()?.collect::<std::result::Result<_, _>>()?;
     Ok(Batches { schema, batches })
 }
 

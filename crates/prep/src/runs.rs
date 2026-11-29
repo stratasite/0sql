@@ -471,7 +471,11 @@ impl Prep {
         match pipeline::compile(graph, order, loaded, pinned_at, &describe) {
             Ok(p) => Ok(Ok(p)),
             Err(mut p) => {
-                pipeline::overlaps(&self.engine, &mut p, loaded)?;
+                // A suggestion is a help: failing to make one, as with a
+                // snapshot before pruned meanwhile, refuses nothing more.
+                if let Err(e) = pipeline::overlaps(&self.engine, &mut p, loaded) {
+                    tracing::warn!("no suggestion for the columns gone: {e}");
+                }
                 Ok(Err(p))
             }
         }
@@ -544,7 +548,7 @@ impl Prep {
             let (_, s) = self.find_source(scope, &source)?;
             let session = self.engine.session()?;
             let taken = crate::snapshot::from_rows(&session, &arrived.rows, &arrived.roles, &s.columns, self.settings.max_rows)?;
-            let rows = scratch.0.join(format!("{source}.arrow"));
+            let rows = scratch.0.join(format!("{source}.parquet"));
             let bytes = store::write_rows(&rows, &taken.rows)?;
             let snap = Snapshot {
                 source: s.id.clone(),
@@ -588,7 +592,9 @@ impl Prep {
             Err(p) => return Ok(empty(p, Vec::new())),
         };
         let sample = (!request.whole).then_some(PREVIEW_SAMPLE);
-        let session = self.engine.session()?;
+        let session = self
+            .engine
+            .session_loading(std::time::Instant::now() + self.engine.job_limit(), &pipeline::preloads(&planned, &r.loaded, sample))?;
         let done = pipeline::execute(&self.engine, &session, graph, &planned, &r.loaded, &pipeline::Options { sample, profile: true })?;
         if !done.problems.is_empty() {
             return Ok(empty(done.problems, done.records));
@@ -804,7 +810,9 @@ impl Prep {
         }
         let pinned_at = time::now();
         let planned = self.compile(graph, &order, &res.loaded, &pinned_at)?.map_err(Error::Problems)?;
-        let session = self.engine.session()?;
+        let session = self
+            .engine
+            .session_loading(std::time::Instant::now() + self.engine.job_limit(), &pipeline::preloads(&planned, &res.loaded, None))?;
         let done =
             pipeline::execute(&self.engine, &session, graph, &planned, &res.loaded, &pipeline::Options { sample: None, profile: true })?;
         r.nodes = done.records;
