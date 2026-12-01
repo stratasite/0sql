@@ -3070,7 +3070,7 @@ fn a_real_sqlserver_statement_is_cancelled() {
     };
     let password = std::env::var("ZSQL_TEST_MSSQL_PASSWORD").expect("ZSQL_TEST_MSSQL_PASSWORD");
     let mut src = open(&conn, Secrets::password(Some(Secret(password)))).expect("connects");
-    cancelled_in_time(src.as_mut(), "SELECT COUNT_BIG(*) FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c");
+    cancelled_in_time(src.as_mut(), "SELECT COUNT_BIG(*) FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c CROSS JOIN sys.all_objects d");
     // The connection a cancel was asked of is not used again; a new one answers.
     let mut again = open(&conn, Secrets::password(Some(Secret(std::env::var("ZSQL_TEST_MSSQL_PASSWORD").unwrap())))).unwrap();
     assert!(again.query("SELECT 1", 1).is_ok());
