@@ -316,19 +316,42 @@ the build differs from the plan:
 - **Prep.** A run's record and request are in `prep_runs`; `held` is
   `failed/held`. A dataset busy with a run queues the next. Pulls resume
   from their snapshots; nodes resume from a DuckDB session kept in a
-  file, when the run reads the same plans and snapshots. A resend counts
-  its attempts afresh and gets a new deadline. Prep runs are taken up by
-  a worker in the server, four at a time.
-- **The request log** keeps `total_ms`, not `plan_ms` and `wait_ms`, and
-  links a request to its job by `job_id`; `jobs.request_id` is unused.
-  Request outcomes: `hit`, `attached`, `started`, `queued`, `answered`,
-  `planned`, `refused_busy`, `refused_invalid`, `plan_failed`, `error`.
+  file, when the run reads the same plans and snapshots, and start over
+  when a snapshot it read is gone or a resumed attempt fails. A resend
+  counts its attempts afresh and gets a new deadline. A worker in the
+  server takes runs up, `ZSQL_PREP_AT_ONCE` (4) at a time; failed runs'
+  sessions are swept every ten minutes.
+- **The request log** is a file of its own, `.cache/requests.db`, so
+  writing it never holds up a claim. It keeps `total_ms`, not `plan_ms`
+  and `wait_ms`, and links a request to its job by `job_id`; the
+  `jobs.request_id` column was dropped. A body is kept only for a 400 or
+  422, connection and secrets stripped, cut to 4 KB. Each request is also
+  one `zsql::request` log line. Outcomes: `hit`, `attached`, `started`,
+  `queued`, `answered`, `planned`, `refused_busy`, `refused_invalid`,
+  `plan_failed`, `error`.
+- **Columns.** `queue_ms` and `run_ms` are worked out from the times,
+  not stored; `result_bytes` is stored. There is no `heartbeat_at`: a
+  single server finds what it left running when it starts, and a lease
+  is clustered mode's to add.
+- **Running deadlines.** A job's warehouse timeout is what is left of
+  its deadline when it starts, and the beat holds it there besides: one
+  past its deadline is stopped and ends `failed/timeout`, whatever its
+  transport did, and rows that come after are not its answer.
+- **Nothing is left running.** A job recorded running on this server
+  that no worker holds is ended after a minute, statement or prep run,
+  and every way a prep take-up fails ends its job.
+- **The job store** writes on one connection and reads on another.
 - **Waiting** is on a notifier per job, read once a second besides; the
   disk check is a running count, set again whenever the results are
   walked.
 
 ## Later
 
+- **Cancel on the other transports** (Snowflake, BigQuery, Databricks,
+  Trino, Athena, ClickHouse, MySQL, SQL Server, Druid, ADBC), and a
+  bound on how long a cancel request may take.
+- A read pool and leaner queries for a large backlog (the claim counts
+  running jobs per queued row; the summary scans).
 - **`zsql jobs`** in the CLI (list, show, cancel).
 - **Deployed credentials** move into the encrypted store under the same key.
 - **Clustered mode, a paid upgrade.** The same tables in Postgres with the

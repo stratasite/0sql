@@ -504,6 +504,8 @@ Everything the server keeps lives in one data directory: `--data-dir`,
 | `.cache/results/` | the rows of each run the server made: gzipped JSON lines (`rows.jsonl.gz`) and their layout (`rows.json`) each |
 | `.cache/jobs.db` | every job (runs of statements, with what each returned) in SQLite, made and migrated by the server; `docs/run-lifecycle.md` |
 | `.cache/secret.key` | the key a request's own credential is sealed with while its job waits, made at first start when `ZSQL_SECRET_KEY` is unset; readable by the server's user alone |
+| `.cache/requests.db` | the request log, in SQLite, apart from the jobs; may be deleted with the server stopped |
+| `.cache/prep/runs/` | each data prep run's kept DuckDB session, so a run resumes where it stopped; removed when it succeeds, a day after it fails |
 | `<org>/<project>/.datasets/` | the project's sources and their snapshots, datasets and their output versions, and the records of runs (`docs/ingestion.md`). Never taken for a branch; removed with the project |
 | `.cache/prep/` | where a data prep engine spills what does not fit in its memory |
 | `.cache/blends/` | the answers of blends, kept by the model's SQL, each dataset's id and version, and the joins; a dataset's delete removes the ones that read it |
@@ -533,6 +535,7 @@ same thing. The ones an operator sets:
 | `ZSQL_POOL_IDLE_SECS` | how long a connection nothing uses is kept; 60 |
 | `ZSQL_CONCURRENT_RUNS` | how many statements run at once; 100 |
 | `ZSQL_MAX_CONCURRENT_QUERIES` | how many of one datasource's statements run at once when its `max_concurrent_queries` does not say; 40 |
+| `ZSQL_PREP_AT_ONCE` | how many data prep runs are carried out at once; 4 |
 | `ZSQL_PREP_TIMEOUT` | how long a data prep run may take, its time queued and its pulls included: seconds, or `30m`, `1h`; an hour |
 | `ZSQL_JOB_RETENTION` | how long a job is kept once it has ended, unless its result still answers: seconds, or `30m`, `12h`, `30d`; 30 days |
 | `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
@@ -593,11 +596,47 @@ not say who: the server asks nobody.
 
 ## Backups
 
-Back up the data directory. It holds nothing that cannot be rebuilt:
-every deployed branch was compiled from a project in somebody's
-repository, and deploying it again restores it. A backup saves doing
-that for each one. Restoring is stopping the server, putting the
-directory back, fixing ownership and starting it.
+Back up the data directory. Its deployed branches can be rebuilt: each
+was compiled from a project in somebody's repository, and deploying it
+again restores it. Its jobs cannot: `.cache/jobs.db` holds every job,
+queued ones included, and data prep's run history, which is what makes a
+run id sent again answer what it did rather than make a new version.
+Clearing `.cache` loses them; results there can be made again, jobs
+cannot. Restoring is stopping the server, putting the directory back,
+fixing ownership and starting it.
+
+- **Back up `jobs.db` with its key.** A queued job whose request sent
+  its own credential keeps it sealed with `.cache/secret.key`, or with
+  `ZSQL_SECRET_KEY` when that is set. Restored without the key, or after
+  the key changes, such a job ends `failed`, reason `node_lost`, saying
+  its credential could not be read; nothing else is lost.
+- **What `jobs.db` holds is not secret but is the customer's:** the SQL,
+  specs and expressions run, data prep graphs and contexts. It is
+  readable by the server's user; a credential is never in it in the
+  clear.
+- **A rollback** to a build before jobs.db does not read it: jobs made
+  since are not seen, cached results are made again, and the run ids of
+  data prep runs made since answer nothing. A build sees a jobs.db a
+  newer build migrated as newer and refuses to start, saying so.
+
+## Jobs from the command line
+
+Until `zsql jobs` exists, the jobs API by hand, here on the default org:
+
+```sh
+curl -s localhost:3699/jobs?status=running            # what runs now
+curl -s 'localhost:3699/jobs?status=failed&since=1h'  # what failed, newest first
+curl -s localhost:3699/jobs/summary                   # counts, failures by reason, the cache hit ratio
+curl -s localhost:3699/jobs/<id>                      # one job, with its record
+curl -s -X POST localhost:3699/jobs/<id>/cancel       # 202; for everyone waiting on it
+curl -s 'localhost:3699/requests?job_id=<id>'         # the requests a job served
+curl -s localhost:3699/status                         # seats, connections, disk, the queue
+```
+
+A page ends with `next_cursor`; send it back as `cursor=` for the next.
+Every request that runs, plans or asks for a run is also one log line
+under the target `zsql::request`, with its id (the `zsql-request-id`
+header), org, project, kind, outcome, job, status and milliseconds.
 
 ## Coming from a release with accounts
 

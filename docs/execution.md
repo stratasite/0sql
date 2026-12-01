@@ -182,41 +182,24 @@ the job as, so a job ended otherwise stays as that left it.
   system writing the column, stops it answering; the next request runs
   again.
 - **Cleanup** runs every `ZSQL_CACHE_SWEEP_SECS`: expired and dirty
-  results are deleted from the object store and from local disk, and
-  abandoned runs are marked failed. Each node cleans its own disk.
+  results are deleted from disk, and jobs and requests past
+  `ZSQL_JOB_RETENTION` are forgotten. A job recorded running that no
+  worker here holds is ended within a minute (`docs/run-lifecycle.md`).
 
 ## Where a result is kept
 
-One interface, the `object_store` crate's, over two places.
+On the server's own disk, under `.cache/results/`. Clustered mode, which
+would keep results in an object store every server reads, is a later
+upgrade (`docs/clustering.md`); a server set up with `ZSQL_OBJECT_STORE`
+refuses to start.
 
-- **With `ZSQL_OBJECT_STORE`:** a result is written to local disk as
-  it arrives, uploaded under `cache/` when complete, and only then
-  marked `succeeded` with its path. A node asked for a result it does
-  not hold downloads it and serves later hits from disk. **If the
-  upload fails the run fails**, the local file is removed, and the
-  error says the result was produced and could not be stored, names
-  the store and the path, and gives the store's own message: an
-  operator who configured a store meant it to be used.
-- **Without it:** everything is local, under the same `cache/` prefix
-  in the data directory.
-
-`cache/` leaves the rest of the store free for model backups and
-whatever comes later.
-
-**Local space.** The local result directory may take
-`ZSQL_LOCAL_CACHE_MAX_PERCENT` of the disk (60). The object store has
-no limit. When local space runs out: with an object store the least
-recently used local copies are removed, since they are only copies;
-without one the run fails with a disk-full error that recommends
-configuring an object store.
-
-**The store's credentials have their own names.** Athena falls back to
-the `AWS_*` variables and BigQuery to `GOOGLE_APPLICATION_CREDENTIALS`,
-so storage credentials under those names would quietly become a
-warehouse login. The store's options are `ZSQL_OBJECT_STORE_<OPTION>`
-(`ZSQL_OBJECT_STORE_AWS_ACCESS_KEY_ID`, and so on), handed to the store
-by name and never read from the ambient variables. A machine's own
-role is ambient by nature and still serves both.
+**Local space.** Results may take `ZSQL_LOCAL_CACHE_MAX_PERCENT` of the
+disk (60). The server counts what they take as each lands and is swept,
+and walks the directory only when the count says the share is full.
+When it is, what no longer answers is cleared away first; if that is not
+enough, the run fails with a disk-full error that says to raise the
+share, give the data directory more disk, or keep results for less time
+(`cache_ttl`).
 
 ## The answer
 
@@ -246,16 +229,17 @@ rows are then the stored gzip members, sent as they are on disk.
 
 | | where | default |
 |---|---|---|
-| `ZSQL_DB`, `ZSQL_DB_USER`, `ZSQL_DB_PASSWORD` | server | unset: records are local |
-| `ZSQL_OBJECT_STORE`, `ZSQL_OBJECT_STORE_<OPTION>` | server | unset: results are local |
 | `ZSQL_CONCURRENT_RUNS` | server | 100 |
-| `ZSQL_QUEUE_MAX` | server | 5,000 |
+| `ZSQL_MAX_CONCURRENT_QUERIES` | server | 40 a datasource, when `max_concurrent_queries` does not say |
+| `ZSQL_JOB_RETENTION` | server | 30 days |
+| `ZSQL_SECRET_KEY` | server | unset: a key file in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | server | unset: no limit |
 | `ZSQL_LOCAL_CACHE_MAX_PERCENT` | server | 60 |
 | `ZSQL_CACHE_SWEEP_SECS` | server | 300 |
 | `ZSQL_POOL_IDLE_SECS` | server | 60 |
 | `ZSQL_POOL_MAX` | server | 200, across all datasources |
-| `query_timeout` | datasource | as today |
+| `query_timeout` | datasource | 15 minutes, time queued included |
+| `max_concurrent_queries` | datasource | the server's, 40 |
 | `query_wait_time` | datasource | 10 |
 | `cache_ttl` | datasource | as today; 0 is no cache |
 
@@ -352,7 +336,9 @@ exposed on the old understanding.
    rows. What was asked for:
    The registry over `ZSQL_DB`, the reference DDL, the
    startup check, the refresh and abandoned runs.
-4. **The object store. Done, 2026-11-24.** What was asked for:
+   Since switched off with clustered mode (2026-12-01): the server keeps
+   its jobs in `.cache/jobs.db` (`docs/run-lifecycle.md`).
+4. **The object store. Done, 2026-11-24, switched off 2026-12-01.** What was asked for:
    Upload and download, the local percentage and
    eviction, cleanup, `tables`, `dirty` and the invalidation endpoint.
 5. **Connections. Done, 2026-11-24.** A connection says how far it
