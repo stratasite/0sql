@@ -83,7 +83,8 @@ use zsql_datasource::Batches;
 const BLENDS_KEPT: usize = 64;
 
 /// How many run records a project keeps; past it, the oldest go.
-const RUNS_KEPT: usize = 1000;
+/// How long a failed run's session is kept, for a resend to resume from.
+pub(crate) const SESSION_KEPT: std::time::Duration = std::time::Duration::from_secs(86_400);
 
 /// The longest name a dataset or a source is given.
 const NAME_LIMIT: usize = 200;
@@ -116,6 +117,10 @@ pub struct Settings {
     /// The most bytes an upload, a snapshot or an output is.
     pub max_bytes: u64,
     pub engine: EngineLimits,
+    /// How long a run may take, its time queued and its pulls included.
+    pub run_timeout: std::time::Duration,
+    /// How many runs are carried out at once.
+    pub at_once: usize,
 }
 
 impl Settings {
@@ -125,6 +130,8 @@ impl Settings {
             max_rows: 1_000_000,
             max_bytes: 256 << 20,
             engine: EngineLimits { memory: "1GB".into(), threads: 2, spill: data_dir.join(".cache").join("prep"), job: engine::JOB_LIMIT },
+            run_timeout: std::time::Duration::from_secs(3600),
+            at_once: 4,
         }
     }
 }
@@ -202,11 +209,6 @@ pub struct Prep {
     /// The sources being deleted, by directory: a run that would read
     /// one is refused. Changed only with `holds` locked first.
     deleting: Mutex<HashSet<PathBuf>>,
-    /// The run ids being asked for now: a run id is begun by one request
-    /// at a time, so a retry sent while the first is checked waits, and
-    /// is answered what the first came to.
-    claims: Mutex<HashSet<PathBuf>>,
-    claimed: std::sync::Condvar,
     /// The object store each dataset and source is copied to.
     backup: Option<std::sync::Arc<zsql_exec::Objects>>,
     /// Set when the server stops: no job starts.
@@ -218,24 +220,17 @@ pub struct Prep {
     suspended: Mutex<HashSet<PathBuf>>,
     /// What the start found, until the server takes it.
     recovered: Mutex<recovery::Recovered>,
+    /// The server's jobs: a run's lifecycle, its record and its steps.
+    pub(crate) jobs: std::sync::Arc<zsql_exec::Jobs>,
+    /// This server's name, kept with each job it records.
+    pub(crate) hostname: String,
+    /// The prep jobs taken up here and not yet ended or queued again:
+    /// what the reaper compares with what is recorded running.
+    pub(crate) taken: Mutex<HashSet<String>>,
 }
 
 /// How long a run waits for another job on a source it pulled to end.
 const RUN_JOB_PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// A run id claimed by one request; let go, and the next waiting woken,
-/// when dropped.
-pub(crate) struct Claim<'a> {
-    prep: &'a Prep,
-    path: PathBuf,
-}
-
-impl Drop for Claim<'_> {
-    fn drop(&mut self) {
-        lock(&self.prep.claims).remove(&self.path);
-        self.prep.claimed.notify_all();
-    }
-}
 
 /// A source or dataset held for one job; let go when dropped. Its
 /// marker goes with it, unless a stop suspended it.
@@ -262,7 +257,8 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
 }
 
 impl Prep {
-    pub fn open(data_dir: &Path, settings: Settings) -> Result<Prep> {
+    /// Data prep over `data_dir`, its runs kept in `jobs`.
+    pub fn open(data_dir: &Path, settings: Settings, jobs: std::sync::Arc<zsql_exec::Jobs>) -> Result<Prep> {
         // An answer handed back may be twice what an output holds: a
         // node between may make more than the output keeps.
         let bound = engine::Bound { rows: settings.max_rows.saturating_mul(2).max(1), bytes: settings.max_bytes.saturating_mul(2).max(1) };
@@ -277,13 +273,14 @@ impl Prep {
             running: Mutex::new(HashMap::new()),
             holds: Mutex::new(HashMap::new()),
             deleting: Mutex::new(HashSet::new()),
-            claims: Mutex::new(HashSet::new()),
-            claimed: std::sync::Condvar::new(),
             backup: None,
             stopping: std::sync::atomic::AtomicBool::new(false),
             stopped: std::sync::atomic::AtomicBool::new(false),
             suspended: Mutex::new(HashSet::new()),
             recovered: Mutex::new(recovery::Recovered::default()),
+            jobs,
+            hostname: zsql_exec::hostname(),
+            taken: Mutex::new(HashSet::new()),
         };
         let recovered = prep.recover();
         if recovered.swept > 0 || !recovered.interrupted.is_empty() {
@@ -303,11 +300,13 @@ impl Prep {
         std::mem::take(&mut *lock(&self.recovered))
     }
 
-    /// Sweeps what jobs left half made, and turns each marker and run
-    /// left behind into an interruption: cause `crash` for one that was
-    /// running, `stop` for one a stop suspended. Nothing is run again.
+    /// Sweeps what jobs left half made, and turns each marker left
+    /// behind into an interruption: cause `crash` for one that was
+    /// running, `stop` for one a stop suspended. A run left running is
+    /// queued to resume once more, inside its deadline; one that may not
+    /// is ended as lost.
     fn recover(&self) -> recovery::Recovered {
-        use recovery::{Cause, Interrupted, JobKind, Marker, State};
+        use recovery::{Cause, Interrupted, Marker, State};
         let mut out = recovery::Recovered { swept: recovery::sweep(&self.store.data_dir()), ..Default::default() };
         for (org, project, root) in recovery::roots(&self.store.data_dir()) {
             let dirs: Vec<(PathBuf, String)> = store::datasets_in(&root)
@@ -326,28 +325,20 @@ impl Prep {
                 out.interrupted.push(format!("{org}/{project}/{id}"));
                 let _ = std::fs::remove_file(&path);
             }
-            for path in recovery::entries(&root.join(store::RUNS)) {
-                let Ok(mut r) = store::read_json::<RunRecord>(&path) else { continue };
-                let cause = match r.state {
-                    RunState::Running => Cause::Crash,
-                    RunState::Suspended => Cause::Stop,
-                    _ => continue,
-                };
-                let i = Interrupted::new(JobKind::Run, &r.started, cause);
-                r.state = RunState::Interrupted;
-                r.ended = Some(time::now());
-                r.summary = format!("Interrupted: {}", i.reason);
-                r.interrupted = Some(i.clone());
-                let _ = store::write_json(&path, &r);
-                let dir = root.join(&r.dataset);
-                if dir.join(store::MANIFEST).exists() {
-                    let _ = store::write_json(&dir.join(recovery::INTERRUPTED), &i);
-                    self.last_run(&dir, &r);
-                }
-                out.interrupted.push(format!("{org}/{project}/{} (run {})", r.dataset, r.id));
-            }
-            evict(&root.join(store::RUNS), RUNS_KEPT);
         }
+        match self.jobs.recover_prep("the server stopped while it ran") {
+            Ok((requeued, ended)) => {
+                for id in &requeued {
+                    self.mark(id, RunState::Queued, None, "Queued again to resume where it stopped.");
+                }
+                for id in &ended {
+                    self.mark(id, RunState::Failed, Some(zsql_exec::reason::NODE_LOST), "Failed: the server stopped while it ran.");
+                    out.interrupted.push(format!("run job {id}"));
+                }
+            }
+            Err(e) => tracing::warn!("data prep runs in progress could not be recovered: {e}"),
+        }
+        self.sweep_sessions();
         out
     }
 
@@ -374,15 +365,6 @@ impl Prep {
             }
         }
         let runs: Vec<(Scope, String)> = lock(&self.running).values().cloned().collect();
-        for (scope, id) in &runs {
-            let path = store::run_path(&self.store.root(&scope.org, &scope.project), id);
-            if let Ok(mut r) = store::read_json::<RunRecord>(&path) {
-                if r.state == RunState::Running {
-                    r.state = RunState::Suspended;
-                    let _ = store::write_json(&path, &r);
-                }
-            }
-        }
         self.engine.stop();
         // What was stopped unwinds; a moment for it to.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -392,18 +374,44 @@ impl Prep {
         tracing::info!("data prep stopped: {} job(s) and {} run(s) interrupted", busy.len(), runs.len());
     }
 
-    pub(crate) fn is_stopping(&self) -> bool {
-        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    /// This server's name, as its jobs are recorded under.
+    pub fn hostname(&self) -> &str {
+        &self.hostname
     }
 
-    /// Claims a run id, at `path`, waiting while another request has it.
-    pub(crate) fn claim(&self, path: &Path) -> Claim<'_> {
-        let mut claims = lock(&self.claims);
-        while claims.contains(path) {
-            claims = self.claimed.wait(claims).unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Prep runs being carried out here now.
+    pub fn running_here(&self) -> usize {
+        lock(&self.taken).len()
+    }
+
+    /// Bytes the kept sessions of runs take on disk.
+    pub fn session_bytes(&self) -> u64 {
+        std::fs::read_dir(self.engine.spill_root().join("runs"))
+            .map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+            .unwrap_or(0)
+    }
+
+    /// Ends prep jobs recorded running on this server that nothing here
+    /// carries out (left by a take-up that could not end them), once they
+    /// have been running `left_after`: they would hold their dataset.
+    pub fn reap(&self, left_after: std::time::Duration) {
+        let Ok(running) = self.jobs.running(&["prep"], &self.hostname) else { return };
+        let before = zsql_exec::now_ms() - left_after.as_millis() as i64;
+        for (job, attempt, started) in running {
+            if started > before || lock(&self.taken).contains(&job) {
+                continue;
+            }
+            self.end_job(&job, attempt, zsql_exec::reason::INTERNAL, "nothing on this server was carrying it out any more");
         }
-        claims.insert(path.to_path_buf());
-        Claim { prep: self, path: path.to_path_buf() }
+    }
+
+    /// The jobs its runs are kept in.
+    pub fn jobs(&self) -> std::sync::Arc<zsql_exec::Jobs> {
+        self.jobs.clone()
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A run's dataset let go, with the snapshots it held.
@@ -677,10 +685,8 @@ impl Prep {
         let _job = self.job(&dir, recovery::JobKind::Delete)?;
         store::remove(&dir)?;
         // Its runs go with it: a record holds what the rows looked like.
-        for path in recovery::entries(&self.root(scope).join(store::RUNS)) {
-            if store::read_json::<RunRecord>(&path).is_ok_and(|r| r.dataset == id) {
-                let _ = std::fs::remove_file(&path);
-            }
+        if let Err(e) = self.jobs.forget_prep(&scope.org, &scope.project, id) {
+            tracing::warn!("the runs of dataset {id} could not be forgotten: {e}");
         }
         self.forget_blends(&scope.org, &scope.project, id);
         self.forget_backup(&scope.org, &scope.project, &[id]);
@@ -749,6 +755,56 @@ impl Prep {
             run: store::read_json(&v.join("run.json")).ok(),
             graph: store::read_json(&v.join("graph.json")).ok(),
         })
+    }
+
+    /// A run's record set to `state`, as a start found it.
+    fn mark(&self, job: &str, state: RunState, reason: Option<&str>, summary: &str) {
+        let Ok(Some(row)) = self.jobs.prep(job) else { return };
+        let Ok(mut r) = serde_json::from_str::<RunRecord>(&row.record) else { return };
+        r.state = state;
+        r.reason = reason.map(str::to_string);
+        r.summary = summary.to_string();
+        if state.is_final() {
+            r.ended = Some(time::now());
+            let dir = self.store.root(&row.org_uid, &row.project_uid).join(&r.dataset);
+            if dir.join(store::MANIFEST).exists() {
+                self.last_run(&dir, &r);
+            }
+        }
+        if let Ok(text) = serde_json::to_string(&r) {
+            let _ = self.jobs.set_prep_record(job, &text);
+        }
+    }
+
+    /// Where a run's session is kept, so a resume finds what it made.
+    pub(crate) fn session_file(&self, job: &str) -> PathBuf {
+        self.engine.spill_root().join("runs").join(format!("{job}.duckdb"))
+    }
+
+    /// Sessions of runs that will not resume: kept a day after a failure,
+    /// for a resend, and gone after that or once the run is over.
+    pub fn sweep_sessions(&self) {
+        let dir = self.engine.spill_root().join("runs");
+        let Ok(entries) = std::fs::read_dir(&dir) else { return };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let job = name.split('.').next().unwrap_or_default().to_string();
+            let keep = match self.jobs.prep(&job) {
+                Ok(Some(row)) => match row.status {
+                    zsql_exec::Status::Queued | zsql_exec::Status::Running => true,
+                    zsql_exec::Status::Failed | zsql_exec::Status::Cancelled => {
+                        row.finished_at.is_some_and(|f| zsql_exec::now_ms() - f < SESSION_KEPT.as_millis() as i64)
+                    }
+                    zsql_exec::Status::Succeeded => false,
+                },
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if !keep {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     /// Says in a dataset's manifest how its last run ended.

@@ -26,6 +26,9 @@ pub struct ClickHouse {
     /// request may carry depends on it.
     readonly: u8,
     warnings: Vec<String>,
+    /// The id the statement running now was sent with, for a cancel from
+    /// another thread to name.
+    running: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl ClickHouse {
@@ -40,6 +43,7 @@ impl ClickHouse {
             conn: conn.clone(),
             readonly: 0,
             warnings: note.into_iter().collect(),
+            running: Default::default(),
         };
         // One plain request, no settings, to learn which settings are allowed.
         let rows = ch.send("SELECT value FROM system.settings WHERE name = 'readonly'", "", 1)?;
@@ -61,7 +65,10 @@ impl ClickHouse {
 
     /// The statement sent, to be answered in `format`.
     fn post(&self, sql: &str, format: &str, settings: &str) -> Result<ureq::http::Response<ureq::Body>> {
-        let mut url = format!("{}/?default_format={format}{settings}", self.base);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = format!("zsql-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        *self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.clone());
+        let mut url = format!("{}/?default_format={format}{settings}&query_id={id}", self.base);
         if let Some(db) = &self.database {
             url.push_str(&format!("&database={}", http::urlencode(db)));
         }
@@ -140,6 +147,31 @@ struct Meta {
 }
 
 impl Source for ClickHouse {
+    /// The server's own `KILL QUERY`, by the id the statement was sent
+    /// with, on a request of its own.
+    fn canceller(&self) -> Option<crate::Canceller> {
+        let (agent, base, user, key, running) = (
+            self.agent.clone(),
+            self.base.clone(),
+            self.user.clone(),
+            self.password.as_ref().map(|p| p.expose().to_string()),
+            self.running.clone(),
+        );
+        Some(Box::new(move || {
+            let Some(id) = running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { return };
+            let mut req = agent.post(&format!("{base}/")).header("X-ClickHouse-User", &user).header("content-type", "text/plain");
+            if let Some(k) = &key {
+                req = req.header("X-ClickHouse-Key", k);
+            }
+            let _ = req.send(format!("KILL QUERY WHERE query_id = '{}' ASYNC", id.replace('\'', "")).as_bytes());
+        }))
+    }
+
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         self.conn.access.check(sql)?;
         self.send(sql, &self.settings(Some(max_rows)), max_rows)

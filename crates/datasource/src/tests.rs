@@ -494,6 +494,42 @@ fn a_sqlite_catalog_has_its_tables_views_and_columns_in_order() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A cancel reaches a statement Postgres is running: the server's own
+/// cancel stops a sleep long before it ends, and a pooled connection
+/// takes a timeout of its own for its next statement.
+#[test]
+#[ignore]
+fn a_real_postgres_statement_is_cancelled_and_timed_by_the_server() {
+    let conn = Connection {
+        uid: "test".into(),
+        adapter: "postgres".into(),
+        host: std::env::var("ZSQL_TEST_PG_HOST").ok().or(Some("localhost".into())),
+        port: std::env::var("ZSQL_TEST_PG_PORT").ok().and_then(|p| p.parse().ok()).or(Some(5466)),
+        database: std::env::var("ZSQL_TEST_PG_DB").ok().or(Some("postgres".into())),
+        username: std::env::var("ZSQL_TEST_PG_USER").ok().or(Some("postgres".into())),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let password = std::env::var("ZSQL_TEST_PG_PASSWORD").expect("ZSQL_TEST_PG_PASSWORD");
+    let mut src = open(&conn, Secrets::password(Some(Secret(password)))).expect("connects");
+    let cancel = src.canceller().expect("Postgres can cancel");
+    let t0 = std::time::Instant::now();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        cancel();
+    });
+    let Err(err) = src.query("SELECT pg_sleep(30)", 1) else { panic!("it was not cancelled") };
+    let err = err.to_string();
+    stopper.join().unwrap();
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}: {err}", t0.elapsed());
+    assert!(err.contains("cancel"), "{err}");
+    // The same connection, given a second, is stopped by the server at it.
+    src.set_timeout(std::time::Duration::from_secs(1)).unwrap();
+    let Err(err) = src.query("SELECT pg_sleep(5)", 1) else { panic!("it did not time out") };
+    let err = err.to_string();
+    assert!(err.contains("within 1s") || err.contains("timeout"), "{err}");
+}
+
 /// The Postgres catalog, scoped to `pg_catalog` because that schema is
 /// in every server and needs no fixture written: its tables have a row
 /// estimate, typed columns in order, and the odd comment.
@@ -2982,4 +3018,95 @@ fn a_credential_is_at_hand_only_when_the_adapter_takes_it() {
     let named = Connection { username: Some("ada".into()), ..of("druid") };
     assert_eq!(credentials_at_hand(&named, &Secrets::default()), Some(false));
     assert_eq!((credentials_at_hand(&named, &password), credentials_at_hand(&named, &token)), (Some(true), Some(true)));
+}
+
+/// A statement long enough to be cancelled, and the cancel asked from
+/// another thread soon after it starts: it ends within seconds, saying
+/// so, rather than running to its end.
+fn cancelled_in_time(src: &mut dyn Source, sql: &str) {
+    let cancel = src.canceller().expect("this transport can cancel");
+    let t0 = std::time::Instant::now();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        cancel();
+    });
+    let outcome = src.query(sql, 10);
+    stopper.join().unwrap();
+    let Err(err) = outcome else { panic!("{sql} was not cancelled: {:?} after {:?}", outcome.ok().map(|r| r.rows), t0.elapsed()) };
+    assert!(t0.elapsed() < std::time::Duration::from_secs(15), "{:?}: {err}", t0.elapsed());
+    assert!(err.to_string().to_lowercase().contains("cancel"), "{err}");
+}
+
+#[test]
+#[ignore]
+fn a_real_mysql_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "my".into(),
+        adapter: "mysql".into(),
+        host: std::env::var("ZSQL_TEST_MYSQL_HOST").ok().or(Some("localhost".into())),
+        port: std::env::var("ZSQL_TEST_MYSQL_PORT").ok().and_then(|p| p.parse().ok()),
+        database: std::env::var("ZSQL_TEST_MYSQL_DB").ok().or(Some("zsql".into())),
+        username: std::env::var("ZSQL_TEST_MYSQL_USER").ok().or(Some("root".into())),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let password = std::env::var("ZSQL_TEST_MYSQL_PASSWORD").expect("ZSQL_TEST_MYSQL_PASSWORD");
+    let mut src = open(&conn, Secrets::password(Some(Secret(password)))).expect("connects");
+    cancelled_in_time(src.as_mut(), "SELECT SLEEP(30)");
+}
+
+#[test]
+#[ignore]
+fn a_real_sqlserver_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "ms".into(),
+        adapter: "sqlserver".into(),
+        host: std::env::var("ZSQL_TEST_MSSQL_HOST").ok().or(Some("localhost".into())),
+        port: std::env::var("ZSQL_TEST_MSSQL_PORT").ok().and_then(|p| p.parse().ok()),
+        database: std::env::var("ZSQL_TEST_MSSQL_DB").ok().or(Some("master".into())),
+        username: std::env::var("ZSQL_TEST_MSSQL_USER").ok().or(Some("sa".into())),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let password = std::env::var("ZSQL_TEST_MSSQL_PASSWORD").expect("ZSQL_TEST_MSSQL_PASSWORD");
+    let mut src = open(&conn, Secrets::password(Some(Secret(password)))).expect("connects");
+    cancelled_in_time(
+        src.as_mut(),
+        "SELECT COUNT_BIG(*) FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c CROSS JOIN sys.all_objects d",
+    );
+    // The connection a cancel was asked of is not used again; a new one answers.
+    let mut again = open(&conn, Secrets::password(Some(Secret(std::env::var("ZSQL_TEST_MSSQL_PASSWORD").unwrap())))).unwrap();
+    assert!(again.query("SELECT 1", 1).is_ok());
+}
+
+#[test]
+#[ignore]
+fn a_real_clickhouse_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "ch".into(),
+        adapter: "clickhouse".into(),
+        url: Some(std::env::var("ZSQL_TEST_CLICKHOUSE_URL").expect("ZSQL_TEST_CLICKHOUSE_URL")),
+        username: std::env::var("ZSQL_TEST_CLICKHOUSE_USER").ok(),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let secret = std::env::var("ZSQL_TEST_CLICKHOUSE_PASSWORD").ok().map(Secret);
+    let mut src = open(&conn, Secrets::password(secret)).expect("opens");
+    cancelled_in_time(src.as_mut(), "SELECT sum(number) FROM numbers(100000000000)");
+}
+
+#[test]
+#[ignore]
+fn a_real_trino_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "tr".into(),
+        adapter: "trino".into(),
+        url: Some(std::env::var("ZSQL_TEST_TRINO_URL").expect("ZSQL_TEST_TRINO_URL")),
+        database: std::env::var("ZSQL_TEST_TRINO_DB").ok().or(Some("tpch".into())),
+        username: Some("zsql".into()),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let mut src = open(&conn, Secrets::default()).expect("opens");
+    cancelled_in_time(src.as_mut(), "SELECT sum(quantity) FROM tpch.sf1000.lineitem");
 }

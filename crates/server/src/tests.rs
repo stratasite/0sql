@@ -49,17 +49,24 @@ fn app_over(data_dir: &std::path::Path) -> Shared {
 
 fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
     let dialects: &'static Dialects = Box::leak(Box::new(Dialects::builtin()));
-    Arc::new(App {
+    let runs = crate::open_runs(data_dir, limits).unwrap();
+    let app = Arc::new(App {
         dialects,
         data_dir: data_dir.to_path_buf(),
         models: RwLock::new(HashMap::new()),
         admission: Admission::new(&AdmissionCounts::default()),
         mcp: mcp::Settings::builtin(),
         deploying: std::sync::Mutex::new(()),
-        runs: crate::open_runs(data_dir, limits).unwrap(),
+        runs: runs.clone(),
         default_sql_limit: None,
-        prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir)).unwrap())),
-    })
+        max_concurrent_queries: limits.max_concurrent_queries,
+        prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir), runs.jobs().clone()).unwrap())),
+    });
+    // As a server does once its models are loaded.
+    reload(&app).unwrap();
+    app.runs.resolve_with(crate::exec::resolver(&app)).unwrap();
+    crate::datasets::start_worker(&app);
+    app
 }
 
 pub(super) fn test_prep_settings(data_dir: &std::path::Path) -> zsql_prep::Settings {
@@ -1474,7 +1481,7 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     );
     let none = s.get("/results/r-none").await;
     assert_eq!((none.status, none.class()), (StatusCode::NOT_FOUND, "NotFound"));
-    assert_eq!(s.send(Method::DELETE, "/results/r-none", &[], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(s.post("/jobs/r-none/cancel", json!({})).await.status, StatusCode::NOT_FOUND);
     // A request that plans to nothing is refused as `sql` refuses it.
     let bad = s.post(&run, json!({ "expr": "no_such_field", "connection": { "file": file.to_str().unwrap() } })).await;
     assert_eq!(bad.status, s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "expr": "no_such_field" })).await.status);
@@ -1497,8 +1504,8 @@ async fn a_run_is_answered_by_its_id_and_a_failure_is_recorded() {
     let done = s.get(&format!("/results/{id}?wait=20")).await;
     assert_eq!((done.status, &done.body["status"], &done.body["row_count"]), (StatusCode::OK, &json!("succeeded"), &json!(3)));
     // Over already: cancelling changes nothing and says how it ended.
-    let late = s.send(Method::DELETE, &format!("/results/{id}"), &[], None).await;
-    assert_eq!((late.status, &late.body["status"]), (StatusCode::OK, &json!("succeeded")));
+    let late = s.post(&format!("/jobs/{id}/cancel"), json!({})).await;
+    assert_eq!((late.status, &late.body["status"]), (StatusCode::ACCEPTED, &json!("succeeded")));
 
     // The warehouse is not there. The request is answered; the run failed.
     // (Asked fresh: the cache is found by the project and the statement
@@ -1539,6 +1546,7 @@ async fn a_default_limit_and_a_datasource_that_keeps_nothing() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: Some(2),
+        max_concurrent_queries: 40,
         prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
@@ -1662,6 +1670,7 @@ async fn the_tools_that_run_are_offered_only_when_named() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: None,
+        max_concurrent_queries: 40,
         prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
@@ -1974,7 +1983,7 @@ async fn a_result_is_its_orgs_alone() {
         let a = s.get(&path).await;
         assert_eq!((a.status, a.class()), (StatusCode::NOT_FOUND, "NotFound"), "{path}");
         assert_eq!(a.error().replace(&theirs, "X").replace(&ours, "X"), unknown.error().replace("r-none", "X"), "{path}");
-        let a = s.send(Method::DELETE, &path, &[], None).await;
+        let a = s.post(&format!("{}/cancel", path.replace("/results/", "/jobs/")), json!({})).await;
         assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}");
     }
     assert_eq!(s.get(&format!("/orgs/acme/results/{theirs}")).await.body["status"], "succeeded", "and it is still its org's to read");
@@ -2221,4 +2230,206 @@ async fn a_streamed_deploy_says_how_it_failed() {
     assert_eq!(lines[1]["error"]["class"], "DeployError");
     assert!(lines[1]["error"]["message"].as_str().unwrap().contains("project.yml"), "{lines:?}");
     assert!(s.listing().await.is_empty());
+}
+
+/// A datasource's `max_concurrent_queries` is its own, from
+/// datasources.yml: a request cannot send one, and past it a run waits.
+/// A stop leaves what waits queued; the next start runs it, opened with
+/// the connection its request sent, kept sealed in between and gone once
+/// the job has ended.
+#[tokio::test]
+async fn a_queued_run_waits_out_its_datasources_cap_and_a_restart() {
+    let s = server();
+    let mut files = fixture_files(CS, "cap");
+    files.iter_mut().find(|(p, _)| p == "datasources.yml").unwrap().1 =
+        "dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  query_timeout: 5\n  max_concurrent_queries: 1\n".into();
+    assert_eq!(s.deploy(CS, "main", archive_of(&files)).await.status, StatusCode::OK);
+    let file = sales("cap");
+    let busy = sales("cap-busy");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let exec = format!("/projects/{CS}/branches/main/sql-exec");
+
+    let sent = json!({ "expr": "category, revenue", "connection": { "file": file.to_str().unwrap(), "max_concurrent_queries": 9 } });
+    let refused = s.post(&run, sent).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert!(refused.error().contains("max_concurrent_queries cannot be sent"), "{}", refused.error());
+
+    // One statement takes the datasource's one seat, for longer than
+    // the test waits.
+    let long = json!({ "datasource": "dw", "sql": "SELECT sum(i) FROM range(100000000000) t(i)", "wait": 0,
+        "connection": { "file": busy.to_str().unwrap() } });
+    let holding = s.post(&exec, long).await;
+    assert_eq!(holding.status, StatusCode::ACCEPTED, "{}", holding.body);
+    let holding = holding.body["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while s.app.runs.get(&holding).unwrap().unwrap().status != zsql_exec::Status::Running {
+        assert!(std::time::Instant::now() < deadline, "the long statement never started");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let waiting = s.post(&run, json!({ "expr": "category, revenue", "wait": 0.5, "connection": { "file": file.to_str().unwrap() } })).await;
+    assert_eq!((waiting.status, &waiting.body["status"]), (StatusCode::ACCEPTED, &json!("queued")), "{}", waiting.body);
+    let id = waiting.body["id"].as_str().unwrap().to_string();
+    let raw = std::fs::read(s.data_dir.join(".cache/jobs.db")).unwrap();
+    assert!(!raw.windows(5).any(|w| w == b"sales"), "the connection it sent is sealed, not kept in the clear");
+
+    // The server stops: the statement it was running ends as lost, and
+    // the run that waited is still queued.
+    let runs = s.app.runs.clone();
+    tokio::task::spawn_blocking(move || runs.shutdown(std::time::Duration::from_millis(200))).await.unwrap();
+    assert_eq!(s.app.runs.get(&id).unwrap().unwrap().status, zsql_exec::Status::Queued);
+
+    // The next start runs it with the file its request named, which the
+    // deployed datasource does not have.
+    let again = app_over(&s.data_dir);
+    let restarted = Server { router: router(again.clone()), app: again, data_dir: s.data_dir.clone() };
+    let done = restarted.get(&format!("/results/{id}?wait=20")).await;
+    assert_eq!(
+        (done.status, &done.body["status"], &done.body["row_count"]),
+        (StatusCode::OK, &json!("succeeded"), &json!(3)),
+        "{}",
+        done.body
+    );
+    let lost = restarted.get(&format!("/results/{holding}")).await;
+    assert_eq!((&lost.body["status"], &lost.body["reason"]), (&json!("failed"), &json!("node_lost")), "{}", lost.body);
+    assert!(restarted.app.runs.jobs().secret(&id).unwrap().is_none(), "the sealed connection went with the job");
+    std::mem::forget(restarted);
+}
+
+/// The jobs of an org through their routes: a page newest first and the
+/// next, narrowed by type; counts with how requests were met; one job
+/// with its detail; a cancel, 202; the request log, with a failed
+/// request's body kept and its connection not; and the server's status.
+#[tokio::test]
+async fn the_jobs_and_the_request_log_through_their_routes() {
+    let s = server();
+    assert_eq!(s.deploy(CS, "main", archive(CS, "jobs")).await.status, StatusCode::OK);
+    let file = sales("jobs");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let ask = |expr: &str| json!({ "expr": expr, "connection": { "file": file.to_str().unwrap(), "password": "s3cret" } });
+    let first = s.post(&run, ask("category, revenue")).await;
+    assert_eq!(first.body["status"], "succeeded", "{}", first.body);
+    let hit = s.post(&run, ask("category, revenue")).await;
+    assert_eq!(hit.body["cache"], "hit");
+    for expr in ["category asc, revenue", "category desc, revenue"] {
+        assert_eq!(s.post(&run, ask(expr)).await.body["status"], "succeeded");
+    }
+    let refused = s.post(&run, ask("no_such_field")).await;
+    assert!(refused.status.is_client_error(), "{}", refused.body);
+
+    let page = s.get("/jobs?limit=2").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let jobs = page.body["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs[0]["queued_at"].as_str() >= jobs[1]["queued_at"].as_str(), "newest first");
+    let cursor = page.body["next_cursor"].as_i64().expect("a next page");
+    let next = s.get(&format!("/jobs?limit=2&cursor={cursor}")).await;
+    let next_jobs = next.body["jobs"].as_array().unwrap();
+    assert_eq!(next_jobs.len(), 1, "three jobs ran; the hit made none: {}", next.body);
+    assert!(next_jobs.iter().all(|j| !jobs.iter().any(|k| k["id"] == j["id"])), "no job twice");
+    assert_eq!(s.get("/jobs?type=sql").await.body["jobs"], json!([]));
+    assert_eq!(s.get("/jobs?type=nope").await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.get("/jobs?since=1h&status=succeeded").await.body["jobs"].as_array().unwrap().len(), 3);
+
+    let one = s.get(&format!("/jobs/{}", first.body["id"].as_str().unwrap())).await;
+    assert_eq!(
+        (one.status, &one.body["type"], &one.body["detail"]["row_count"]),
+        (StatusCode::OK, &json!("semantic"), &json!(3)),
+        "{}",
+        one.body
+    );
+    assert!(one.body["queue_ms"].is_i64() && one.body["run_ms"].is_i64(), "{}", one.body);
+    assert_eq!(s.get("/jobs/r-none").await.status, StatusCode::NOT_FOUND);
+    let done = s.post(&format!("/jobs/{}/cancel", first.body["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!((done.status, &done.body["status"], &done.body["cancellable"]), (StatusCode::ACCEPTED, &json!("succeeded"), &json!(false)));
+
+    // The request log is written behind the requests.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let logged = loop {
+        let r = s.get("/requests?limit=100").await;
+        if r.body["requests"].as_array().unwrap().len() >= 5 {
+            break r;
+        }
+        assert!(std::time::Instant::now() < deadline, "the requests were never logged: {}", r.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let rows = logged.body["requests"].as_array().unwrap();
+    let outcomes: Vec<&str> = rows.iter().filter(|r| r["kind"] == "run").map(|r| r["outcome"].as_str().unwrap()).collect();
+    assert_eq!(outcomes.iter().filter(|o| **o == "started").count(), 3, "{outcomes:?}");
+    assert_eq!(outcomes.iter().filter(|o| **o == "hit").count(), 1, "{outcomes:?}");
+    let failed = rows.iter().find(|r| r["http_status"].as_u64().unwrap() >= 400).expect("the refused request");
+    assert!(failed["error"].as_str().is_some_and(|e| !e.is_empty()), "{failed}");
+    let body = failed["body"].as_str().unwrap();
+    assert!(body.contains("no_such_field") && !body.contains("s3cret") && !body.contains("connection"), "{body}");
+    assert!(s.data_dir.join(".cache/requests.db").exists(), "the log is a file of its own");
+    assert!(rows.iter().filter(|r| r["http_status"] == 200).all(|r| r.get("body").is_none()), "a success keeps no body");
+    let by_job = s.get(&format!("/requests?job_id={}", first.body["id"].as_str().unwrap())).await;
+    assert_eq!(by_job.body["requests"].as_array().unwrap().len(), 2, "the run and the hit it answered: {}", by_job.body);
+
+    let summary = s.get("/jobs/summary?since=1h").await;
+    assert_eq!(summary.body["semantic"]["succeeded"], 3, "{}", summary.body);
+    assert_eq!(summary.body["requests"]["by_outcome"]["hit"], 1, "{}", summary.body);
+    assert_eq!(summary.body["requests"]["cache_hit_ratio"], 0.25, "{}", summary.body);
+    assert!(summary.body["semantic"]["run_ms"]["p50"].is_i64(), "{}", summary.body);
+
+    // Another org sees none of it.
+    assert_eq!(s.post("/orgs", json!({ "org": "acme" })).await.status, StatusCode::CREATED);
+    assert_eq!(s.get("/orgs/acme/jobs").await.body["jobs"], json!([]));
+    assert_eq!(s.get(&format!("/orgs/acme/jobs/{}", first.body["id"].as_str().unwrap())).await.status, StatusCode::NOT_FOUND);
+
+    // A long refused request is kept only in part; a time that is not one
+    // is refused, not a crash.
+    let long = s.post(&run, ask(&format!("no_such_field_{}", "x".repeat(10_000)))).await;
+    assert!(long.status.is_client_error());
+    assert_eq!(s.get("/jobs?since=7%C3%A9").await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.get("/jobs?since=99999999999999d").await.status, StatusCode::BAD_REQUEST);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let r = s.get("/requests?limit=100").await;
+        let kept: Vec<&str> = r.body["requests"].as_array().unwrap().iter().filter_map(|r| r["body"].as_str()).collect();
+        if let Some(cut) = kept.iter().find(|b| b.len() > 4000) {
+            assert!(cut.ends_with("…(cut)") && cut.len() < 4200, "{cut}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the long request was never logged: {}", r.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let status = s.get("/status").await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert!(status.body["result_bytes"].as_u64().unwrap() > 0 && status.body["requests_dropped"] == 0, "{}", status.body);
+    assert_eq!(status.body["prep"]["at_once"], 4, "{}", status.body);
+}
+
+/// Two hundred requests waiting on one run read its record when it
+/// moves and once a second besides, not on a tick of their own each.
+#[tokio::test]
+async fn many_waiters_on_one_run_read_it_a_bounded_number_of_times() {
+    let s = server();
+    let mut files = fixture_files(CS, "waiters");
+    files.iter_mut().find(|(p, _)| p == "datasources.yml").unwrap().1 =
+        "dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  query_timeout: 4\n".into();
+    assert_eq!(s.deploy(CS, "main", archive_of(&files)).await.status, StatusCode::OK);
+    let busy = sales("waiters");
+    let long = json!({ "datasource": "dw", "sql": "SELECT sum(i) FROM range(100000000000) t(i)", "wait": 0,
+        "connection": { "file": busy.to_str().unwrap() } });
+    let holding = s.post(&format!("/projects/{CS}/branches/main/sql-exec"), long).await;
+    let id = holding.body["id"].as_str().unwrap().to_string();
+    let before = s.app.runs.jobs().reads();
+    let waiting: Vec<_> = (0..200)
+        .map(|_| {
+            let (router, path) = (s.router.clone(), format!("/results/{id}?wait=2"));
+            tokio::spawn(async move {
+                let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+                router.oneshot(req).await.unwrap().status()
+            })
+        })
+        .collect();
+    for w in waiting {
+        assert!(w.await.unwrap().is_success());
+    }
+    let reads = s.app.runs.jobs().reads() - before;
+    // Each waiter reads once as it starts and about once a second it
+    // waits; a poll every 5 to 200 ms would have read some fifteen times.
+    assert!(reads < 200 * 5, "{reads} reads for 200 waiters of two seconds");
+    s.app.runs.cancel(&id).unwrap();
 }

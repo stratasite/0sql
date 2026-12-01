@@ -9,10 +9,7 @@ use crate::graph::{Code, Graph, Node, Problem, Read};
 use crate::record::{self, InputPlan, NodeRecord, ReadRef, RunRecord, RunState, Will};
 use crate::source::{Kind, Query};
 use crate::store::{self, Dataset, Materialization, Snapshot, Source};
-use crate::{
-    evict, lineage, lock, pipeline, recovery, schema, sha256, source_read, time, Arrived, Column, ColumnType, Lineage, Prep, Scope, State,
-    RUNS_KEPT,
-};
+use crate::{lineage, lock, pipeline, schema, sha256, source_read, time, Arrived, Column, ColumnType, Lineage, Prep, Scope, State};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use zsql_datasource::Batches;
@@ -82,6 +79,13 @@ pub fn query_key(datasource: &str, sql: &str) -> String {
 pub struct Ticket {
     pub scope: Scope,
     pub id: String,
+    /// Its job, and the attempt it was taken up as.
+    pub job: String,
+    pub attempt: u32,
+    /// Where its session is kept, so a resume finds what it made.
+    session: PathBuf,
+    /// The nodes an earlier attempt finished.
+    done: HashMap<String, NodeRecord>,
     dir: PathBuf,
     graph: Graph,
     keys: Keys,
@@ -91,6 +95,16 @@ pub struct Ticket {
     pub pulls: Vec<Pull>,
     /// What each pull made, by source.
     pulled: HashMap<String, Took>,
+}
+
+impl Ticket {
+    /// The nodes an earlier attempt finished, which this one does not
+    /// run again.
+    pub fn resumed(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.done.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
 }
 
 /// What a pull made, for the run or preview that reads it: a snapshot
@@ -114,10 +128,22 @@ impl Drop for Scratch {
 
 /// What asking for a run came to.
 pub enum Begun {
-    /// It started: pull, then execute.
-    Started(Box<Ticket>),
+    /// It is queued, to be taken up in its turn ([`Prep::start`]): a new
+    /// run, or a failed one sent again, which resumes where it stopped.
+    Queued(Box<RunRecord>),
     /// This run id was asked for already: its record, as it stands.
     Answered(Box<RunRecord>),
+}
+
+/// What a run was asked as, kept with its job for a worker to take it
+/// up from, after a restart too.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Asked {
+    pub dataset: String,
+    pub graph: Graph,
+    /// What the server carries with it: the context it runs under.
+    #[serde(default)]
+    pub carried: serde_json::Value,
 }
 
 /// A dry run's answer: what a run would read and pull, each node's
@@ -606,34 +632,58 @@ impl Prep {
         Ok(Previewed { node, columns: rel.columns, rows, nodes: done.records, problems: Vec::new(), reads, inputs: r.inputs, sample })
     }
 
-    /// Starts a run: checks the request whole, and records it as
-    /// running. A run id sent again answers the first's record; another
-    /// request under that id is refused. One run per dataset at a time.
-    /// What it must pull first is on the ticket, for the server to pull
-    /// and hand back to [`Prep::execute`].
-    pub fn begin(&self, scope: &Scope, request: RunRequest, keys: &Keys) -> Result<Begun> {
+    /// Asks for a run: checks the request whole and records it queued,
+    /// to be taken up in its turn: one run of a dataset at a time. A run
+    /// id sent again answers the first's record, and another request
+    /// under it is refused; one that failed or was cancelled is queued
+    /// again, to resume from the steps it had done. It may take the
+    /// settings' `run_timeout`, queued and running. `carried` is the
+    /// server's, kept with it; `secret`, the connection its request sent,
+    /// is kept sealed while its job lives.
+    pub fn begin(
+        &self,
+        scope: &Scope,
+        request: RunRequest,
+        keys: &Keys,
+        carried: serde_json::Value,
+        secret: Option<Vec<u8>>,
+    ) -> Result<Begun> {
+        let timeout = self.settings.run_timeout;
+        let seal = |job: &str| -> Result<Option<Vec<u8>>> {
+            secret.as_deref().map(|s| self.jobs.key().seal(job, s)).transpose().map_err(|e| Error::Internal(e.to_string()))
+        };
         if !crate::is_run_id(&request.id) {
             return Err(Error::Invalid(format!("'{}' is not a run id: 1 to 128 letters, digits, '_', '-', '.' or ':'", request.id)));
         }
-        let root = self.root(scope);
         let asked = sha256(&serde_json::to_vec(&(&request.dataset, &request.graph, keys))?);
-        let path = store::run_path(&root, &request.id);
-        // One request at a time begins a run id: a retry waits here for
-        // the first to be checked, then reads what it came to.
-        let _claim = self.claim(&path);
-        if let Ok(r) = store::read_json::<RunRecord>(&path) {
-            if r.request != asked {
+        let deadline = zsql_exec::now_ms().saturating_add(timeout.as_millis().min(i64::MAX as u128) as i64);
+        let jobs = |e: zsql_exec::Error| Error::Internal(format!("jobs: {e}"));
+        if let Some(row) = self.jobs.prep_by_run(&scope.org, &scope.project, &request.id).map_err(jobs)? {
+            if row.request_hash != asked {
                 return Err(Error::Conflict(format!(
                     "run {} was asked for already, with another graph, dataset or context; a new run takes a new id",
                     request.id
                 )));
+            }
+            let mut r = self.record_in(&row);
+            if matches!(row.status, zsql_exec::Status::Failed | zsql_exec::Status::Cancelled) && !self.is_stopping() {
+                if self.jobs.resend(&row.job_id, deadline, seal(&row.job_id)?).map_err(jobs)? {
+                    r.state = RunState::Queued;
+                    r.reason = None;
+                    r.error = None;
+                    r.ended = None;
+                    r.summary = "Queued again, to resume where it stopped.".into();
+                    self.save(&row.job_id, &r);
+                    return Ok(Begun::Queued(Box::new(r)));
+                }
+                r = self.record_in(&self.jobs.prep(&row.job_id).map_err(jobs)?.unwrap_or(row));
             }
             return Ok(Begun::Answered(Box::new(r)));
         }
         if self.is_stopping() {
             return Err(Error::Stopping("the server is stopping; try again in a moment".into()));
         }
-        let (dir, _) = self.find(scope, &request.dataset)?;
+        self.find(scope, &request.dataset)?;
         let order = request.graph.order(None).map_err(Error::Problems)?;
         let r = self.resolve(scope, &request.graph, &order, keys, Mode::Run, &HashMap::new());
         if !r.problems.is_empty() {
@@ -645,32 +695,15 @@ impl Prep {
                 return Err(Error::Problems(p));
             }
         }
-        {
-            let mut running = lock(&self.running);
-            if let Some((_, other)) = running.get(&dir) {
-                return Err(Error::Conflict(format!(
-                    "dataset {} is being made by run {other}; try again when it is done",
-                    request.dataset
-                )));
-            }
-            // What it reads is held until it ends, under the same lock a
-            // source's delete looks for holds and marks itself with.
-            let mut holds = lock(&self.holds);
-            let deleting = lock(&self.deleting);
-            let reads: Vec<(PathBuf, u32)> = r.sources.values().map(|(s, snap)| (store::source_dir(&root, &s.id), snap.number)).collect();
-            if let Some((s, _)) = r.sources.values().find(|(s, _)| deleting.contains(&store::source_dir(&root, &s.id))) {
-                return Err(Error::Conflict(format!("source {} is being deleted", s.id)));
-            }
-            running.insert(dir.clone(), (scope.clone(), request.id.clone()));
-            holds.insert(dir.clone(), reads);
-        }
-        let started = time::now();
-        let pulling: Vec<String> = r.pulls.iter().map(|p| p.name.clone()).collect();
+        let job = format!("p-{}", &sha256(format!("{}\n{}\n{}\n{}", scope.org, scope.project, request.id, time::nanos()).as_bytes())[..24]);
         let record = RunRecord {
             id: request.id.clone(),
             dataset: request.dataset.clone(),
-            state: RunState::Running,
-            started: started.clone(),
+            state: RunState::Queued,
+            reason: None,
+            attempts: 0,
+            job: job.clone(),
+            started: time::now(),
             ended: None,
             request: asked.clone(),
             context: keys.context.clone(),
@@ -680,120 +713,456 @@ impl Prep {
             nodes: Vec::new(),
             problems: Vec::new(),
             error: None,
-            summary: if pulling.is_empty() { "Running.".into() } else { format!("Pulling {}.", record::listed(&pulling)) },
-            interrupted: None,
+            summary: "Queued.".into(),
         };
-        if let Err(e) = store::write_json(&path, &record) {
-            self.release(&dir);
-            return Err(e);
+        let kept = Asked { dataset: request.dataset.clone(), graph: request.graph, carried };
+        let (request_json, record_json) = (serde_json::to_string(&kept)?, serde_json::to_string(&record)?);
+        let inserted = self
+            .jobs
+            .insert_prep(&zsql_exec::NewPrep {
+                id: &job,
+                org_uid: &scope.org,
+                project_uid: &scope.project,
+                dataset: &request.dataset,
+                run_id: &request.id,
+                request: &request_json,
+                request_hash: &asked,
+                record: &record_json,
+                hostname: &self.hostname,
+                deadline_ms: deadline,
+                sealed: seal(&job)?,
+            })
+            .map_err(jobs)?;
+        match inserted {
+            Ok(()) => Ok(Begun::Queued(Box::new(record))),
+            // Another request took the id between the look and the insert.
+            Err(taken) => Ok(Begun::Answered(Box::new(self.record_in(&taken)))),
         }
-        let _ = std::fs::remove_file(dir.join(recovery::INTERRUPTED));
-        Ok(Begun::Started(Box::new(Ticket {
+    }
+
+    /// Takes up one queued run now, when its dataset is free: claimed and
+    /// started under `keys`. `None` while it must wait its turn.
+    pub fn take(&self, job: &str, keys: &Keys) -> Result<Option<Ticket>> {
+        let jobs = |e: zsql_exec::Error| Error::Internal(format!("jobs: {e}"));
+        let Some(attempt) = self.jobs.claim_id(job, &self.hostname).map_err(jobs)? else { return Ok(None) };
+        let (scope, _) = self.asked(job)?.ok_or_else(|| Error::NotFound(format!("no run job {job}")))?;
+        self.start(&scope, job, attempt, keys).map(Some)
+    }
+
+    /// Ends a job its worker could not carry out, under the attempt it
+    /// was taken as, and says why in its record: what every way a take-up
+    /// can fail comes to, so none is left running.
+    pub fn end_job(&self, job: &str, attempt: u32, reason: &str, why: &str) {
+        match self.jobs.end(job, attempt, zsql_exec::Status::Failed, Some(reason), Some(why)) {
+            Ok(true) => {
+                if let Ok(Some(row)) = self.jobs.prep(job) {
+                    let mut r = self.record_in(&row);
+                    r.state = RunState::Failed;
+                    r.reason = Some(reason.to_string());
+                    r.error = Some(why.to_string());
+                    r.summary = format!("Failed: {why}");
+                    r.ended = Some(time::now());
+                    self.save(job, &r);
+                }
+                tracing::warn!("prep job {job} was ended: {why}");
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("prep job {job} could not be ended: {e}"),
+        }
+        lock(&self.taken).remove(job);
+    }
+
+    /// What a run was asked as, for a worker taking up its job.
+    pub fn asked(&self, job: &str) -> Result<Option<(Scope, Asked)>> {
+        let Some(row) = self.jobs.prep(job).map_err(|e| Error::Internal(format!("jobs: {e}")))? else { return Ok(None) };
+        let asked: Asked = serde_json::from_str(&row.request)?;
+        Ok(Some((Scope { org: row.org_uid, project: row.project_uid }, asked)))
+    }
+
+    /// Takes up a run its worker has claimed, as attempt `attempt`, with
+    /// what its query sources plan to now. Its record says running; its
+    /// dataset and the snapshots it reads are held until it ends. When
+    /// it resumes, and what it reads is what its last attempt read, the
+    /// pulls and nodes that attempt finished are not done again;
+    /// otherwise it starts over. What it must still pull is on the
+    /// ticket, for the server to pull and hand back to [`Prep::execute`].
+    pub fn start(&self, scope: &Scope, job: &str, attempt: u32, keys: &Keys) -> Result<Ticket> {
+        let jobs = |e: zsql_exec::Error| Error::Internal(format!("jobs: {e}"));
+        let row = self.jobs.prep(job).map_err(jobs)?.ok_or_else(|| Error::NotFound(format!("no run job {job}")))?;
+        let asked: Asked = serde_json::from_str(&row.request)?;
+        let mut r = self.record_in(&row);
+        let session = self.session_file(job);
+        let started = time::now();
+        let fail = |r: &mut RunRecord, e: Error| -> Error {
+            r.state = RunState::Failed;
+            r.reason = Some(zsql_exec::reason::INVALID.into());
+            r.summary = format!("Failed: {e}");
+            r.ended = Some(time::now());
+            if let Error::Problems(p) = &e {
+                r.problems = p.clone();
+            }
+            self.save(job, r);
+            let _ = self.jobs.end(job, attempt, zsql_exec::Status::Failed, Some(zsql_exec::reason::INVALID), Some(&r.summary));
+            e
+        };
+        let (dir, _) = match self.find(scope, &asked.dataset) {
+            Ok(found) => found,
+            Err(e) => return Err(fail(&mut r, e)),
+        };
+        let order = match asked.graph.order(None) {
+            Ok(order) => order,
+            Err(p) => return Err(fail(&mut r, Error::Problems(p))),
+        };
+        // What an earlier attempt finished, if this one reads the same.
+        let mut res = self.resolve(scope, &asked.graph, &order, keys, Mode::Run, &HashMap::new());
+        if !res.problems.is_empty() {
+            return Err(fail(&mut r, Error::Problems(res.problems)));
+        }
+        let reads = sha256(&serde_json::to_vec(&(&keys.sources, res.inputs.iter().map(|i| (&i.id, i.number)).collect::<Vec<_>>()))?);
+        let mut steps = self.jobs.steps(job).map_err(jobs)?;
+        let mut resumes = row.inputs_hash.as_deref() == Some(reads.as_str()) && !steps.is_empty();
+        let mut pulled = HashMap::new();
+        let mut done = HashMap::new();
+        if resumes {
+            for (step, detail) in &steps {
+                if let Some(source) = step.strip_prefix("pull:") {
+                    match detail.parse::<u32>().ok().and_then(|n| self.took_again(scope, source, n)) {
+                        Some(took) => {
+                            pulled.insert(source.to_string(), took);
+                        }
+                        // A snapshot it read is gone: what was made from
+                        // it is not to be trusted, so it starts over.
+                        None => resumes = false,
+                    }
+                } else if let Some(node) = step.strip_prefix("node:") {
+                    if let Ok(rec) = serde_json::from_str::<NodeRecord>(detail) {
+                        done.insert(node.to_string(), rec);
+                    }
+                }
+            }
+            if resumes {
+                res = self.resolve(scope, &asked.graph, &order, keys, Mode::Run, &pulled);
+                // A source still to pull, with nodes already made, would
+                // be read again under them: it starts over instead.
+                if !res.pulls.is_empty() && !done.is_empty() {
+                    resumes = false;
+                }
+            }
+        }
+        if !resumes {
+            self.forget_steps(job, &session)?;
+            self.jobs.set_inputs_hash(job, &reads).map_err(jobs)?;
+            steps.clear();
+            pulled.clear();
+            done.clear();
+            res = self.resolve(scope, &asked.graph, &order, keys, Mode::Run, &HashMap::new());
+        }
+        {
+            let mut running = lock(&self.running);
+            let mut holds = lock(&self.holds);
+            let deleting = lock(&self.deleting);
+            let root = self.root(scope);
+            if let Some((s, _)) = res.sources.values().find(|(s, _)| deleting.contains(&store::source_dir(&root, &s.id))) {
+                let e = Error::Conflict(format!("source {} is being deleted", s.id));
+                drop((running, holds, deleting));
+                return Err(fail(&mut r, e));
+            }
+            let reads: Vec<(PathBuf, u32)> = res.sources.values().map(|(s, snap)| (store::source_dir(&root, &s.id), snap.number)).collect();
+            running.insert(dir.clone(), (scope.clone(), row.run_id.clone()));
+            holds.insert(dir.clone(), reads);
+        }
+        let pulling: Vec<String> = res.pulls.iter().map(|p| p.name.clone()).collect();
+        r.state = RunState::Running;
+        r.attempts = attempt;
+        r.started = started.clone();
+        r.inputs = res.inputs;
+        r.summary = match (resumes, pulling.is_empty()) {
+            (true, true) => format!("Resumed: {} step(s) already done.", steps.len()),
+            (true, false) => format!("Resumed: {} step(s) already done; pulling {}.", steps.len(), record::listed(&pulling)),
+            (false, true) => "Running.".into(),
+            (false, false) => format!("Pulling {}.", record::listed(&pulling)),
+        };
+        self.save(job, &r);
+        lock(&self.taken).insert(job.to_string());
+        Ok(Ticket {
             scope: scope.clone(),
-            id: request.id,
+            id: row.run_id,
+            job: job.to_string(),
+            attempt,
+            session,
+            done,
             dir,
-            graph: request.graph,
+            graph: asked.graph,
             keys: keys.clone(),
             started,
-            request: asked,
-            pulls: r.pulls,
-            pulled: HashMap::new(),
-        })))
+            request: row.request_hash,
+            pulls: res.pulls,
+            pulled,
+        })
+    }
+
+    /// Forgets what a run's earlier attempts did: their steps and session.
+    fn forget_steps(&self, job: &str, session: &std::path::Path) -> Result<()> {
+        self.jobs.clear_steps(job).map_err(|e| Error::Internal(format!("jobs: {e}")))?;
+        let _ = std::fs::remove_file(session);
+        let _ = std::fs::remove_file(session.with_extension("duckdb.wal"));
+        Ok(())
+    }
+
+    /// A pull an earlier attempt made, if its snapshot is still there.
+    fn took_again(&self, scope: &Scope, source: &str, n: u32) -> Option<Took> {
+        let (dir, _) = self.find_source(scope, source).ok()?;
+        let at = store::snapshot_dir(&dir, n);
+        let snap: Snapshot = store::read_json(&at.join("manifest.json")).ok()?;
+        let rows = at.join(store::ROWS);
+        rows.exists().then_some(Took { snap, rows, kept: true })
     }
 
     /// The rows a ticket's pull returned, kept as a snapshot of its
-    /// source, for the run to read.
+    /// source, for the run to read; recorded as a step done.
     pub fn pulled_for(&self, ticket: &mut Ticket, source: &str, arrived: Arrived) -> Result<()> {
         let (_, snap) = self.pulled(&ticket.scope, source, arrived)?;
         let (dir, _) = self.find_source(&ticket.scope, source)?;
         self.hold(&ticket.dir, dir.clone(), snap.number);
         let rows = store::snapshot_dir(&dir, snap.number).join(store::ROWS);
+        if let Err(e) = self.jobs.step_done(&ticket.job, &format!("pull:{source}"), &snap.number.to_string()) {
+            tracing::warn!("run {}: a pull's step could not be recorded: {e}", ticket.id);
+        }
         ticket.pulled.insert(source.to_string(), Took { snap, rows, kept: true });
         Ok(())
+    }
+
+    /// Whether its job has been asked to stop.
+    pub fn cancel_asked(&self, ticket: &Ticket) -> bool {
+        self.jobs.cancel_asked(&ticket.job).unwrap_or(false)
     }
 
     /// Ends a run that failed before it ran, such as a pull that did
     /// not succeed.
     pub fn fail(&self, ticket: Ticket, why: &str) -> RunRecord {
         let mut r = self.record_of(&ticket);
-        // Past a stop's grace the record says suspended, and the next
-        // start says it was interrupted by the stop.
-        if self.is_stopped() {
-            return self.suspend(&ticket, r);
+        if let Some(r) = self.stopped_or_cancelled(&ticket, &r) {
+            return r;
         }
         r.state = RunState::Failed;
+        r.reason = Some(zsql_exec::reason::SOURCE_ERROR.into());
         r.error = Some(why.to_string());
         r.summary = format!("Failed: {why}");
         self.finish(&ticket, r)
     }
 
-    /// A run a stop cut short: recorded suspended, which the next start
-    /// says was interrupted by the stop, and its dataset let go.
-    fn suspend(&self, ticket: &Ticket, mut r: RunRecord) -> RunRecord {
-        if r.state == RunState::Running {
-            r.state = RunState::Suspended;
-            let _ = store::write_json(&store::run_path(&self.root(&ticket.scope), &ticket.id), &r);
+    /// A run the server's stop or a cancel cut short: one the stop cut,
+    /// with an attempt left, is queued again to resume at the next
+    /// start; one cancelled ends `cancelled`.
+    fn stopped_or_cancelled(&self, ticket: &Ticket, r: &RunRecord) -> Option<RunRecord> {
+        let mut r = r.clone();
+        if self.cancel_asked(ticket) {
+            r.state = RunState::Cancelled;
+            r.reason = Some(zsql_exec::reason::CANCELLED.into());
+            r.summary = "Cancelled.".into();
+            return Some(self.finish(ticket, r));
         }
-        self.release(&ticket.dir);
-        r
+        if self.is_stopped() {
+            if ticket.attempt < zsql_exec::MAX_ATTEMPTS && self.jobs.requeue(&ticket.job, ticket.attempt).unwrap_or(false) {
+                r.state = RunState::Queued;
+                r.summary = "Queued again, to resume where it stopped when the server starts.".into();
+                self.save(&ticket.job, &r);
+                self.release(&ticket.dir);
+                lock(&self.taken).remove(&ticket.job);
+                return Some(r);
+            }
+            r.state = RunState::Failed;
+            r.reason = Some(zsql_exec::reason::NODE_LOST.into());
+            r.summary = "Failed: the server stopped while it ran.".into();
+            return Some(self.finish(ticket, r));
+        }
+        None
     }
 
     fn record_of(&self, ticket: &Ticket) -> RunRecord {
-        let path = store::run_path(&self.root(&ticket.scope), &ticket.id);
-        store::read_json(&path).unwrap_or_else(|_| RunRecord {
-            id: ticket.id.clone(),
-            dataset: ticket.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            state: RunState::Running,
-            started: ticket.started.clone(),
+        match self.jobs.prep(&ticket.job) {
+            Ok(Some(row)) => self.record_in(&row),
+            _ => RunRecord {
+                id: ticket.id.clone(),
+                dataset: ticket.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                state: RunState::Running,
+                reason: None,
+                attempts: ticket.attempt,
+                job: ticket.job.clone(),
+                started: ticket.started.clone(),
+                ended: None,
+                request: ticket.request.clone(),
+                context: ticket.keys.context.clone(),
+                reads: reads_of(&ticket.graph),
+                inputs: Vec::new(),
+                version: None,
+                nodes: Vec::new(),
+                problems: Vec::new(),
+                error: None,
+                summary: String::new(),
+            },
+        }
+    }
+
+    /// A run's record as kept, its state and reason its job's.
+    pub(crate) fn record_in(&self, row: &zsql_exec::PrepRow) -> RunRecord {
+        let mut r: RunRecord = serde_json::from_str(&row.record).unwrap_or_else(|_| RunRecord {
+            id: row.run_id.clone(),
+            dataset: row.dataset.clone(),
+            state: RunState::Failed,
+            reason: None,
+            attempts: 0,
+            job: row.job_id.clone(),
+            started: time::now(),
             ended: None,
-            request: ticket.request.clone(),
-            context: ticket.keys.context.clone(),
-            reads: reads_of(&ticket.graph),
+            request: row.request_hash.clone(),
+            context: String::new(),
+            reads: Vec::new(),
             inputs: Vec::new(),
             version: None,
             nodes: Vec::new(),
             problems: Vec::new(),
             error: None,
             summary: String::new(),
-            interrupted: None,
-        })
+        });
+        r.job = row.job_id.clone();
+        r.attempts = row.attempts;
+        r.state = match row.status {
+            zsql_exec::Status::Queued => RunState::Queued,
+            zsql_exec::Status::Running => RunState::Running,
+            zsql_exec::Status::Succeeded => RunState::Succeeded,
+            zsql_exec::Status::Failed => RunState::Failed,
+            zsql_exec::Status::Cancelled => RunState::Cancelled,
+        };
+        if row.status.is_final() {
+            r.reason = row.reason.clone().or(r.reason);
+            if r.state == RunState::Cancelled && !r.summary.starts_with("Cancelled") {
+                r.summary = "Cancelled.".into();
+            }
+            if r.state == RunState::Failed && row.reason.as_deref() == Some(zsql_exec::reason::TIMEOUT) && r.error.is_none() {
+                r.error = row.error.clone();
+                r.summary = format!("Failed: {}", row.error.clone().unwrap_or_default());
+            }
+        }
+        r
     }
 
-    /// Writes how a run ended, and lets its dataset go.
+    /// Keeps a run's record.
+    fn save(&self, job: &str, r: &RunRecord) {
+        match serde_json::to_string(r) {
+            Ok(text) => {
+                if let Err(e) = self.jobs.set_prep_record(job, &text) {
+                    tracing::warn!("run {} could not be recorded: {e}", r.id);
+                }
+                // Its record is whole now: a waiter reads it again.
+                self.jobs.signal(job);
+            }
+            Err(e) => tracing::warn!("run {} could not be recorded: {e}", r.id),
+        }
+    }
+
+    /// Writes how a run ended, ends its job under the attempt the ticket
+    /// holds, and lets its dataset go. Its session goes with a success,
+    /// and stays a while after anything else, for a resend to resume.
     fn finish(&self, ticket: &Ticket, mut r: RunRecord) -> RunRecord {
         r.ended = Some(time::now());
-        let root = self.root(&ticket.scope);
-        if let Err(e) = store::write_json(&store::run_path(&root, &ticket.id), &r) {
-            tracing::warn!("run {} could not be recorded: {e}", ticket.id);
+        let status = match r.state {
+            RunState::Succeeded => zsql_exec::Status::Succeeded,
+            RunState::Cancelled => zsql_exec::Status::Cancelled,
+            _ => zsql_exec::Status::Failed,
+        };
+        // The record first, whole, then the job: a waiter woken by the job
+        // ending reads the record as it ended.
+        self.save(&ticket.job, &r);
+        let ended =
+            self.jobs.end(&ticket.job, ticket.attempt, status, r.reason.as_deref(), r.error.as_deref().or(Some(r.summary.as_str())));
+        match ended {
+            Ok(true) => {}
+            // Ended otherwise first (cancelled, or past its deadline): the
+            // job says how, and the record follows it.
+            Ok(false) => {
+                if let Ok(Some(row)) = self.jobs.prep(&ticket.job) {
+                    let mut kept = self.record_in(&row);
+                    kept.nodes = r.nodes.clone();
+                    kept.ended = r.ended.clone();
+                    if kept.state == RunState::Running {
+                        kept.state = r.state;
+                    }
+                    self.save(&ticket.job, &kept);
+                    r = kept;
+                }
+            }
+            Err(e) => tracing::warn!("run {} could not be ended: {e}", ticket.id),
+        }
+        if r.state == RunState::Succeeded {
+            let _ = std::fs::remove_file(&ticket.session);
+            let _ = std::fs::remove_file(ticket.session.with_extension("duckdb.wal"));
         }
         self.last_run(&ticket.dir, &r);
         self.release(&ticket.dir);
-        evict(&root.join(store::RUNS), RUNS_KEPT);
+        lock(&self.taken).remove(&ticket.job);
         tracing::info!("run {} of {} in {}/{}: {:?}", r.id, r.dataset, ticket.scope.org, ticket.scope.project, r.state);
         r
     }
 
     /// Runs a started run, its pulls made: the graph checked again over
-    /// what they made, run node by node, and its output kept as the
-    /// dataset's next version, whole or not at all. How it ended is its
-    /// record; a run a stop cut short stays suspended.
+    /// what they made, run node by node in a session kept in a file, and
+    /// its output kept as the dataset's next version, whole or not at
+    /// all. How it ended is its record; a run a stop cut short waits to
+    /// resume, and one cancelled ends cancelled.
     pub fn execute(&self, ticket: Ticket) -> RunRecord {
         let mut r = self.record_of(&ticket);
         match self.run_ticket(&ticket, &mut r) {
             Ok(()) => {}
-            Err(_) if self.is_stopped() => return self.suspend(&ticket, self.record_of(&ticket)),
-            Err(Error::Problems(p)) => {
-                r.state = RunState::Failed;
-                r.summary = format!("Failed: {}", p.iter().map(Problem::said).collect::<Vec<_>>().join("; "));
-                r.problems = p;
-            }
             Err(e) => {
+                if let Some(r) = self.stopped_or_cancelled(&ticket, &r) {
+                    return r;
+                }
+                // A resumed attempt that failed may have failed on what
+                // its last attempt left: the next starts over.
+                if !ticket.done.is_empty() {
+                    let _ = self.forget_steps(&ticket.job, &ticket.session);
+                }
                 r.state = RunState::Failed;
-                r.summary = format!("Failed: {e}");
-                r.error = Some(e.to_string());
+                match e {
+                    Error::Problems(p) => {
+                        r.reason = Some(zsql_exec::reason::INVALID.into());
+                        r.summary = format!("Failed: {}", p.iter().map(Problem::said).collect::<Vec<_>>().join("; "));
+                        r.problems = p;
+                    }
+                    e => {
+                        r.reason =
+                            Some(if self.past_deadline(&ticket) { zsql_exec::reason::TIMEOUT } else { zsql_exec::reason::INTERNAL }.into());
+                        r.summary = format!("Failed: {e}");
+                        r.error = Some(e.to_string());
+                    }
+                }
             }
         }
         self.finish(&ticket, r)
+    }
+
+    /// Whether a run's deadline has passed.
+    fn past_deadline(&self, ticket: &Ticket) -> bool {
+        self.jobs.prep(&ticket.job).ok().flatten().and_then(|row| row.deadline_at).is_some_and(|d| zsql_exec::now_ms() >= d)
+    }
+
+    /// How long a run has left, by its deadline: what its pulls get.
+    pub fn left_of(&self, ticket: &Ticket) -> std::time::Duration {
+        match self.jobs.prep(&ticket.job).ok().flatten().and_then(|row| row.deadline_at) {
+            Some(d) => std::time::Duration::from_millis((d - zsql_exec::now_ms()).max(0) as u64),
+            None => self.settings.run_timeout,
+        }
+    }
+
+    /// How long a run has left, by its deadline, within the engine's
+    /// own limit on a job.
+    fn left(&self, ticket: &Ticket) -> std::time::Duration {
+        let limit = self.engine.job_limit();
+        match self.jobs.prep(&ticket.job).ok().flatten().and_then(|row| row.deadline_at) {
+            Some(d) => std::time::Duration::from_millis((d - zsql_exec::now_ms()).max(0) as u64).min(limit),
+            None => limit,
+        }
     }
 
     fn run_ticket(&self, ticket: &Ticket, r: &mut RunRecord) -> Result<()> {
@@ -810,18 +1179,33 @@ impl Prep {
         }
         let pinned_at = time::now();
         let planned = self.compile(graph, &order, &res.loaded, &pinned_at)?.map_err(Error::Problems)?;
-        let session = self
-            .engine
-            .session_loading(std::time::Instant::now() + self.engine.job_limit(), &pipeline::preloads(&planned, &res.loaded, None))?;
-        let done =
-            pipeline::execute(&self.engine, &session, graph, &planned, &res.loaded, &pipeline::Options { sample: None, profile: true })?;
+        let keep: Vec<String> =
+            planned.iter().filter(|p| ticket.done.contains_key(graph.nodes[p.node].id())).map(|p| schema::bare(&p.out.name)).collect();
+        let session = self.engine.session_in_file(
+            &ticket.session,
+            std::time::Instant::now() + self.left(ticket),
+            &pipeline::preloads(&planned, &res.loaded, None),
+            &keep,
+        )?;
+        let mut steps = RunSteps { prep: self, ticket };
+        let done = pipeline::execute_steps(
+            &self.engine,
+            &session,
+            graph,
+            &planned,
+            &res.loaded,
+            &pipeline::Options { sample: None, profile: true },
+            Some(&mut steps),
+        )?;
         r.nodes = done.records;
         if !done.problems.is_empty() {
             return Err(Error::Problems(done.problems));
         }
         let (_, dataset) = self.find(&ticket.scope, &r.dataset)?;
         if done.held {
-            r.state = RunState::Held;
+            // Nothing new was kept: a failure, reason `held`.
+            r.state = RunState::Failed;
+            r.reason = Some(zsql_exec::reason::HELD.into());
             let failed: Vec<String> = r
                 .nodes
                 .last()
@@ -965,8 +1349,40 @@ impl Prep {
         if !crate::is_run_id(id) {
             return Err(Error::NotFound(format!("no run {id}")));
         }
-        store::read_json(&store::run_path(&self.root(scope), id))
-            .map_err(|_| Error::NotFound(format!("no run {id} in project {}", scope.project)))
+        match self.jobs.prep_by_run(&scope.org, &scope.project, id) {
+            Ok(Some(row)) => Ok(self.record_in(&row)),
+            Ok(None) => Err(Error::NotFound(format!("no run {id} in project {}", scope.project))),
+            Err(e) => Err(Error::Internal(format!("jobs: {e}"))),
+        }
+    }
+}
+
+/// A run's steps, as the pipeline meets them: a node an earlier attempt
+/// finished, a cancel looked for before each node, and each node kept as
+/// it finishes.
+struct RunSteps<'a> {
+    prep: &'a Prep,
+    ticket: &'a Ticket,
+}
+
+impl pipeline::Steps for RunSteps<'_> {
+    fn done(&self, node: &str) -> Option<NodeRecord> {
+        self.ticket.done.get(node).cloned()
+    }
+
+    fn before(&mut self, node: &str) -> Result<()> {
+        if self.prep.cancel_asked(self.ticket) {
+            return Err(Error::Stopping(format!("cancelled before node {node}")));
+        }
+        Ok(())
+    }
+
+    fn after(&mut self, record: &NodeRecord) -> Result<()> {
+        let detail = serde_json::to_string(record)?;
+        if let Err(e) = self.prep.jobs.step_done(&self.ticket.job, &format!("node:{}", record.id), &detail) {
+            tracing::warn!("run {}: a node's step could not be recorded: {e}", self.ticket.id);
+        }
+        Ok(())
     }
 }
 

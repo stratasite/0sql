@@ -31,6 +31,10 @@ pub struct SqlServer {
     uid: String,
     timeout: std::time::Duration,
     warnings: Vec<String>,
+    /// A cancel asked of this connection: the read stops waiting and the
+    /// connection is dropped, which the server takes as the end of the
+    /// batch.
+    stop: crate::source::Stop,
 }
 
 impl SqlServer {
@@ -111,6 +115,7 @@ impl SqlServer {
         }
         let client = client.ok_or_else(|| Error::Connect(conn.uid.clone(), last))?;
         Ok(SqlServer {
+            stop: Default::default(),
             runtime,
             client: Some(client),
             conn: conn.clone(),
@@ -137,6 +142,8 @@ enum Stopped {
     /// Whoever takes the rows had enough: a cap, or anything else.
     Refused(Error),
     Failed(String),
+    /// A cancel was asked.
+    Cancelled,
 }
 
 impl SqlServer {
@@ -156,6 +163,7 @@ impl SqlServer {
             self.runtime = fresh.runtime;
         }
         let client = self.client.as_mut().expect("reopened");
+        let stop = self.stop.clone();
         let outcome = self.runtime.block_on(async {
             let read = async {
                 let failed = |e: tiberius::error::Error| Stopped::Failed(e.to_string());
@@ -175,7 +183,10 @@ impl SqlServer {
                 }
                 Ok(())
             };
-            tokio::time::timeout(timeout, read).await.unwrap_or(Err(Stopped::TimedOut))
+            match futures_util::future::select(Box::pin(tokio::time::timeout(timeout, read)), Box::pin(asked(stop))).await {
+                futures_util::future::Either::Left((done, _)) => done.unwrap_or(Err(Stopped::TimedOut)),
+                futures_util::future::Either::Right(_) => Err(Stopped::Cancelled),
+            }
         });
         match outcome {
             Ok(()) => Ok(()),
@@ -191,11 +202,27 @@ impl SqlServer {
                 self.client = None;
                 Err(e)
             }
+            // Dropped mid-answer: the server ends the batch when the
+            // connection goes.
+            Err(Stopped::Cancelled) => {
+                self.client = None;
+                Err(crate::source::Stop::error(&uid))
+            }
         }
     }
 }
 
 impl Source for SqlServer {
+    fn canceller(&self) -> Option<crate::Canceller> {
+        Some(self.stop.canceller())
+    }
+
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        self.timeout = timeout;
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         let mut kept = Capped::new(&self.uid, max_rows);
         self.read(sql, &mut kept)?;
@@ -235,5 +262,13 @@ fn cell(d: &tiberius::ColumnData<'_>) -> Option<String> {
         Numeric(v) => v.map(|n| n.to_string()),
         Xml(v) => v.as_ref().map(|x| x.to_string()),
         other => Some(format!("{other:?}")),
+    }
+}
+
+/// Resolves once a cancel is asked: raced against a read, so a read
+/// waiting on its server stops waiting.
+async fn asked(stop: crate::source::Stop) {
+    while !stop.asked() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }

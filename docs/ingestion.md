@@ -144,7 +144,6 @@ shares and the blends that name it stay.
     dataset.json               name, roles, live output version
     v<k>/                      an output: rows.parquet, or a pointer to a snapshot;
                                manifest, lineage, run record, the graph it ran
-  .runs/<run id>.json        a run in flight, or answered, for a retry to find
 ```
 
 ### Sources
@@ -205,9 +204,14 @@ in the order first seen, its type inferred as a file's is.
 A request is the graph, the output dataset it makes, the context, and a
 **run id** the application chooses. A run id sent again answers what the
 first one did, in flight or done, so a retry makes nothing twice; one
-sent again while the first is still being checked waits for that check,
-and is answered what it came to (the same refusal, if it was refused). One run
-per output dataset at a time; another is 409, class `Conflict`.
+that failed or was cancelled is queued again and resumes from the steps
+it had done (below). A run is a job (`docs/run-lifecycle.md`): `queued`,
+`running`, `succeeded`, `failed` or `cancelled`, with a `reason` when it
+did not succeed (`held` for a check that held, `node_lost`, `timeout`,
+`cancelled`, ...). One run per output dataset at a time; another waits
+its turn, queued. A run may take `ZSQL_PREP_TIMEOUT` (an hour unless
+said), its time queued and its pulls included; each pull is a job of its
+own under it, waiting behind what a caller waits on.
 
 The graph is nodes, each with the application's id, which 0sql never
 renames and keys everything it says by:
@@ -522,7 +526,6 @@ POST   /projects/{uid}/runs                             {"id", "dataset", "graph
 POST   /projects/{uid}/runs?check=true                  {"graph", "context"}: a dry run
 GET    /projects/{uid}/runs/{id}
 POST   /projects/{uid}/preview                          {"graph", "node", "whole", "limit", "context", "connection", "wait"}
-POST   /datasets/restore                                every source and dataset of the org the object store has and this node does not
 POST   /projects/{uid}/branches/{branch}/blend
 ```
 
@@ -531,8 +534,8 @@ POST   /projects/{uid}/branches/{branch}/blend
   says, at most 80, inside the prep deadline), and `GET /runs/{id}` reads it after. A graph
   refused before it runs is 422, class `Refused`, with `problems`, each
   of its node; nothing is recorded, since nothing ran. A run id sent
-  with another graph, dataset or context is 409; a dataset a run is
-  making answers another 409.
+  with another graph, dataset or context is 409. Its record names its
+  `job`, which `/jobs` lists and cancels.
 - **A preview** answers its node's columns and rows, the record of each
   node it ran, its problems, `reads` and `inputs`. A query source it
   reads with no snapshot of the statement it plans to is pulled first,
@@ -729,7 +732,6 @@ The data directory keeps the layout it has ("What is on disk" in
       <ds>/dataset.json              a dataset's manifest, written last
       <ds>/v<k>/                     an output: rows.parquet, or a pointer to a snapshot;
                                      manifest, lineage, run.json, graph.json
-      .runs/<run>.json               a run's record, in flight or done; the newest 1,000 kept
   .cache/results/  .cache/records/  .cache/prep/  .cache/blends/
 ```
 
@@ -744,17 +746,9 @@ The data directory keeps the layout it has ("What is on disk" in
   leftover sweep, a deploy and a branch removal.
 - Only data prep's `store` module knows where things are, so moving
   them to a volume of their own later touches nothing else.
-- **Backup.** With `ZSQL_OBJECT_STORE` set, each dataset is copied under
-  `datasets/<org>/<project>/<id>/` there and each source under
-  `datasets/<org>/<project>/sources/<id>/`: a backup, read back only by
-  a restore (`POST /datasets/restore`, for the org, bringing back every
-  source and dataset the store has whole and this node does not, the
-  sources first). A file is sent once, and again only if its size or
-  modified time changed (a version's manifest does, when the source it
-  pointed at is deleted and its rows copied in); the manifest every
-  time, and last, so one in the store is whole once it is there. A
-  failed copy is retried, does not fail the job, and the manifest's
-  `backup` says it is not backed up. A delete removes the copy.
+- **Backup.** Not in this build: copying datasets to an object store,
+  and restoring them from it, come back with clustered mode
+  (`docs/run-lifecycle.md`). The `backup` module is kept for it, unused.
 
 ## Running it
 
@@ -801,24 +795,33 @@ Nothing is ever half made: a manifest is written last, synced to disk
 with the files it names before it is renamed into place. What a crash
 or a stop does to the jobs running is said on what they worked on.
 
-- **Every job leaves a marker** while it runs: a snapshot being taken,
-  `job.json` in its source's directory; a delete, one in the dataset's;
-  a run, its record in `.runs/`, saying `running`. Never a context or a
-  `connection`: they are the request's.
-- **A job a start finds running died with the process.** It may be
-  what killed it, so it is not run again. What it worked on keeps what
-  it had and says so in `interrupted`: the job, when it started, when
-  the start found it, `"cause": "crash"`, and a reason in words ("the
-  server restarted and found this run in flight. It may be what stopped
-  the server, so it was not run again. Send it again."). A run's record
-  says `interrupted`, and so does its dataset's `last_run`. The next job
-  on it ends it.
+- **Every snapshot and delete leaves a marker** while it runs:
+  `job.json` in its source's directory, or the dataset's. A run is
+  recorded in the server's jobs file (`.cache/jobs.db`), with each step
+  it finishes: each pull, by the snapshot it kept, and each node, by its
+  record. Its context is kept with it, and the connection its request
+  sent, sealed (`ZSQL_SECRET_KEY`), only while the job lives.
+- **A run resumes.** Its graph runs in a DuckDB session kept in a file
+  (`.cache/prep/runs/<job>.duckdb`), so the tables of the nodes it
+  finished are still there. A run the server died with, or a stop cut
+  short, is queued again and taken up at the next start; a run that
+  failed or was cancelled, sent again under its id, is too. Taken up, it
+  skips the pulls and nodes its last attempt finished, so long as it
+  reads what that attempt read: the same plan for each query source and
+  the same snapshot of each input. Otherwise it starts over. A run gets
+  two attempts after a crash or a stop, then ends `failed`, reason
+  `node_lost`: one that takes the server down twice is not taken up a
+  third time. A resend counts afresh and has a deadline of its own. The
+  session goes with a success, and a day after anything else.
+- **A snapshot or delete a start finds running died with the process.**
+  What it worked on keeps what it had and says so in `interrupted`: the
+  job, when it started, when the start found it, `"cause": "crash"`. The
+  next job on it ends it.
 - **A stop gives running jobs ten seconds,** in which a run already
   started may still keep what it pulls and finish, or fail and be
-  recorded failed; then it stops the rest and keeps them as *suspended*; the next start marks each `interrupted`,
-  with `"cause": "stop"`. **Nothing is resumed:** the application stopped
-  the server, and it decides what to send again. A run sent again under
-  its id answers its interrupted record; a new id runs it.
+  recorded failed; then it stops the rest. A run is queued again to
+  resume at the next start; a snapshot is kept as *suspended*, and the
+  next start marks it `interrupted`, with `"cause": "stop"`.
 - **What jobs left half made is swept** before anything is served:
   spill directories, staging directories, files written beside their
   targets, half-kept blends. One server owns a data directory (it holds
@@ -848,7 +851,7 @@ know about it.
 | `lineage` | what each output was made from |
 | `store` | `.datasets`, manifests, atomic writes, hard delete |
 | `recovery` | markers, interruptions, the sweep at start |
-| `backup` | the object store's copy, and its restore |
+| `backup` | the object store's copy, and its restore; unused until clustered mode |
 | `blend` | attaching a dataset to a request; filter, enrich, their rules |
 
 - **Dependencies point one way.** `zsql-prep` depends on no part of

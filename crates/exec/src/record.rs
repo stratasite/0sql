@@ -63,7 +63,19 @@ pub struct Record {
     #[serde(rename = "type")]
     pub kind: Kind,
     pub status: Status,
+    /// Why it ended as it did, as a word a client can match on: one of
+    /// [`reason`]'s. `error` says the same in prose.
+    #[serde(default)]
+    pub reason: Option<String>,
     pub error: Option<String>,
+    /// How many times a worker has taken it: one for a run that ran
+    /// once. A worker's last word on a run counts only while this is
+    /// still the number it took it under.
+    #[serde(default)]
+    pub attempts: u32,
+    /// The prep job a pull was made for.
+    #[serde(default)]
+    pub parent_id: Option<String>,
     /// Rows returned; rows affected, for a statement that wrote.
     pub row_count: Option<u64>,
     /// What an identical question finds this by. `None` for a run that
@@ -98,9 +110,35 @@ pub struct Record {
     /// more can be told from one that is merely long.
     pub updated_at: String,
     pub cancelled_at: Option<String>,
+    /// When the run must be over, its time queued included: `queued_at`
+    /// plus the datasource's `query_timeout`.
+    #[serde(default)]
+    pub deadline_at: Option<String>,
     /// When the result stops answering: `finished_at` plus the
     /// datasource's `cache_ttl`.
     pub expires_at: Option<String>,
+}
+
+/// Why a run ended as it did: the words a record's `reason` holds.
+pub mod reason {
+    /// The warehouse refused the statement or failed while running it.
+    pub const SOURCE_ERROR: &str = "source_error";
+    /// Its deadline passed, in the queue or while it ran.
+    pub const TIMEOUT: &str = "timeout";
+    /// The server stopped or restarted while it was in progress.
+    pub const NODE_LOST: &str = "node_lost";
+    /// A prep run whose output check held: nothing new was kept.
+    pub const HELD: &str = "held";
+    /// What was asked could not be run as asked.
+    pub const INVALID: &str = "invalid";
+    /// Its result could not be kept.
+    pub const STORE_ERROR: &str = "store_error";
+    /// The disk has no room for its result.
+    pub const DISK_FULL: &str = "disk_full";
+    /// Something in this server went wrong.
+    pub const INTERNAL: &str = "internal";
+    /// Somebody cancelled it.
+    pub const CANCELLED: &str = "cancelled";
 }
 
 /// The org every record belongs to until there are orgs.

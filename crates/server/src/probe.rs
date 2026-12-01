@@ -202,6 +202,12 @@ pub(crate) fn connection_of(
                 "connection.query_timeout cannot be sent: the statement timeout is datasource {datasource}'s own, set as query_timeout in datasources.yml"
             )));
         }
+        // Nor how many of its statements run at once.
+        if key == "max_concurrent_queries" {
+            return Err(invalid(format!(
+                "connection.max_concurrent_queries cannot be sent: how many statements run at once is datasource {datasource}'s own, set as max_concurrent_queries in datasources.yml"
+            )));
+        }
         let Some(value) = scalar(key, value) else {
             let what = if NUMBERS.contains(&key.as_str()) { "a number" } else { "a single value" };
             return Err(invalid(format!("connection.{key} must be {what}")));

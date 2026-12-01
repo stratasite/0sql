@@ -189,8 +189,9 @@ still take on, and `fields`, `tables` and `values` read the catalog.
 1. The run is recorded before anything else, as `queued`.
 2. A stored result that still answers is returned. An identical run
    already in flight is joined rather than started twice.
-3. Otherwise it takes one of `ZSQL_CONCURRENT_RUNS` seats, or waits in
-   a queue with an end.
+3. Otherwise it takes one of `ZSQL_CONCURRENT_RUNS` seats, and one of
+   its datasource's `max_concurrent_queries`, or waits; a restart keeps
+   what waits. Its `query_timeout` counts the wait.
 4. The statement runs on the datasource, under its `query_timeout`,
    with the credential the request sent or the one the datasource was
    deployed with. Rows go to disk a batch at a time, so a
@@ -233,14 +234,9 @@ request that sends a secret of its own connects with that and nothing
 else. A later deploy that carries none keeps what the branch had, so a
 pipeline can deploy without holding the secret.
 
-**A record of each deploy.** With `ZSQL_OBJECT_STORE` set, every
-deploy is also kept there as a zip: the project files, the compiled
-model and what the deploy answered, with every secret left out.
-
-**More than one node.** With `ZSQL_DB` the records of runs live in a
-Postgres table every node shares, and with `ZSQL_OBJECT_STORE` the
-results live in S3, GCS, Azure or a directory, with a size-limited copy
-on each node. Without them a server keeps both on its own disk.
+**One server.** A server keeps the records of runs and their results
+on its own disk. Clustered mode, several servers sharing them, is a
+later upgrade.
 
 **Reaching a warehouse.** Postgres, Redshift, MySQL and SQL Server
 over their wire protocols; Snowflake, BigQuery, Databricks, Trino,

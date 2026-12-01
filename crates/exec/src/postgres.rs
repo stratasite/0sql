@@ -272,7 +272,10 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
         id: need(0)?,
         kind,
         status,
+        reason: None,
         error: text(3),
+        attempts: 0,
+        parent_id: None,
         row_count: count(4),
         cache_key: text(5),
         dirty: row.get::<_, Option<bool>>(6).unwrap_or(false),
@@ -293,6 +296,7 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
         finished_at: text(21),
         updated_at: need(22)?,
         cancelled_at: text(23),
+        deadline_at: None,
         expires_at: text(24),
     })
 }

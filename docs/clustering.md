@@ -1,5 +1,10 @@
 # Clustering: what more than one node still needs
 
+> **Status 2026-12-01:** `ZSQL_DB` and `ZSQL_OBJECT_STORE` are switched off; a
+> server set up with them refuses to start. Single-server work follows
+> `docs/run-lifecycle.md`; this document is kept for clustered mode, a
+> later upgrade.
+
 A list of concerns, started 2026-11-24. Nothing here is designed or
 scheduled: cluster work is put off, and this is where what it will have
 to answer is collected until then. Add to it as things are found.

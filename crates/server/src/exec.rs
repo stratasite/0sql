@@ -6,7 +6,7 @@
 //! identical run in flight is joined, and otherwise a run of its own is
 //! recorded and queued. The request waits a while for the rows. With
 //! them, it answers 200 and a page; without, 202 and the id, which
-//! `GET /results/{id}` asks about and `DELETE /results/{id}` cancels.
+//! `GET /results/{id}` asks about and `POST /jobs/{id}/cancel` cancels.
 //!
 //! A run that failed is not a failed request: the answer is 200 and a
 //! record whose `status` is `failed` and whose `error` says why, the
@@ -168,13 +168,86 @@ pub(crate) fn plan_spec(
     Ok((p.datasource, p.sql))
 }
 
+/// How a job of `kind` opens `datasource`, with what its request sent
+/// over what was deployed: the connection it will open, and the opener,
+/// which sets the statement's timeout to what is left of the job's
+/// deadline when it is called. What a request does once, and what a
+/// restart does again for a job queued before it.
+fn opened(
+    app: &Shared,
+    (org, uid, branch): (&str, &str, &str),
+    kind: Kind,
+    datasource: &str,
+    sent: &Map<String, Value>,
+) -> Result<(zsql_datasource::Connection, zsql_exec::Opened), ApiError> {
+    let (mut conn, secrets) = connection_of(app, (org, uid, branch), datasource, None, sent, None)?;
+    let (pool_key, close_first) = match kind {
+        // What a statement may do is the database's to say, through the
+        // credential it is run with: nothing here checks it.
+        Kind::Semantic => {
+            conn.access = zsql_datasource::Access::Unchecked;
+            (Some(pool_key(org, uid, &conn, &secrets)), None)
+        }
+        // DuckDB cannot be open for reading and for writing at once in
+        // one process, and a writable connection has its file to itself.
+        // So the connections kept for reading are closed first, and this
+        // one is not kept: the next run opens for reading again.
+        Kind::Sql => {
+            conn.access = zsql_datasource::Access::Writable;
+            let in_process = conn.adapter == "duckdb";
+            ((!in_process).then(|| pool_key(org, uid, &conn, &secrets)), in_process.then(|| pool_scope(org, uid, &conn.uid)))
+        }
+    };
+    let opening = conn.clone();
+    let open: zsql_exec::Opener = Box::new(move |budget| {
+        let mut conn = opening;
+        conn.query_timeout = Some(zsql_datasource::timeout_secs(budget));
+        zsql_datasource::open(&conn, secrets)
+    });
+    Ok((conn, zsql_exec::Opened { open, pool_key, close_first }))
+}
+
+/// What opens the datasource of a job queued before a restart: the
+/// model as it is deployed now, with the connection its request sent,
+/// kept sealed until then.
+pub(crate) fn resolver(app: &Shared) -> zsql_exec::Resolver {
+    let app = std::sync::Arc::downgrade(app);
+    std::sync::Arc::new(move |record: &Record, sent: Option<Vec<u8>>| {
+        let app = app.upgrade().ok_or("the server is stopping")?;
+        let sent: Map<String, Value> = match sent {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("its request's connection could not be read: {e}"))?,
+            None => Map::new(),
+        };
+        let scope = (record.org_uid.as_str(), record.project_uid.as_str(), record.branch.as_str());
+        opened(&app, scope, record.kind, &record.datasource_uid, &sent).map(|(_, opened)| opened).map_err(|e| e.2)
+    })
+}
+
+/// The connection a request sent, to keep sealed with its job: `None`
+/// when it sent none and the deployed one is what opens it.
+fn kept(sent: &Map<String, Value>) -> Option<Vec<u8>> {
+    (!sent.is_empty()).then(|| serde_json::to_vec(sent).unwrap_or_default())
+}
+
 fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> Result<(Record, How, Duration), ApiError> {
+    submit_for(app, (org, uid, branch), req, None)
+}
+
+/// A prep job a pull is made for, and what is left of its deadline.
+pub(crate) struct Parent {
+    pub(crate) job: String,
+    pub(crate) left: Duration,
+}
+
+fn submit_for(
+    app: &Shared,
+    (org, uid, branch): (&str, &str, &str),
+    req: RunRequest,
+    parent: Option<Parent>,
+) -> Result<(Record, How, Duration), ApiError> {
     let Planned { model, spec, sql, datasource, row_limit } = plan(app, (org, uid, branch), &req)?;
 
-    let (mut conn, secrets) = connection_of(app, (org, uid, branch), &datasource, None, &req.connection, None)?;
-    // What a statement may do is the database's to say, through the
-    // credential it is run with: nothing here checks it.
-    conn.access = zsql_datasource::Access::Unchecked;
+    let (conn, opened) = opened(app, (org, uid, branch), Kind::Semantic, &datasource, &req.connection)?;
     let wait = wait_of(req.wait, conn.wait())?;
     // The request's TTL over the datasource's. One that keeps nothing
     // is neither looked up nor found.
@@ -198,12 +271,25 @@ fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> 
             cache_key,
             cache_ttl: ttl,
             fresh: req.fresh,
-            pool_key: Some(pool_key(org, uid, &conn, &secrets)),
-            close_first: None,
-            open: Box::new(move || zsql_datasource::open(&conn, secrets)),
+            // A pull is under its prep run's deadline too, and waits
+            // behind what a caller is waiting on.
+            timeout: parent.as_ref().map_or(conn.timeout(), |p| conn.timeout().min(p.left)),
+            max_concurrent: Some(cap_of(app, &conn)),
+            priority: u8::from(parent.is_some()),
+            parent_id: parent.map(|p| p.job),
+            secret: kept(&req.connection),
+            pool_key: opened.pool_key,
+            close_first: opened.close_first,
+            open: opened.open,
         })
         .map_err(internal)?;
     Ok((record, how, wait))
+}
+
+/// How many of a datasource's statements run at once: its own
+/// `max_concurrent_queries`, or the server's default.
+fn cap_of(app: &Shared, conn: &zsql_datasource::Connection) -> u32 {
+    conn.max_concurrent_queries.filter(|n| *n > 0).map_or(app.max_concurrent_queries, |n| n.min(u32::MAX as i64) as u32)
 }
 
 /// What a connection may be reused under: everything about where it
@@ -253,14 +339,8 @@ fn submit_sql(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlExecRequ
     if !zsql_datasource::single_statement(&req.sql) {
         return Err(invalid("sql is one statement: send each of several in a request of its own"));
     }
-    let (mut conn, secrets) = connection_of(app, (org, uid, branch), req.datasource.trim(), None, &req.connection, None)?;
-    conn.access = zsql_datasource::Access::Writable;
+    let (conn, opened) = opened(app, (org, uid, branch), Kind::Sql, req.datasource.trim(), &req.connection)?;
     let wait = wait_of(req.wait, conn.wait())?;
-    // DuckDB cannot be open for reading and for writing at once in one
-    // process, and a writable connection has its file to itself. So the
-    // connections kept for reading are closed first, and this one is
-    // not kept: the next run opens for reading again.
-    let in_process = conn.adapter == "duckdb";
     let (record, _) = app
         .runs
         .submit(Submit {
@@ -277,9 +357,14 @@ fn submit_sql(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlExecRequ
             cache_key: None,
             cache_ttl: zsql_exec::DEFAULT_TTL,
             fresh: true,
-            pool_key: (!in_process).then(|| pool_key(org, uid, &conn, &secrets)),
-            close_first: in_process.then(|| pool_scope(org, uid, &conn.uid)),
-            open: Box::new(move || zsql_datasource::open(&conn, secrets)),
+            timeout: conn.timeout(),
+            max_concurrent: Some(cap_of(app, &conn)),
+            priority: 0,
+            parent_id: None,
+            secret: kept(&req.connection),
+            pool_key: opened.pool_key,
+            close_first: opened.close_first,
+            open: opened.open,
         })
         .map_err(internal)?;
     Ok((record, wait))
@@ -295,13 +380,22 @@ pub(crate) async fn sql_exec(
     let page = page_of(req.offset, req.limit)?;
     let running = app.clone();
     let (record, wait) = blocking(move || submit_sql(&running, &org, &uid, &branch, req)).await?;
+    let job = record.id.clone();
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, None, page, &headers).await
+    met(answer(&app, record, None, page, &headers).await, "started", job)
+}
+
+/// A response with how its request was met, for the request log.
+fn met(response: Result<Response, ApiError>, outcome: &'static str, job: String) -> Result<Response, ApiError> {
+    let mut response = response?;
+    response.extensions_mut().insert(crate::jobs::Outcome { outcome, job: Some(job) });
+    Ok(response)
 }
 
 /// A spec run as `/run` runs it: answered from a kept result unless
 /// `fresh`. What a blend's model part is run by, and a query source's
 /// pull: fresh for a run, joined to a kept run for a preview.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_spec(
     app: &Shared,
     (org, uid, branch): (&str, &str, &str),
@@ -310,22 +404,35 @@ pub(crate) fn submit_spec(
     connection: Map<String, Value>,
     wait: Option<f64>,
     (fresh, cache_ttl): (bool, Option<Value>),
+    parent: Option<Parent>,
 ) -> Result<(Record, How, Duration), ApiError> {
     let req = RunRequest { spec, expr, context, connection, wait, fresh, cache_ttl, ..RunRequest::default() };
-    submit(app, org, uid, branch, req)
+    submit_for(app, (org, uid, branch), req, parent)
 }
 
 /// The record once the run is over, or as it stands when `wait` is up.
-/// Asked again at a widening interval, on no thread of its own.
+/// Read again when the run says it changed, and once a second besides,
+/// on no thread of its own: a thousand waiters on one run read it when
+/// it moves, not a thousand times a tick.
 pub(crate) async fn settled(app: &Shared, record: Record, wait: Duration) -> Result<Record, ApiError> {
     let deadline = Instant::now() + wait;
     let mut record = record;
-    let mut pause = Duration::from_millis(5);
+    let watch = app.runs.watch(&record.id);
     while !record.status.is_final() && Instant::now() < deadline {
-        tokio::time::sleep(pause.min(deadline.saturating_duration_since(Instant::now()))).await;
-        pause = (pause * 2).min(Duration::from_millis(200));
+        // Listening before the read, so a change between the two wakes it.
+        let changed = watch.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let (runs, id) = (app.runs.clone(), record.id.clone());
         record = blocking(move || runs.get(&id).map_err(internal)).await?.ok_or_else(|| gone(&record.id))?;
+        if record.status.is_final() {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            () = &mut changed => {}
+            () = tokio::time::sleep(left.min(Duration::from_secs(1))) => {}
+        }
     }
     Ok(record)
 }
@@ -634,8 +741,14 @@ pub(crate) async fn run(
     let page = page_of(req.offset, req.limit)?;
     let planning = app.clone();
     let (record, how, wait) = blocking(move || submit(&planning, &org, &uid, &branch, req)).await?;
+    let job = record.id.clone();
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, Some(how), page, &headers).await
+    let outcome = match how {
+        How::Hit => "hit",
+        How::Attached => "attached",
+        How::Started => "started",
+    };
+    met(answer(&app, record, Some(how), page, &headers).await, outcome, job)
 }
 
 pub(crate) async fn result(
@@ -650,17 +763,6 @@ pub(crate) async fn result(
     let record = of_org(&app, &org, &id).await?;
     let record = settled(&app, record, wait).await?;
     answer(&app, record, None, page, &headers).await
-}
-
-pub(crate) async fn cancel(State(app): State<Shared>, Org(org): Org, Params((id,)): Params<(String,)>) -> Result<Response, ApiError> {
-    // Whose it is, before anything is stopped.
-    of_org(&app, &org, &id).await?;
-    let (runs, asked) = (app.runs.clone(), id.clone());
-    let record = blocking(move || runs.cancel(&asked).map_err(internal)).await?.ok_or_else(|| gone(&id))?;
-    // A running statement stops when its read next looks; give it a
-    // moment, so the usual answer says `cancelled` and not `running`.
-    let record = settled(&app, record, Duration::from_secs(2)).await?;
-    answer(&app, record, None, (0, 1), &HeaderMap::new()).await
 }
 
 /// What changed, for results that read it to stop answering.

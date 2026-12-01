@@ -30,6 +30,9 @@ pub struct Druid {
     authorization: Option<String>,
     conn: Connection,
     warnings: Vec<String>,
+    /// The id of the statement running now, for a cancel from another
+    /// thread to name.
+    running: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// The SQL API's path, under the router or a broker.
@@ -48,6 +51,7 @@ impl Druid {
             authorization,
             conn: conn.clone(),
             warnings: note.into_iter().collect(),
+            running: Default::default(),
         })
     }
 
@@ -72,6 +76,7 @@ impl Druid {
         self.conn.access.check(sql)?;
         let uid = &self.conn.uid;
         let id = query_id();
+        *self.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.clone());
         let body = request(sql, &id, self.conn.timeout(), out.limit()).to_string();
         let response = self
             .headers(self.agent.post(&format!("{}{SQL}", self.base)))
@@ -173,6 +178,28 @@ fn query_id() -> String {
 }
 
 impl Source for Druid {
+    /// The cluster's own cancel, by the id the statement was sent with:
+    /// a request of its own, so a statement that has sent nothing yet is
+    /// stopped as well as one sending rows.
+    fn canceller(&self) -> Option<crate::Canceller> {
+        let (agent, url, authorization, running) =
+            (self.agent.clone(), format!("{}{SQL}", self.base), self.authorization.clone(), self.running.clone());
+        Some(Box::new(move || {
+            let Some(id) = running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { return };
+            let mut req =
+                agent.delete(&format!("{url}/{}", http::urlencode(&id))).header("User-Agent", concat!("zsql/", env!("CARGO_PKG_VERSION")));
+            if let Some(a) = &authorization {
+                req = req.header("Authorization", a);
+            }
+            let _ = req.call();
+        }))
+    }
+
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         let mut kept = Capped::new(&self.conn.uid, max_rows);
         self.read(sql, &mut kept)?;

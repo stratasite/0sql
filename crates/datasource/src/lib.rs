@@ -37,12 +37,14 @@ use adapters::{athena, bigquery, clickhouse, databricks, druid, duckdb, mysql, p
 pub use adapters::postgres::settings as postgres_settings;
 pub use batch::Batches;
 pub use catalog::{Added, Catalog, Column, Drift, Filter, ForeignKey, Listing, Names, Scope, Table};
-pub use connection::{overlay, Connection, SslMode, ALIASES, CATALOG_TIMEOUT, CONNECTION_KEYS, DEFAULT_TIMEOUT, LONGEST_TIMEOUT, NUMBERS};
+pub use connection::{
+    overlay, timeout_secs, Connection, SslMode, ALIASES, CATALOG_TIMEOUT, CONNECTION_KEYS, DEFAULT_TIMEOUT, LONGEST_TIMEOUT, NUMBERS,
+};
 pub use error::{chain, Error, Result};
 pub use rows::Rows;
 pub use secret::{local_entry, secret, secret_env_var, secrets, Secret, Secrets, SECRET_FIELDS};
 pub(crate) use source::Deadline;
-pub use source::{read_only, single_statement, Access, Sink, Source};
+pub use source::{read_only, single_statement, Access, Canceller, Sink, Source};
 pub use ttl::CacheTtl;
 
 /// Why a driver is not in use here, when it is not.

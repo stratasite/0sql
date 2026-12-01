@@ -4611,6 +4611,7 @@ dependencies = [
  "futures-util",
  "libc",
  "object_store",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

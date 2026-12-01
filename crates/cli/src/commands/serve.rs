@@ -34,7 +34,7 @@ pub struct ServeArgs {
     /// Where deployed models live; $ZSQL_HOME/data when neither this nor the variable says.
     #[arg(long, env = "ZSQL_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
-    /// Allow listening beyond the loopback, for a server other machines reach: a node of a cluster, or one behind a proxy elsewhere. The server asks nobody who they are: anyone who can reach the port deploys, removes and runs statements.
+    /// Allow listening beyond the loopback, for a server other machines reach, such as one behind a proxy elsewhere. The server asks nobody who they are: anyone who can reach the port deploys, removes and runs statements.
     #[arg(long, env = "ZSQL_OPEN", value_parser = clap::builder::BoolishValueParser::new())]
     pub open: bool,
     /// Serve only the data directory, even inside a project.
@@ -78,37 +78,41 @@ impl ServeArgs {
                 *slot = number(&v, name)?;
             }
         }
-        // The statements the server runs: how many at once, how many
-        // may wait, and the row limit a request with none is given.
+        // The statements the server runs: how many at once, how many of
+        // one datasource's, how long a job is kept once it has ended, and
+        // the row limit a request with none is given. Nothing caps the
+        // queue: a job's deadline, its time queued included, does.
         if let Some(v) = var("ZSQL_CONCURRENT_RUNS") {
             cfg.runs.concurrent = number(&v, "ZSQL_CONCURRENT_RUNS")?;
         }
-        if let Some(v) = var("ZSQL_QUEUE_MAX") {
-            cfg.runs.queue_max = number(&v, "ZSQL_QUEUE_MAX")?;
+        if let Some(v) = var("ZSQL_MAX_CONCURRENT_QUERIES") {
+            cfg.runs.max_concurrent_queries = number(&v, "ZSQL_MAX_CONCURRENT_QUERIES")?.clamp(1, u32::MAX as usize) as u32;
+        }
+        if let Some(v) = var("ZSQL_JOB_RETENTION") {
+            cfg.runs.retention = span(&v, "ZSQL_JOB_RETENTION")?;
+        }
+        // The key a request's own credential is sealed with while its job
+        // waits; without it, a key file in the data directory.
+        if let Some(v) = var("ZSQL_SECRET_KEY") {
+            zsql_exec::SecretKey::parse(&v).map_err(anyhow::Error::msg)?;
+            cfg.runs.secret_key = Some(v);
         }
         if let Some(v) = var("ZSQL_DEFAULT_SQL_LIMIT") {
             cfg.runs.default_sql_limit = Some(number(&v, "ZSQL_DEFAULT_SQL_LIMIT")? as u64).filter(|n| *n > 0);
         }
-        // Where the records of runs are kept: a Postgres, when one is
-        // named. The password is a variable and never a flag.
-        if let Some(url) = var("ZSQL_DB") {
-            let need = |name: &str| var(name).with_context(|| format!("ZSQL_DB is set, and so {name} must be"));
-            cfg.runs.db = Some(zsql_exec::PostgresSettings {
-                url,
-                user: need("ZSQL_DB_USER")?,
-                password: zsql_datasource::Secret::new(need("ZSQL_DB_PASSWORD")?),
-            });
-        }
-        // Where results are kept for every node to read. Its options are
-        // its own variables, named for the store's and handed to it by
-        // name: the cloud's own variables are a warehouse login to two
-        // adapters, and are never read for this.
-        if let Some(url) = var("ZSQL_OBJECT_STORE") {
-            let options = std::env::vars()
-                .filter_map(|(name, value)| Some((name.strip_prefix("ZSQL_OBJECT_STORE_")?.to_lowercase(), value)))
-                .filter(|(_, value)| !value.is_empty())
-                .collect();
-            cfg.runs.object_store = Some((url, options));
+        // A Postgres for the records of runs and an object store for
+        // their rows are clustered mode's, which this build does not
+        // offer. A server set up for it refuses to start rather than come
+        // up as a single node its operator believes is clustered.
+        let clustered: Vec<String> =
+            std::env::vars().filter(|(name, value)| clustered_variable(name) && !value.trim().is_empty()).map(|(name, _)| name).collect();
+        if !clustered.is_empty() {
+            bail!(
+                "{} {} set, and clustered mode is not available in this build: unset {} to run a single server",
+                clustered.join(", "),
+                if clustered.len() == 1 { "is" } else { "are" },
+                if clustered.len() == 1 { "it" } else { "them" },
+            );
         }
         if let Some(v) = var("ZSQL_LOCAL_CACHE_MAX_PERCENT") {
             let percent = number(&v, "ZSQL_LOCAL_CACHE_MAX_PERCENT")?;
@@ -144,6 +148,13 @@ impl ServeArgs {
             }
             if let Some(v) = var("ZSQL_PREP_THREADS") {
                 d.engine.threads = number(&v, "ZSQL_PREP_THREADS")?;
+            }
+            // How long a data prep run may take, time queued included.
+            if let Some(v) = var("ZSQL_PREP_TIMEOUT") {
+                d.run_timeout = span(&v, "ZSQL_PREP_TIMEOUT")?;
+            }
+            if let Some(v) = var("ZSQL_PREP_AT_ONCE") {
+                d.at_once = number(&v, "ZSQL_PREP_AT_ONCE")?.max(1);
             }
         }
         let tools = var("ZSQL_MCP_TOOLS").map(|v| v.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect());
@@ -215,8 +226,33 @@ fn home() -> Result<PathBuf> {
 
 // ---------------------------------------------------- the environment
 
+/// A variable of clustered mode: `ZSQL_DB` and its user and password,
+/// `ZSQL_OBJECT_STORE` and its options.
+fn clustered_variable(name: &str) -> bool {
+    name == "ZSQL_DB" || name.starts_with("ZSQL_DB_") || name.starts_with("ZSQL_OBJECT_STORE")
+}
+
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// A length of time as a variable spells it: seconds, or a number with
+/// `s`, `m`, `h` or `d`.
+fn span(v: &str, name: &str) -> Result<Duration> {
+    let v = v.trim();
+    let (digits, unit) = match v.char_indices().last() {
+        Some((at, c)) if c.is_ascii_alphabetic() => (&v[..at], c.to_ascii_lowercase()),
+        _ => (v, 's'),
+    };
+    let n: u64 = digits.trim().parse().with_context(|| format!("{name}: {v:?} is not a length of time, as 3600, 30m, 12h or 30d"))?;
+    let secs = match unit {
+        's' => n,
+        'm' => n * 60,
+        'h' => n * 3600,
+        'd' => n * 86_400,
+        _ => bail!("{name}: {v:?} is not a length of time, as 3600, 30m, 12h or 30d"),
+    };
+    Ok(Duration::from_secs(secs))
 }
 
 fn number(v: &str, name: &str) -> Result<usize> {

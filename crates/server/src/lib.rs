@@ -46,7 +46,11 @@
 //! GET  /projects                                       every deployed branch, ?q=text
 //! POST /projects/{uid}/branches/{branch}/run           {"spec": {...}} or {"expr": "..."}: planned, run, and the rows
 //! POST /projects/{uid}/branches/{branch}/sql-exec      {"datasource": "...", "sql": "..."}: one statement, run as written
-//! GET  /results/{id}                                   a run: its record and a page of rows; DELETE cancels it
+//! GET  /results/{id}                                   a run: its record and a page of rows
+//! GET  /jobs, /jobs/summary, /jobs/{id}                every job of the org: a page, counts, one (see jobs.rs)
+//! POST /jobs/{id}/cancel                               cancel a job for everyone waiting on it: 202
+//! GET  /requests                                       the request log: every request that runs, plans or asks for a run
+//! GET  /status                                         the server's own: seats, connections, disk, the queue
 //! POST /cache/invalidate                               {"datasource": "...", "tables": [...]}: results that read them stop answering
 //! /projects/{uid}/sources|datasets|runs|preview    data prep, beside the model: sources, datasets, runs of graphs (see datasets.rs)
 //! POST /mcp                                            the same reads, as MCP tools (see mcp.rs)
@@ -83,6 +87,7 @@ mod deploy;
 mod error;
 mod exec;
 mod guard;
+mod jobs;
 mod mcp;
 mod names;
 mod probe;
@@ -138,6 +143,9 @@ pub(crate) struct App {
     /// The row limit a run is given when its request has none. `None`
     /// leaves it without one: a bound is the caller's to set.
     default_sql_limit: Option<u64>,
+    /// How many of one datasource's statements run at once when it does
+    /// not say.
+    max_concurrent_queries: u32,
     /// Data prep, unless it is turned off.
     prep: Option<Arc<zsql_prep::Prep>>,
 }
@@ -209,18 +217,15 @@ pub(crate) type Shared = Arc<App>;
 /// org may well be called `cache`; an org never starts with a dot.
 pub(crate) const CACHE_DIR: &str = ".cache";
 
-/// The runs of a server whose data is under `data_dir`, with their
-/// records in the database it was given or on this node's disk.
+/// The runs of a server whose data is under `data_dir`, their jobs in
+/// `jobs.db` beside their results.
 pub(crate) fn open_runs(data_dir: &std::path::Path, limits: &RunLimits) -> anyhow::Result<zsql_exec::Runs> {
     let cache = data_dir.join(CACHE_DIR);
-    let registry: Arc<dyn zsql_exec::Registry> = match &limits.db {
-        Some(db) => {
-            let registry = zsql_exec::Postgres::open(db)?;
-            tracing::info!("the records of runs are kept in the {} table of ZSQL_DB", zsql_exec::TABLE);
-            Arc::new(registry)
-        }
-        None => Arc::new(zsql_exec::Local::open(&cache.join("records"))?),
+    let key = match &limits.secret_key {
+        Some(text) => zsql_exec::SecretKey::parse(text).map_err(anyhow::Error::msg)?,
+        None => zsql_exec::SecretKey::in_file(&cache.join("secret.key"))?,
     };
+    let jobs = Arc::new(zsql_exec::Jobs::open(&cache.join("jobs.db"), key)?);
     let objects = match &limits.object_store {
         Some((url, options)) => {
             let objects = zsql_exec::Objects::open(url, options)?;
@@ -231,28 +236,14 @@ pub(crate) fn open_runs(data_dir: &std::path::Path, limits: &RunLimits) -> anyho
     };
     let limits = zsql_exec::Limits {
         concurrent: limits.concurrent,
-        queue_max: limits.queue_max,
+        retention: limits.retention,
         local_max_percent: limits.local_cache_max_percent,
         sweep: limits.cache_sweep,
         pool_max: limits.pool_max,
         pool_idle: limits.pool_idle,
-        ..zsql_exec::Limits::of(&hostname())
+        ..zsql_exec::Limits::of(&zsql_exec::hostname())
     };
-    Ok(zsql_exec::Runs::open(&cache.join("results"), registry, objects, limits)?)
-}
-
-/// This machine's name, as it calls itself.
-fn hostname() -> String {
-    let mut buffer = [0u8; 256];
-    // SAFETY: the buffer is ours and its length is what is passed; the
-    // name is read back only up to the first NUL.
-    let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
-    let name: String = if named { buffer.iter().take_while(|b| **b != 0).map(|b| *b as char).collect() } else { String::new() };
-    if name.is_empty() {
-        "localhost".to_string()
-    } else {
-        name
-    }
+    Ok(zsql_exec::Runs::open(&cache.join("results"), jobs, objects, limits)?)
 }
 
 /// Runs work that would hold a runtime thread for seconds on a blocking

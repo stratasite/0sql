@@ -20,6 +20,8 @@ const USER_AGENT: &str = concat!("zsql/", env!("CARGO_PKG_VERSION"));
 const PAGE: usize = 1000;
 
 pub struct Athena {
+    /// A cancel asked of this connection, which its wait looks at.
+    stop: crate::source::Stop,
     agent: ureq::Agent,
     base: String,
     host: String,
@@ -74,6 +76,7 @@ impl Athena {
         let note = http::plain(conn, &base, "athena")?;
         let host = base.split("://").nth(1).unwrap_or(&base).split('/').next().unwrap_or_default().to_string();
         Ok(Athena {
+            stop: Default::default(),
             agent: http::agent(conn)?,
             base: base.trim_end_matches('/').to_string(),
             host,
@@ -144,6 +147,10 @@ impl Athena {
                     return Err(Error::Query(self.conn.uid.clone(), format!("{}: {why}", state.to_lowercase()).trim().to_string()));
                 }
                 _ => {
+                    if self.stop.asked() {
+                        let _ = self.action("StopQueryExecution", serde_json::json!({ "QueryExecutionId": id }));
+                        return Err(crate::source::Stop::error(&self.conn.uid));
+                    }
                     if Instant::now() >= deadline {
                         let _ = self.action("StopQueryExecution", serde_json::json!({ "QueryExecutionId": id }));
                         return Err(Error::Query(
@@ -151,7 +158,7 @@ impl Athena {
                             format!("still running after {}s; stopped (query_timeout)", self.conn.timeout().as_secs()),
                         ));
                     }
-                    std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
+                    self.stop.sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
                     wait = (wait * 2).min(Duration::from_secs(5));
                 }
             }
@@ -270,6 +277,15 @@ fn ini_value(path: &std::path::Path, sections: &[&str], key: &str) -> Option<Str
 }
 
 impl Source for Athena {
+    fn canceller(&self) -> Option<crate::Canceller> {
+        Some(self.stop.canceller())
+    }
+
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         self.conn.access.check(sql)?;
         let mut kept = Capped::new(&self.conn.uid, max_rows);

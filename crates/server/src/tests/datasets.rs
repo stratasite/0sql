@@ -253,6 +253,15 @@ async fn a_query_source_is_pulled_by_a_run() {
         s.post_json(&format!("/projects/{CS}/runs"), json!({ "id": "q-1", "dataset": id, "graph": graph, "connection": connection })).await;
     assert_eq!(a.body["state"], "succeeded", "{}", a.body);
     assert_eq!(a.body["inputs"][0]["will"], "pull");
+    // The run is a job, and its pull a job of its own under it, waiting
+    // behind what a caller waits on; its connection went with the job.
+    let job = a.body["job"].as_str().unwrap().to_string();
+    let listed = s.app.runs.jobs().list("default", &zsql_exec::JobFilter::default(), None, 10).unwrap();
+    let run = listed.iter().find(|r| r.id == job).expect("the run's job");
+    assert_eq!((run.kind.as_str(), run.status.as_str(), run.dataset.as_deref()), ("prep", "succeeded", Some(id.as_str())));
+    let pull = listed.iter().find(|r| r.parent_id.as_deref() == Some(job.as_str())).expect("the pull's job");
+    assert_eq!((pull.kind.as_str(), pull.status.as_str()), ("semantic", "succeeded"));
+    assert!(s.app.runs.jobs().secret(&job).unwrap().is_none());
     let a = s.call(Method::GET, &format!("/projects/{CS}/datasets/{id}")).await;
     let roles: Vec<&str> = a.body["columns"].as_array().unwrap().iter().map(|c| c["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["dimension", "measure"], "the model says revenue is a measure");
@@ -382,15 +391,6 @@ async fn datasets_change_nothing_the_model_plans() {
     assert!(!listed.body.to_string().contains("dataset"), "{}", listed.body);
 }
 
-/// A restore needs an object store to restore from.
-#[tokio::test]
-async fn a_restore_without_an_object_store_is_refused() {
-    let s = server();
-    let a = s.post("/datasets/restore", json!({})).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
-    assert!(a.error().contains("ZSQL_OBJECT_STORE"), "{}", a.body);
-}
-
 #[tokio::test]
 async fn datasets_can_be_turned_off() {
     let data_dir = std::env::temp_dir().join(format!("zsqld-tests-{}-{}", std::process::id(), nanos()));
@@ -405,6 +405,7 @@ async fn datasets_can_be_turned_off() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: None,
+        max_concurrent_queries: 40,
         prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
@@ -422,6 +423,7 @@ async fn a_pull_past_the_row_cap_is_refused() {
     let mut settings = test_prep_settings(&data_dir);
     settings.max_rows = 2;
     let dialects: &'static Dialects = Box::leak(Box::new(Dialects::builtin()));
+    let runs = crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap();
     let app: Shared = Arc::new(App {
         dialects,
         data_dir: data_dir.clone(),
@@ -429,10 +431,12 @@ async fn a_pull_past_the_row_cap_is_refused() {
         admission: Admission::new(&AdmissionCounts::default()),
         mcp: mcp::Settings::builtin(),
         deploying: std::sync::Mutex::new(()),
-        runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
+        runs: runs.clone(),
         default_sql_limit: None,
-        prep: Some(Arc::new(zsql_prep::Prep::open(&data_dir, settings).unwrap())),
+        max_concurrent_queries: 40,
+        prep: Some(Arc::new(zsql_prep::Prep::open(&data_dir, settings, runs.jobs().clone()).unwrap())),
     });
+    crate::datasets::start_worker(&app);
     let s = Server { router: router(app.clone()), app, data_dir };
     let a = s.deploy(CS, "main", archive(CS, "main")).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.error());
