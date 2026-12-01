@@ -1121,6 +1121,12 @@ async fn a_probe_reads_the_warehouse_the_request_points_at() {
         "connection.port must be a number",
     );
     refused(
+        s.post(&format!("{base}/tables"), json!({ "connection": { "query_timeout": 10_800 } })).await,
+        StatusCode::BAD_REQUEST,
+        "Invalid",
+        "connection.query_timeout cannot be sent",
+    );
+    refused(
         s.post(&format!("/projects/{CS}/branches/main/datasources/lake/tables"), conn.clone()).await,
         StatusCode::NOT_FOUND,
         "NotFound",
@@ -1242,6 +1248,12 @@ async fn a_run_takes_its_own_cache_ttl() {
     let file = sales("ttl");
     let run = format!("/projects/{CS}/branches/main/run");
     let ask = |expr: &str, ttl: Value| json!({ "expr": expr, "cache_ttl": ttl, "connection": { "file": file.to_str().unwrap() } });
+
+    // A run cannot set its own statement timeout either.
+    let long = json!({ "expr": "category asc, revenue", "connection": { "file": file.to_str().unwrap(), "query_timeout": 10_800 } });
+    let a = s.post(&run, long).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert!(a.error().contains("connection.query_timeout cannot be sent"), "{}", a.error());
 
     let half = s.post(&run, ask("category asc, revenue", json!("30m"))).await;
     assert_eq!(
@@ -2048,7 +2060,15 @@ async fn a_datasources_credential_is_the_one_it_was_deployed_with() {
     {
         assert_eq!(connects(&s, "default", "main", elsewhere.clone()), (None, None), "{elsewhere}");
     }
-    assert_eq!(connects(&s, "default", "main", json!({ "schema": "marts", "query_timeout": 5 })), both());
+    assert_eq!(connects(&s, "default", "main", json!({ "schema": "marts", "query_wait_time": 5 })), both());
+    // The statement timeout is the datasource's: a request that sends
+    // one, longer or shorter, is refused and nothing runs.
+    for timeout in [json!(5), json!(10_800), json!("60")] {
+        let sent = json!({ "query_timeout": timeout }).as_object().cloned().unwrap();
+        let refused = crate::probe::connection_of(&s.app, ("default", CS, "main"), "dw", None, &sent, None).map(|_| ()).unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{timeout}");
+        assert!(refused.2.contains("query_timeout") && refused.2.contains("datasources.yml"), "{}", refused.2);
+    }
 
     // A deploy that carries none keeps it, and a restart finds it.
     let a = s.deploy(CS, "main", without.clone()).await;

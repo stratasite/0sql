@@ -195,6 +195,13 @@ pub(crate) fn connection_of(
         if !CONNECTION_KEYS.contains(&key.as_str()) && !SECRET_FIELDS.contains(&key.as_str()) {
             return Err(invalid(format!("connection.{key} is not a connection setting")));
         }
+        // How long a statement may hold a seat and the warehouse is the
+        // datasource's to say, in datasources.yml, and no caller's.
+        if key == "query_timeout" {
+            return Err(invalid(format!(
+                "connection.query_timeout cannot be sent: the statement timeout is datasource {datasource}'s own, set as query_timeout in datasources.yml"
+            )));
+        }
         let Some(value) = scalar(key, value) else {
             let what = if NUMBERS.contains(&key.as_str()) { "a number" } else { "a single value" };
             return Err(invalid(format!("connection.{key} must be {what}")));
