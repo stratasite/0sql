@@ -3032,7 +3032,7 @@ fn cancelled_in_time(src: &mut dyn Source, sql: &str) {
     });
     let outcome = src.query(sql, 10);
     stopper.join().unwrap();
-    let Err(err) = outcome else { panic!("{sql} was not cancelled") };
+    let Err(err) = outcome else { panic!("{sql} was not cancelled: {:?} after {:?}", outcome.ok().map(|r| r.rows), t0.elapsed()) };
     assert!(t0.elapsed() < std::time::Duration::from_secs(15), "{:?}: {err}", t0.elapsed());
     assert!(err.to_string().to_lowercase().contains("cancel"), "{err}");
 }
@@ -3105,5 +3105,5 @@ fn a_real_trino_statement_is_cancelled() {
         ..Default::default()
     };
     let mut src = open(&conn, Secrets::default()).expect("opens");
-    cancelled_in_time(src.as_mut(), "SELECT sum(l_quantity) FROM tpch.sf1000.lineitem");
+    cancelled_in_time(src.as_mut(), "SELECT sum(quantity) FROM tpch.sf1000.lineitem");
 }

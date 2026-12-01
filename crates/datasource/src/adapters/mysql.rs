@@ -153,6 +153,9 @@ impl MySql {
                 futures_util::future::Either::Right(_) => None,
             }
         });
+        // A statement a cancel was asked of has not answered, even when
+        // the server's KILL made it return early.
+        let outcome = if self.stop.asked() { None } else { outcome };
         match outcome {
             None => {
                 self.abandoned = true;
