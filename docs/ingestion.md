@@ -522,7 +522,6 @@ POST   /projects/{uid}/runs                             {"id", "dataset", "graph
 POST   /projects/{uid}/runs?check=true                  {"graph", "context"}: a dry run
 GET    /projects/{uid}/runs/{id}
 POST   /projects/{uid}/preview                          {"graph", "node", "whole", "limit", "context", "connection", "wait"}
-POST   /datasets/restore                                every source and dataset of the org the object store has and this node does not
 POST   /projects/{uid}/branches/{branch}/blend
 ```
 
@@ -744,17 +743,9 @@ The data directory keeps the layout it has ("What is on disk" in
   leftover sweep, a deploy and a branch removal.
 - Only data prep's `store` module knows where things are, so moving
   them to a volume of their own later touches nothing else.
-- **Backup.** With `ZSQL_OBJECT_STORE` set, each dataset is copied under
-  `datasets/<org>/<project>/<id>/` there and each source under
-  `datasets/<org>/<project>/sources/<id>/`: a backup, read back only by
-  a restore (`POST /datasets/restore`, for the org, bringing back every
-  source and dataset the store has whole and this node does not, the
-  sources first). A file is sent once, and again only if its size or
-  modified time changed (a version's manifest does, when the source it
-  pointed at is deleted and its rows copied in); the manifest every
-  time, and last, so one in the store is whole once it is there. A
-  failed copy is retried, does not fail the job, and the manifest's
-  `backup` says it is not backed up. A delete removes the copy.
+- **Backup.** Not in this build: copying datasets to an object store,
+  and restoring them from it, come back with clustered mode
+  (`docs/run-lifecycle.md`). The `backup` module is kept for it, unused.
 
 ## Running it
 
@@ -848,7 +839,7 @@ know about it.
 | `lineage` | what each output was made from |
 | `store` | `.datasets`, manifests, atomic writes, hard delete |
 | `recovery` | markers, interruptions, the sweep at start |
-| `backup` | the object store's copy, and its restore |
+| `backup` | the object store's copy, and its restore; unused until clustered mode |
 | `blend` | attaching a dataset to a request; filter, enrich, their rules |
 
 - **Dependencies point one way.** `zsql-prep` depends on no part of

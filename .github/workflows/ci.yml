@@ -107,7 +107,6 @@ jobs:
           cargo test --locked -p zsql-datasource -- --ignored --skip live_bigquery --skip a_real_druid
           # The records of runs, in the same Postgres.
           cargo test --locked -p zsql-exec --test postgres -- --ignored
-          cargo test --locked -p zsql-cli --test serve -- --ignored
           cargo test --locked -p zsql-cli --test generate -- --ignored
           cargo test --locked -p zsql-cli --test sample -- --ignored
       # When a container never comes up, say which and why before it is

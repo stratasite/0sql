@@ -1,5 +1,10 @@
 # The run queue in the database
 
+> **Status 2026-12-01:** `ZSQL_DB` and `ZSQL_OBJECT_STORE` are switched off; a
+> server set up with them refuses to start. Single-server work follows
+> `docs/run-lifecycle.md`; this document is kept for clustered mode, a
+> later upgrade.
+
 Status: a plan, not built. Written 2026-11-30 for later.
 
 Today a run is queued in the memory of the node that took the request,

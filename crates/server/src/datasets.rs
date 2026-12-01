@@ -25,7 +25,6 @@
 //! POST   /projects/{uid}/runs?check=true                  {"graph", "context"}: a dry run
 //! GET    /projects/{uid}/runs/{id}
 //! POST   /projects/{uid}/preview                          {"graph", "node", "whole", "limit", "context", "connection", "wait"}
-//! POST   /datasets/restore                                every dataset and source of the org the object store has and this node does not
 //! POST   /projects/{uid}/branches/{branch}/blend          {"spec", "datasets": [{"id", "as"}], "blend": [...], "context", "connection", "wait", "fresh", "cache_ttl", "offset", "limit"}
 //! ```
 //!
@@ -984,11 +983,4 @@ pub(crate) async fn blend(
         .into_response())
     })
     .await
-}
-
-/// Brings back from the object store every dataset and source of the
-/// org this node does not have: the restore of the backup.
-pub(crate) async fn restore(State(app): State<Shared>, Org(org): Org) -> Result<Json<Value>, ApiError> {
-    let prep = prep(&app)?;
-    blocking(move || Ok(Json(json!({ "restored": prep.restore(&org)? })))).await
 }

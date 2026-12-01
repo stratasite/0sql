@@ -182,7 +182,6 @@ fn of_an_org(upload_limit: usize) -> Router<Shared> {
         .route("/projects/{uid}/runs", post(datasets::run))
         .route("/projects/{uid}/runs/{id}", get(datasets::get_run))
         .route("/projects/{uid}/preview", post(datasets::preview))
-        .route("/datasets/restore", post(datasets::restore))
 }
 
 async fn root() -> String {

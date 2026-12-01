@@ -70,9 +70,7 @@ pub(crate) fn classify(path: &str) -> Class {
         // itself is the model's, and cheap.
         ["projects", _, "branches", _, "datasources", _, ..] => Class::Probe,
         ["projects", _, "branches", _, "run" | "sql-exec"] | ["results", _] | ["cache", "invalidate"] => Class::Run,
-        ["projects", _, "datasets" | "sources" | "runs" | "preview", ..] | ["projects", _, "branches", _, "blend"] | ["datasets", ..] => {
-            Class::Prep
-        }
+        ["projects", _, "datasets" | "sources" | "runs" | "preview", ..] | ["projects", _, "branches", _, "blend"] => Class::Prep,
         // One HTTP request to /mcp carries one tool call, admitted here
         // as a plan; the explore-class tools take an explore seat too,
         // in mcp.rs. Everything else, a path that matches no route
@@ -208,8 +206,6 @@ mod tests {
             ("/cache/invalidate", Run),
             ("/projects/a/datasets", Prep),
             ("/projects/a/datasets/ds_1/rows", Prep),
-            ("/datasets", Prep),
-            ("/datasets/restore", Prep),
             ("/projects/a/branches/main/blend", Prep),
             ("/projects/a/sources", Prep),
             ("/projects/a/sources/src_1/snapshots", Prep),
@@ -219,7 +215,7 @@ mod tests {
         ] {
             assert_eq!(classify(p), want, "{p}");
             // Under an org a route costs what it costs without one.
-            if p.starts_with("/projects") || p.starts_with("/results") || p.starts_with("/cache") || p.starts_with("/datasets") {
+            if p.starts_with("/projects") || p.starts_with("/results") || p.starts_with("/cache") {
                 assert_eq!(classify(&format!("/orgs/acme{p}")), want, "/orgs/acme{p}");
             }
         }

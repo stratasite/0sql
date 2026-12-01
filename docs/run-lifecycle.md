@@ -57,7 +57,7 @@ A review of the current code (`main` at 5c495fa) found:
 
 - `crates/cli/src/commands/serve.rs:92-112`: stop reading `ZSQL_DB`,
   `ZSQL_DB_USER`, `ZSQL_DB_PASSWORD`, `ZSQL_OBJECT_STORE`,
-  `ZSQL_OBJECT_STORE_*` and `ZSQL_QUEUE_MAX`. If any `ZSQL_DB*` or
+  `ZSQL_OBJECT_STORE_*`. If any `ZSQL_DB*` or
   `ZSQL_OBJECT_STORE*` is set, refuse to start: "clustered mode is not
   available in this build; unset ZSQL_DB…".
 - `RunLimits.db` and `object_store` stay, always `None`. `zsql_exec::Postgres`

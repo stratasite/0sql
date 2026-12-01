@@ -76,7 +76,7 @@ decided: by the service in front, or by who can reach the address.
 There are two ways to run it. Beside the service or proxy that
 fronts it, on the same machine, it binds the loopback, which is the
 default, and nothing off the machine reaches it. Reached from other
-machines, as a node of a cluster or behind a proxy elsewhere, it binds
+machines, behind a proxy elsewhere, it binds
 a private address, and `zsql serve` refuses to do that unless `--open`
 or `ZSQL_OPEN=1` says it is meant: nothing else stands between that
 address and a deploy.
@@ -152,36 +152,8 @@ What to keep in mind whichever path is used:
   the data directory. They are not in `snapshot.json.gz`. No read
   serves one, and anyone who reaches the port can then run and probe
   that warehouse with it. See "The credential of a datasource".
-- **A deploy is kept in the object store, without its secrets.** With
-  `ZSQL_OBJECT_STORE` set, every deploy is also put there as
-  `deploys/<org>/<project>/<branch>/<org>-<project>-<branch>-<time>.zip`,
-  the time in UTC to the millisecond (`20261124T153012.123Z`). The zip
-  holds `deploy.json` (what the deploy answered, whole: counts,
-  warnings, test results, what became of each datasource's credential
-  and where this zip is), `project/` (the files
-  the model was loaded from, and nothing else the archive carried) and
-  `compiled/` (the snapshot, the sampled values and the tests, as the
-  data directory has them). Every setting of a datasource whose name
-  says secret (`password`, `token`, `private_key`, `api_key` and
-  their like) is left out of both `project/datasources.yml` and the
-  snapshot, at any depth. The test is the one that decides what is
-  served, and it is a test of names: a credential written under a key
-  nobody would take for one, or into a `url`, is kept as written, so
-  the bucket is still worth guarding. `datasources.yml` is written
-  again, and so without its comments. The deploy's answer names the
-  zip under `archive`. A deploy that cannot be kept is refused with
-  `502 ArchiveError` and replaces nothing; a put is given a minute,
-  and one that failed or was given up is cleared away. A zip is only
-  ever put where nothing is, so no deploy's zip replaces another's.
-  The zip is put while the deploy
-  lock is held, so the zips of a branch are in the order its deploys
-  went live, and a slow store slows every deploy behind it. A store
-  slow enough can outlast the request: a deploy is answered within 90
-  seconds or told the deadline passed, and the deploy may still go
-  live after that (a streamed deploy, below, is not cut off: it reports to
-  its end). `zsql status` says which model the branch has. Nothing
-  clears these away: how long they are kept is the bucket's lifecycle
-  rule to say.
+- **A deploy is not archived.** Keeping each deploy in an object store
+  belongs to clustered mode, a later upgrade (`docs/run-lifecycle.md`).
 
 ### Deploying from your own service
 
@@ -190,7 +162,7 @@ one. Send it with `Accept: application/x-ndjson`: that is the way to
 call the route. The server then answers with one JSON object a line,
 a line for each step as it is done, and the answer it would have
 given whole as the last line, so the caller can show progress and
-never waits blind on a large model or a slow object store. The CLI
+never waits blind on a large model. The CLI
 sends it this way.
 
 ```sh
@@ -390,9 +362,12 @@ is held to eighty seconds, since it answers within its request.
 to disk as they arrive, so a large result costs disk and time, not
 memory.
 
-**More than one node** needs `ZSQL_DB` for the records and
-`ZSQL_OBJECT_STORE` for the rows. Without the store a result is only
-on the node that ran it, and another node runs the statement again.
+**One server.** The records of runs and their rows are on the
+server's own disk. Clustered mode, several servers sharing a database
+and an object store, is a later upgrade (`docs/run-lifecycle.md`); a
+server started with `ZSQL_DB`, `ZSQL_DB_USER`, `ZSQL_DB_PASSWORD`,
+`ZSQL_OBJECT_STORE` or any `ZSQL_OBJECT_STORE_<OPTION>` set refuses to
+start and names them.
 
 ## The credential of a datasource
 
@@ -489,8 +464,8 @@ each have a project of the same uid.
   that names one.
 - **An org is removed only when empty.** `DELETE /orgs/{org}` is a 409
   that names what is in the way while the org holds anything; remove
-  its projects first. `default` is never removed. Stored results and
-  what the object store keeps of past deploys are not removed with it.
+  its projects first. `default` is never removed. Stored results are
+  not removed with it.
 - **`zsql` takes the org from `org:` in `project.yml`**, or from
   `--org`, which wins. With neither, the default org.
 - **Nothing crosses.** A listing, the catalog an MCP client is handed
@@ -549,10 +524,7 @@ same thing. The ones an operator sets:
 | `ZSQL_LOG`, `ZSQL_LOG_FORMAT` | what is logged and how; the log, below |
 | `ZSQL_PUBLIC_URL` | where the server is reached from outside, for `zsql server status` to report |
 | `ZSQL_ADMIT_PLAN`, `ZSQL_ADMIT_EXPLORE`, `ZSQL_ADMIT_HEAVY`, `ZSQL_ADMIT_PROBE`, `ZSQL_ADMIT_PREP` | how much of each kind of work runs at once; `docs/admission.md` |
-| `ZSQL_DB`, `ZSQL_DB_USER`, `ZSQL_DB_PASSWORD` | a Postgres to keep the records of runs in, as `host:port/database` with `?sslmode=` when it says; unset, they are kept on this node's disk. The table is `zsql_results`, made from `ops/zsql_results.sql` by whoever runs the database: the server checks for it at startup and never creates it |
-| `ZSQL_OBJECT_STORE` | where results are kept for every node to read: `s3://bucket/prefix`, `gs://`, `az://`, or `file:///dir`. A result goes under `cache/` there, each deploy, without its secrets, under `deploys/`, and each dataset and source, as a backup, under `datasets/`. Unset, a result is only on the disk of the node that made it |
-| `ZSQL_OBJECT_STORE_<OPTION>` | the store's options, by the store's own names: `ZSQL_OBJECT_STORE_AWS_ACCESS_KEY_ID`, `ZSQL_OBJECT_STORE_AWS_SECRET_ACCESS_KEY`, `ZSQL_OBJECT_STORE_AWS_REGION`, `ZSQL_OBJECT_STORE_AWS_ENDPOINT` and so on. An option the store does not have stops the server at startup. `AWS_*` and `GOOGLE_APPLICATION_CREDENTIALS` are never read for the store: the Athena and BigQuery adapters fall back to them, and a storage credential there would become a warehouse login |
-| `ZSQL_LOCAL_CACHE_MAX_PERCENT` | the share of the disk this node's results may take; 60. Past it, with an object store, the least recently read local copies are removed; without one, a run fails saying the disk is full |
+| `ZSQL_LOCAL_CACHE_MAX_PERCENT` | the share of the disk the server's results may take; 60. Past it, a run fails saying the disk is full |
 | `ZSQL_CACHE_SWEEP_SECS` | how often results that no longer answer, expired or invalidated, are deleted from the store and the disk; 300 |
 | `ZSQL_POOL_MAX` | warehouse connections kept open for reuse, across every datasource; 200. A connection is reused only by a run with the same datasource, settings and credential |
 | `ZSQL_POOL_IDLE_SECS` | how long a connection nothing uses is kept; 60 |
