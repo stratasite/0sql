@@ -88,7 +88,14 @@ fn a_connection_is_the_keys_the_model_reads_past() {
 
     let local = Connection::read(&dir, "local").unwrap();
     assert_eq!(local.file, Some(PathBuf::from("./data/a.duckdb")));
-    assert_eq!(local.timeout(), std::time::Duration::from_secs(60), "no query_timeout gives the default");
+    assert_eq!(local.timeout(), std::time::Duration::from_secs(15 * 60), "no query_timeout gives the default");
+    assert_eq!(local.for_catalog().timeout(), std::time::Duration::from_secs(60), "a catalog read keeps its minute");
+    assert_eq!(wh.for_catalog().timeout(), std::time::Duration::from_secs(30), "or the datasource's own");
+    // A datasource's own timeout is used as written, however long.
+    let hours = Connection { query_timeout: Some(3 * 3600), ..Default::default() };
+    assert_eq!(hours.timeout(), std::time::Duration::from_secs(3 * 3600));
+    let absurd = Connection { query_timeout: Some(i64::MAX), ..Default::default() };
+    assert_eq!(absurd.timeout().as_millis(), (i32::MAX as u128) / 1000 * 1000, "held to what a millisecond count can say");
 
     let missing = Connection::read(&dir, "nope").unwrap_err().to_string();
     assert!(missing.contains("no datasource nope"), "{missing}");

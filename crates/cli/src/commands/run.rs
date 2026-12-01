@@ -36,8 +36,14 @@ struct Local_ {
 impl Connector for Local_ {
     fn open(&self, uid: &str) -> zsql_datasource::Result<Box<dyn Source>> {
         let mut conn = Connection::read(&self.dir, uid)?;
-        // --timeout for this run, else the datasource's, else the project's, else ten minutes.
-        conn.query_timeout = self.timeout.map(|t| t as i64).or(conn.query_timeout).or_else(|| project_timeout(&self.dir)).or(Some(600));
+        // --timeout for this run, else the datasource's, else the project's, else the
+        // fifteen minutes a server gives a datasource that sets none.
+        conn.query_timeout = self
+            .timeout
+            .map(|t| t.min(zsql_datasource::LONGEST_TIMEOUT as u64) as i64)
+            .or(conn.query_timeout)
+            .or_else(|| project_timeout(&self.dir))
+            .or(Some(zsql_datasource::DEFAULT_TIMEOUT));
         let secrets = zsql_datasource::secrets(Some(&self.dir), &conn.uid);
         zsql_datasource::open(&conn, secrets)
     }

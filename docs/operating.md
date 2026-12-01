@@ -374,6 +374,17 @@ expires stays on disk.
 `POST /cache/invalidate` with a datasource and the tables that changed
 stops every result that read them from answering.
 
+**How long a statement runs is the datasource's.** `query_timeout` in
+`datasources.yml`, in seconds, is used as written, however long; a
+datasource that sets none gets fifteen minutes. The only bound is the
+most a 32-bit millisecond count holds, about 24.8 days, which is what
+Postgres and SQLite can be told. A request cannot change it: one that
+sends `query_timeout` in its `connection` is refused with a 400. The
+request itself answers within `query_wait_time` (ten seconds unless the
+datasource says, eighty at most) with the rows or the run's id, and the
+statement goes on under its timeout. A probe of a datasource's catalog
+is held to eighty seconds, since it answers within its request.
+
 **Limits are the caller's.** A query with no limit returns every row;
 `ZSQL_DEFAULT_SQL_LIMIT` gives one to requests that have none. Rows go
 to disk as they arrive, so a large result costs disk and time, not
@@ -409,7 +420,7 @@ the server's own process, below.)
   as `role`, are still laid over the deployed entry one by one.
 - **It goes only where it was deployed for.** A request may lay
   `schema`, `dataset`, `warehouse`, `role`, `workgroup`,
-  `output_location`, `cache_ttl`, `query_wait_time` or `query_timeout`
+  `output_location`, `cache_ttl` or `query_wait_time`
   over the entry and still connect with the deployed credential. A
   request that sends any other setting, a `host`, a `username`, a
   `file`, an `sslmode`, connects with the secrets it sent and no

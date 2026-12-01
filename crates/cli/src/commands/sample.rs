@@ -312,7 +312,7 @@ fn sample_one(
     let size = j.field.sample_size;
     let open = |uid: &str, sources: &mut BTreeMap<String, Box<dyn zsql_datasource::Source>>| -> Result<()> {
         if !sources.contains_key(uid) {
-            let conn = Connection::read(project_dir, uid).context("reading datasources.yml")?;
+            let conn = Connection::read(project_dir, uid).context("reading datasources.yml")?.for_catalog();
             let secrets = zsql_datasource::secrets(Some(project_dir), &conn.uid);
             let src = zsql_datasource::open(&conn, secrets).with_context(|| format!("opening datasource {}", conn.uid))?;
             for w in src.warnings() {

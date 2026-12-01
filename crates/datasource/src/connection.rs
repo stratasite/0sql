@@ -248,13 +248,37 @@ impl Connection {
         std::time::Duration::from_secs(self.query_wait_time.filter(|s| *s >= 0).unwrap_or(10) as u64)
     }
 
-    /// The statement timeout, from `query_timeout` or a default that is
-    /// generous for a catalog read and short of any warehouse's own.
+    /// The statement timeout: `query_timeout` as the datasource sets it,
+    /// or fifteen minutes when it sets none. There is no ceiling of the
+    /// server's own; the only bound is [`LONGEST_TIMEOUT`], the most a
+    /// warehouse here can be told and a millisecond count can hold.
     pub fn timeout(&self) -> std::time::Duration {
-        let secs = self.query_timeout.filter(|s| *s > 0).unwrap_or(60);
-        std::time::Duration::from_secs(secs.min(3600) as u64)
+        let secs = self.query_timeout.filter(|s| *s > 0).unwrap_or(DEFAULT_TIMEOUT);
+        std::time::Duration::from_secs(secs.min(LONGEST_TIMEOUT) as u64)
+    }
+
+    /// This connection for a catalog read, a sample or a connection
+    /// test: the datasource's own timeout when it sets one, and
+    /// otherwise [`CATALOG_TIMEOUT`], not the fifteen minutes a run gets.
+    pub fn for_catalog(&self) -> Connection {
+        let mut conn = self.clone();
+        conn.query_timeout = conn.query_timeout.filter(|s| *s > 0).or(Some(CATALOG_TIMEOUT));
+        conn
     }
 }
+
+/// The statement timeout, in seconds, of a datasource that sets none.
+pub const DEFAULT_TIMEOUT: i64 = 15 * 60;
+
+/// The statement timeout, in seconds, of a catalog read or a sample on a
+/// datasource that sets none.
+pub const CATALOG_TIMEOUT: i64 = 60;
+
+/// The longest statement timeout, in seconds: `i32::MAX` milliseconds,
+/// about 24.8 days. Postgres's `statement_timeout` and SQLite's busy
+/// timeout are 32-bit millisecond counts, so this is the most every
+/// transport can be told; a longer one is held to it.
+pub const LONGEST_TIMEOUT: i64 = i32::MAX as i64 / 1000;
 
 /// Every key [`Connection::from_value`] reads, aliases included, for a
 /// caller that refuses a key it would otherwise read past.

@@ -25,6 +25,9 @@ use zsql_semantic::Datasource;
 /// username or how the connection is secured, could carry that
 /// credential somewhere it was never meant for, so the request then
 /// connects with what it sent and nothing deployed.
+///
+/// `query_timeout` is here for a deploy, which may change it and keep
+/// the credential; a request may not send it at all.
 pub(crate) const HOW_IT_IS_USED: [&str; 10] = [
     "schema",
     "dataset",
