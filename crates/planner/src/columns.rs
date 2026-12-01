@@ -34,6 +34,10 @@ pub struct Column {
     pub extract: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<Value>,
+    /// Where the format came from: `projection`, `decorator`, `field`,
+    /// or `default`, guessed from the type. Absent with no format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_type: Option<Value>,
     /// Carried for another column's template, or for the client's own
@@ -48,10 +52,12 @@ const COUNTS: [&str; 5] = ["rank", "dense_rank", "row_number", "ntile", "count"]
 const SHARES: [&str; 2] = ["percent_rank", "cume_dist"];
 
 /// What a decorator makes of the field's value for showing it: kept, a
-/// share (shown as a percent), or another thing with no format of its own.
+/// share (shown as a percent), a count of rows (a whole number), or
+/// another thing with no format of its own.
 enum Becomes {
     Same,
     Share,
+    Count,
     Other,
 }
 
@@ -63,10 +69,35 @@ fn becomes(kind: DecoratorKind, d: &zsql_spec::Decorator) -> Becomes {
         DecoratorKind::Temporalize if d.bool("percent_change", false) => Becomes::Share,
         DecoratorKind::Temporalize => Becomes::Same,
         DecoratorKind::Window => match d.str("function").unwrap_or("") {
-            f if COUNTS.contains(&f) => Becomes::Other,
+            f if COUNTS.contains(&f) => Becomes::Count,
             f if SHARES.contains(&f) => Becomes::Share,
             _ => Becomes::Same,
         },
+    }
+}
+
+/// `date:short` and `datetime:short`, as the checked shape writes them.
+const DATE: &str = "%b %d, %Y";
+const DATETIME: &str = "%b %d, %Y %I:%M %p";
+
+/// A format for a column nothing gave one, from its type: a whole
+/// number with a separator for a count or a sum, two places for a
+/// decimal, a date at its grain. An integer dimension is left alone, as
+/// it is likely an id or a year; text, booleans and bytes too.
+fn guessed(kind: &str, data_type: Option<&str>, grain: Option<&str>) -> Option<Value> {
+    match data_type? {
+        "integer" | "bigint" if kind == "measure" => Some(json!({ "type": "number", "precision": 0 })),
+        "decimal" => Some(json!({ "type": "number", "precision": 2 })),
+        "date" | "date_time" | "datetime" => Some(match grain {
+            Some("year") => json!({ "type": "date", "pattern": "%Y" }),
+            Some("quarter") => json!({ "type": "date", "pattern": "%Y Q%{quarter}" }),
+            Some("month") => json!({ "type": "date", "pattern": "%b %Y" }),
+            Some("week" | "day") => json!({ "type": "date", "pattern": DATE }),
+            Some(_) => json!({ "type": "datetime", "pattern": DATETIME }),
+            None if data_type == Some("date") => json!({ "type": "date", "pattern": DATE }),
+            None => json!({ "type": "datetime", "pattern": DATETIME }),
+        }),
+        _ => None,
     }
 }
 
@@ -94,7 +125,7 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                 .calculation_data_type
                 .clone()
                 .or_else(|| origin.field.and_then(|f| serde_json::to_value(f.data_type).ok()).and_then(|v| v.as_str().map(str::to_string)));
-            let mut format = field.and_then(|f| f.format.clone());
+            let mut format = field.and_then(|f| f.format.clone()).map(|f| (f, "field"));
             let mut display_type = field.and_then(|f| f.display_type.clone());
             let (mut grain, mut extract) = (None, None);
             for d in def.decorators.iter().chain(p.local_decorators.iter()) {
@@ -106,9 +137,14 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                 match becomes(d.kind, d) {
                     Becomes::Same => {}
                     Becomes::Share => {
-                        format = Some(json!({ "type": "percent" }));
+                        format = Some((json!({ "type": "percent", "precision": 1 }), "decorator"));
                         display_type = None;
                         data_type = Some("decimal".into());
+                    }
+                    Becomes::Count => {
+                        format = Some((json!({ "type": "number", "precision": 0 }), "decorator"));
+                        display_type = None;
+                        data_type = Some("integer".into());
                     }
                     Becomes::Other => {
                         format = None;
@@ -117,13 +153,18 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                     }
                 }
             }
+            // With nothing said, one guessed from the type.
+            if format.is_none() {
+                format = guessed(kind, data_type.as_deref(), grain.as_deref()).map(|f| (f, "default"));
+            }
             // The projection's own, last: `raw` and `none` clear.
             if let Some(f) = &def.format {
-                format = (f["type"] != "raw").then(|| f.clone());
+                format = (f["type"] != "raw").then(|| (f.clone(), "projection"));
             }
             if let Some(d) = &def.display_type {
                 display_type = (d["type"] != "none").then(|| d.clone());
             }
+            let (format, format_source) = format.unzip();
             Column {
                 name: p.alias.clone(),
                 kind,
@@ -133,6 +174,7 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                 grain,
                 extract,
                 format,
+                format_source,
                 display_type,
                 hidden: def.hidden,
             }

@@ -104,6 +104,8 @@ pub struct Submit {
     pub sql: String,
     pub spec: Option<serde_json::Value>,
     pub expr: Option<String>,
+    /// The plan's columns and how each is shown; see [`Record`].
+    pub presentation: Option<serde_json::Value>,
     pub row_limit: Option<u64>,
     pub tables: Vec<String>,
     /// What an identical question finds the result by; `None` for a run
@@ -373,6 +375,7 @@ impl Runs {
             sql: submit.sql,
             spec: submit.spec,
             expr: submit.expr,
+            presentation: submit.presentation,
             row_limit: submit.row_limit,
             hostname: inner.limits.hostname.clone(),
             object_store_path: None,

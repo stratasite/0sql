@@ -185,6 +185,7 @@ impl Engine {
                         grain: c.grain.clone(),
                         extract: c.extract.clone(),
                         format: c.format.clone(),
+                        format_source: c.format_source.map(str::to_string),
                         display_type: c.display_type.clone(),
                         hidden: c.hidden,
                     };

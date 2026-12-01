@@ -246,7 +246,12 @@ fn columns_carry_the_fields_format_and_display_type() {
     assert_eq!(cols[0]["data_type"], "string");
     assert_eq!(cols[0]["display_type"], json!({ "type": "link", "href": "https://crm.example.com/{{value}}" }));
     assert_eq!(cols[1]["format"], json!({ "type": "currency", "precision": 2 }));
-    assert!(cols[2].get("format").is_none() && cols[2].get("display_type").is_none(), "{}", cols[2]);
+    assert_eq!(cols[1]["format_source"], "field");
+    // A count with no format of its own is given a whole number's.
+    assert_eq!((&cols[2]["format"], &cols[2]["format_source"]), (&json!({ "type": "number", "precision": 0 }), &json!("default")));
+    assert!(cols[2].get("display_type").is_none(), "{}", cols[2]);
+    // Text has none to guess.
+    assert!(cols[0].get("format").is_none() && cols[0].get("format_source").is_none(), "{}", cols[0]);
 
     // fields() says the same of the field.
     let f = model.fields("Revenue", false);
@@ -270,8 +275,8 @@ fn a_projection_overrides_and_reads_other_columns() {
     assert_eq!(cols[0]["hidden"], true);
     // The slot is spelled as the column it reads.
     assert_eq!(cols[1]["display_type"]["href"], "https://crm.example.com/accounts/{{Account Id}}");
-    assert!(cols[2].get("format").is_none(), "raw clears the field's: {}", cols[2]);
-    assert_eq!(cols[3]["format"], json!({ "type": "number", "precision": 0 }));
+    assert!(cols[2].get("format").is_none() && cols[2].get("format_source").is_none(), "raw clears the field's: {}", cols[2]);
+    assert_eq!((&cols[3]["format"], &cols[3]["format_source"]), (&json!({ "type": "number", "precision": 0 }), &json!("projection")));
 
     // `none` clears a field's display type.
     let cols = columns_of(&model, json!({ "projections": [{ "field": "Account Name", "display_type": "none" }] }));
@@ -312,9 +317,76 @@ fn a_decorator_that_changes_the_value_changes_how_it_shows() {
     // A weekday is not a date.
     assert_eq!(cols[1]["extract"], "day_name");
     assert!(cols[1].get("format").is_none() && cols[1].get("data_type").is_none(), "{}", cols[1]);
-    // A share of the total is a percent, not money.
-    assert_eq!(cols[3]["format"], json!({ "type": "percent" }));
+    // A share of the total is a percent, not money: the decorator's
+    // format over the field's.
+    assert_eq!((&cols[3]["format"], &cols[3]["format_source"]), (&json!({ "type": "percent", "precision": 1 }), &json!("decorator")));
     assert_eq!((cols[3]["field_uid"].as_str(), cols[3].get("hidden")), (Some("revenue"), None), "{}", cols[3]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_column_nothing_formats_is_given_one_from_its_type() {
+    let root = std::env::temp_dir().join(format!("zsql-presented-guess-{}", std::process::id()));
+    let fields = "  - type: dimension
+    name: Account Id
+    data_type: integer
+    expression: id
+  - type: dimension
+    name: Signed Up
+    data_type: date
+    expression: signed_up
+  - type: dimension
+    name: Last Seen
+    data_type: date_time
+    expression: last_seen
+  - type: dimension
+    name: Active
+    data_type: boolean
+    expression: active
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+  - type: measure
+    name: Accounts
+    data_type: integer
+    expression: count(*)
+";
+    let model = presented(&root, fields).expect("loads");
+    let cols = columns_of(
+        &model,
+        json!({ "projections": [
+            { "field": "Account Id" },
+            { "field": "Signed Up" },
+            { "field": "Signed Up", "alias": "Month", "decorators": [{ "type": "truncate", "grain": "month" }] },
+            { "field": "Signed Up", "alias": "Quarter", "decorators": [{ "type": "truncate", "grain": "quarter" }] },
+            { "field": "Signed Up", "alias": "Year", "decorators": [{ "type": "truncate", "grain": "year" }] },
+            { "field": "Last Seen" },
+            { "field": "Active" },
+            { "field": "Revenue" },
+            { "field": "Accounts" },
+            { "field": "Revenue", "alias": "Place", "decorators": [{ "type": "window", "function": "rank", "mode": "running" }] },
+            { "field": "Revenue", "alias": "Share", "format": "percent:3", "decorators": [{ "type": "contribute" }] },
+        ] }),
+    );
+    let format = |i: usize| cols[i].get("format").cloned();
+    // An integer dimension is likely an id or a year: left alone.
+    assert_eq!(format(0), None, "{}", cols[0]);
+    assert_eq!(format(1), Some(json!({ "type": "date", "pattern": "%b %d, %Y" })));
+    assert_eq!(format(2), Some(json!({ "type": "date", "pattern": "%b %Y" })));
+    assert_eq!(format(3), Some(json!({ "type": "date", "pattern": "%Y Q%{quarter}" })));
+    assert_eq!(format(4), Some(json!({ "type": "date", "pattern": "%Y" })));
+    assert_eq!(format(5), Some(json!({ "type": "datetime", "pattern": "%b %d, %Y %I:%M %p" })));
+    assert_eq!(format(6), None, "{}", cols[6]);
+    assert_eq!(format(7), Some(json!({ "type": "number", "precision": 2 })));
+    assert_eq!(format(8), Some(json!({ "type": "number", "precision": 0 })));
+    for i in [1, 2, 5, 7, 8] {
+        assert_eq!(cols[i]["format_source"], "default", "{}", cols[i]);
+    }
+    // A rank counts rows: a whole number, said by the decorator.
+    assert_eq!((format(9), &cols[9]["format_source"]), (Some(json!({ "type": "number", "precision": 0 })), &json!("decorator")));
+    // The projection's own over the decorator's.
+    assert_eq!((format(10), &cols[10]["format_source"]), (Some(json!({ "type": "percent", "precision": 3 })), &json!("projection")));
     let _ = std::fs::remove_dir_all(&root);
 }
 

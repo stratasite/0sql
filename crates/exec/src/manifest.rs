@@ -79,6 +79,9 @@ pub struct Column {
     /// How a client shows the column: the plan's, never applied here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<serde_json::Value>,
+    /// `projection`, `decorator`, `field` or `default`: who said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_type: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

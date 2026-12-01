@@ -37,6 +37,7 @@ fn record(id: &str, key: Option<&str>, status: Status, hostname: &str, at: &str)
         sql: "SELECT 'it''s' AS quoted".into(),
         spec: Some(serde_json::json!({"projections": [{"field": "status"}], "limit": 5})),
         expr: Some("status, limit 5".into()),
+        presentation: None,
         row_limit: Some(5),
         hostname: hostname.into(),
         object_store_path: None,
