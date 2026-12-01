@@ -380,31 +380,72 @@ fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorat
     Ok(())
 }
 
-/// Shift the date filters back one period.
+/// Shift the date filters back one period, each keeping its predicate:
+/// the comparison rows are those the same filter would have kept a
+/// period earlier. `>= X` is `>= X - period`, `<= Y` is `<= Y - period`,
+/// and `between` moves both ends. When the
+/// comparison's unit is above the projected grain, a lower bound is
+/// snapped to the start of its grain and an upper one to the end.
+///
+/// Rails turned every predicate but `between` into one period before the
+/// value (`>= 2002-01-01` against last month kept December 2001 alone),
+/// so every period after the first compared with nothing; see the
+/// golden harness's known differences.
 fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
     let u = unit(t);
     let grain = projected_grain(q);
-    let higher = unit_is_higher(t, q);
+    let snap = if unit_is_higher(t, q) { grain } else { None };
     let format = graph.dialect.date_format().to_string();
-    for f in graph.nodes[id].filters.iter_mut().filter(|f| f.is_date()) {
-        let value = f.filter_value.clone().unwrap_or_default();
-        let start = parse_value(&value, false).ok_or_else(|| Error::Resolution(format!("cannot parse date {value}")))?;
-        let mut fv = shift_back(start, &u);
-        let mut fve = if f.predicate == Predicate::Between {
-            let end = f.filter_value_end.clone().unwrap_or_default();
-            shift_back(parse_value(&end, true).ok_or_else(|| Error::Resolution(format!("cannot parse date {end}")))?, &u)
-        } else {
-            f.predicate = Predicate::Between;
-            start - Duration::days(1)
+    let shifted = |value: &str, ending: bool| -> Result<String> {
+        let dt = parse_value(value, ending).ok_or_else(|| Error::Resolution(format!("cannot parse date {value}")))?;
+        let dt = shift_back(dt, &u);
+        let dt = match &snap {
+            Some(g) if ending => end_of(dt, g),
+            Some(g) => beginning_of(dt, g),
+            None => dt,
         };
-        if higher {
-            if let Some(g) = &grain {
-                fv = beginning_of(fv, g);
-                fve = end_of(fve, g);
+        Ok(dt.format(&format).to_string())
+    };
+    for f in graph.nodes[id].filters.iter_mut().filter(|f| f.is_date()) {
+        // A date compared with another field moves with the rows.
+        if !f.filter.others.is_empty() {
+            continue;
+        }
+        let value = f.filter_value.clone().unwrap_or_default();
+        match f.predicate {
+            Predicate::Between => {
+                let end = f.filter_value_end.clone().unwrap_or_default();
+                f.filter_value = Some(shifted(&value, false)?);
+                f.filter_value_end = Some(shifted(&end, true)?);
+            }
+            // Snapped to its grain, a bound takes the whole of the period
+            // it falls in, so a strict one takes its edge too.
+            Predicate::GreaterThan | Predicate::GreaterThanOrEqualTo => {
+                f.filter_value = Some(shifted(&value, false)?);
+                if snap.is_some() {
+                    f.predicate = Predicate::GreaterThanOrEqualTo;
+                }
+            }
+            Predicate::LessThan | Predicate::LessThanOrEqualTo => {
+                f.filter_value = Some(shifted(&value, true)?);
+                if snap.is_some() {
+                    f.predicate = Predicate::LessThanOrEqualTo;
+                }
+            }
+            // An exact date is that date a period earlier, never snapped.
+            Predicate::Equals | Predicate::DoesNotEqual => {
+                let dt = parse_value(&value, false).ok_or_else(|| Error::Resolution(format!("cannot parse date {value}")))?;
+                f.filter_value = Some(shift_back(dt, &u).format(&format).to_string());
+            }
+            Predicate::IsNull | Predicate::IsNotNull => {}
+            other => {
+                return Err(Error::Resolution(format!(
+                    "a period comparison cannot move the date filter on {} that uses {}; filter it with a range",
+                    f.field().name,
+                    other.name()
+                )))
             }
         }
-        f.filter_value = Some(fv.format(&format).to_string());
-        f.filter_value_end = Some(fve.format(&format).to_string());
     }
     Ok(())
 }

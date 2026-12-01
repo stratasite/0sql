@@ -28,6 +28,12 @@ pass. A change that alters planned SQL is a change to the contract, and
 the pull request should say why the new statement is right and the old
 one was not; adding a case is the way to pin new behavior.
 
+Where the captured SQL was itself wrong, the case goes on
+`KNOWN_DIFFERENCES` in `crates/golden/src/lib.rs`, with text our SQL
+must hold and the reason. The golden file stays as captured. Such a
+case passes only while it differs in that way, so any other change to
+it still fails, and it fails if it ever matches the golden again.
+
 ## What a pull request looks like
 
 - One concern per pull request, with a message that says what changed
