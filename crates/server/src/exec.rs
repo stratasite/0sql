@@ -230,6 +230,21 @@ fn kept(sent: &Map<String, Value>) -> Option<Vec<u8>> {
 }
 
 fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> Result<(Record, How, Duration), ApiError> {
+    submit_for(app, (org, uid, branch), req, None)
+}
+
+/// A prep job a pull is made for, and what is left of its deadline.
+pub(crate) struct Parent {
+    pub(crate) job: String,
+    pub(crate) left: Duration,
+}
+
+fn submit_for(
+    app: &Shared,
+    (org, uid, branch): (&str, &str, &str),
+    req: RunRequest,
+    parent: Option<Parent>,
+) -> Result<(Record, How, Duration), ApiError> {
     let Planned { model, spec, sql, datasource, row_limit } = plan(app, (org, uid, branch), &req)?;
 
     let (conn, opened) = opened(app, (org, uid, branch), Kind::Semantic, &datasource, &req.connection)?;
@@ -256,10 +271,12 @@ fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> 
             cache_key,
             cache_ttl: ttl,
             fresh: req.fresh,
-            timeout: conn.timeout(),
+            // A pull is under its prep run's deadline too, and waits
+            // behind what a caller is waiting on.
+            timeout: parent.as_ref().map_or(conn.timeout(), |p| conn.timeout().min(p.left)),
             max_concurrent: Some(cap_of(app, &conn)),
-            priority: 0,
-            parent_id: None,
+            priority: u8::from(parent.is_some()),
+            parent_id: parent.map(|p| p.job),
             secret: kept(&req.connection),
             request_id: None,
             pool_key: opened.pool_key,
@@ -372,6 +389,7 @@ pub(crate) async fn sql_exec(
 /// A spec run as `/run` runs it: answered from a kept result unless
 /// `fresh`. What a blend's model part is run by, and a query source's
 /// pull: fresh for a run, joined to a kept run for a preview.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_spec(
     app: &Shared,
     (org, uid, branch): (&str, &str, &str),
@@ -380,9 +398,10 @@ pub(crate) fn submit_spec(
     connection: Map<String, Value>,
     wait: Option<f64>,
     (fresh, cache_ttl): (bool, Option<Value>),
+    parent: Option<Parent>,
 ) -> Result<(Record, How, Duration), ApiError> {
     let req = RunRequest { spec, expr, context, connection, wait, fresh, cache_ttl, ..RunRequest::default() };
-    submit(app, org, uid, branch, req)
+    submit_for(app, (org, uid, branch), req, parent)
 }
 
 /// The record once the run is over, or as it stands when `wait` is up.

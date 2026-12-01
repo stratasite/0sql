@@ -7,7 +7,6 @@
 //!   <ds>/dataset.json                      a dataset's manifest, written last
 //!   <ds>/v<k>/                             an output: rows.parquet, or a pointer to a
 //!                                          snapshot; manifest, lineage, run, graph
-//!   .runs/<run>.json                       a run's record, in flight or done
 //! ```
 //!
 //! Nothing is changed in place. A file is written beside where it goes
@@ -267,10 +266,6 @@ pub(crate) fn snapshot_dir(source_dir: &Path, n: u32) -> PathBuf {
 
 pub(crate) fn version_dir(dir: &Path, k: u32) -> PathBuf {
     dir.join(format!("v{k}"))
-}
-
-pub(crate) fn run_path(root: &Path, id: &str) -> PathBuf {
-    root.join(RUNS).join(format!("{id}.json"))
 }
 
 /// An output's manifest, and where its rows are.

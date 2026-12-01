@@ -22,11 +22,35 @@ fn reopen(dir: &Path) -> Prep {
     let mut settings = Settings::defaults(dir);
     settings.engine.memory = "256MB".into();
     settings.engine.threads = 1;
-    Prep::open(dir, settings).unwrap()
+    Prep::open(dir, settings, jobs_of(dir)).unwrap()
+}
+
+/// The jobs file a server over `dir` keeps.
+fn jobs_of(dir: &Path) -> std::sync::Arc<zsql_exec::Jobs> {
+    let key = zsql_exec::SecretKey::parse(&"5a".repeat(32)).unwrap();
+    std::sync::Arc::new(zsql_exec::Jobs::open(&dir.join(".cache/jobs.db"), key).unwrap())
 }
 
 fn scope() -> Scope {
     Scope { org: "default".into(), project: "shop".into() }
+}
+
+/// What asking for a run came to, here where nothing else takes it up:
+/// started at once when its dataset is free.
+enum Now {
+    Started(Box<Ticket>),
+    Queued(Box<RunRecord>),
+    Answered(Box<RunRecord>),
+}
+
+fn begin_now(prep: &Prep, scope: &Scope, request: RunRequest, keys: &Keys) -> Result<Now> {
+    match prep.begin(scope, request, keys, Value::Null, None)? {
+        Begun::Queued(r) => match prep.take(&r.job, keys)? {
+            Some(t) => Ok(Now::Started(Box::new(t))),
+            None => Ok(Now::Queued(r)),
+        },
+        Begun::Answered(r) => Ok(Now::Answered(r)),
+    }
 }
 
 fn csv(text: &str) -> Upload<'_> {
@@ -81,12 +105,12 @@ fn run_id() -> String {
 /// starts, the words of the refusal.
 fn run(prep: &Prep, scope: &Scope, ds: &str, g: Graph) -> std::result::Result<RunRecord, String> {
     let request = RunRequest { id: run_id(), dataset: ds.into(), graph: g };
-    match prep.begin(scope, request, &Keys::new(ANN)).map_err(|e| e.to_string())? {
-        Begun::Started(t) => {
+    match begin_now(prep, scope, request, &Keys::new(ANN)).map_err(|e| e.to_string())? {
+        Now::Started(t) => {
             assert!(t.pulls.is_empty(), "a run here pulls nothing: {:?}", t.pulls);
             Ok(prep.execute(*t))
         }
-        Begun::Answered(r) => Ok(*r),
+        Now::Answered(r) | Now::Queued(r) => Ok(*r),
     }
 }
 
@@ -214,12 +238,12 @@ fn the_caps_hold_and_a_failure_leaves_nothing() {
     let (dir, _) = prep();
     let mut settings = Settings::defaults(&dir.0);
     settings.max_rows = 1;
-    let prep = Prep::open(&dir.0, settings).unwrap();
+    let prep = Prep::open(&dir.0, settings, jobs_of(&dir.0)).unwrap();
     let e = prep.create_upload(&scope(), Named::default(), csv(BUDGET)).err().unwrap();
     assert!(e.to_string().contains("more than 1 rows"), "{e}");
     let mut settings = Settings::defaults(&dir.0);
     settings.max_bytes = 10;
-    let prep = Prep::open(&dir.0, settings).unwrap();
+    let prep = Prep::open(&dir.0, settings, jobs_of(&dir.0)).unwrap();
     assert!(prep.create_upload(&scope(), Named::default(), csv(BUDGET)).err().unwrap().to_string().contains("bytes"));
     let sources = dir.0.join("default/shop").join(DIR).join(store::SOURCES);
     assert_eq!(std::fs::read_dir(&sources).map(|r| r.count()).unwrap_or(0), 0);
@@ -556,7 +580,7 @@ fn a_sql_step_is_a_black_box_over_input_alone() {
     // A column it reads, gone upstream, refuses the run, naming it and what follows.
     prep.add_upload(&ann, &src, csv("region,store,amount\nNY,a,1\n")).unwrap();
     let request = RunRequest { id: run_id(), dataset: d.id.clone(), graph: steps_graph(&src, steps) };
-    let Err(Error::Problems(problems)) = prep.begin(&ann, request, &Keys::new(ANN)) else { panic!("refused") };
+    let Err(Error::Problems(problems)) = begin_now(&prep, &ann, request, &Keys::new(ANN)) else { panic!("refused") };
     let said: Vec<String> = problems.iter().map(Problem::said).collect();
     assert_eq!(
         said,
@@ -700,7 +724,7 @@ fn a_column_gone_upstream_fails_the_run_naming_it_with_what_it_likely_became() {
     // `region` is gone; `Area` is new and has its values.
     prep.add_upload(&ann, &src, csv("Area,amount,regoin\nNY,1,x\nCA,2,y\n")).unwrap();
     let request = RunRequest { id: run_id(), dataset: d.id.clone(), graph: steps_graph(&src, steps.clone()) };
-    let Err(Error::Problems(problems)) = prep.begin(&ann, request, &Keys::new(ANN)) else { panic!("refused") };
+    let Err(Error::Problems(problems)) = begin_now(&prep, &ann, request, &Keys::new(ANN)) else { panic!("refused") };
     let p = &problems[0];
     assert_eq!((p.node.as_deref(), p.code, p.column.as_deref()), (Some("shape"), graph::Code::MissingColumn, Some("region")));
     let s: Vec<&str> = p.suggestions.iter().map(|s| s.column.as_str()).collect();
@@ -963,7 +987,7 @@ fn an_output_check_that_holds_keeps_nothing_and_one_that_warns_lets_it_through()
     assert_eq!(columns_of(&prep, &ann, &d.id)[0].role, Role::Dimension, "the output gives the roles");
     prep.add_upload(&ann, &src, csv("store,amount\n1,10\n1,5\n,3\n")).unwrap();
     let r = run(&prep, &ann, &d.id, out(json!({}))).unwrap();
-    assert_eq!(r.state, RunState::Held);
+    assert_eq!((r.state, r.reason.as_deref()), (RunState::Failed, Some("held")));
     assert_eq!(r.summary, "Held: store unique, store never empty failed; version 1 is still live.");
     assert_eq!(r.nodes[1].checks.iter().map(|c| c.failing).collect::<Vec<_>>(), [1, 1]);
     assert_eq!(prep.get(&ann, &d.id).unwrap().live, Some(1));
@@ -1022,7 +1046,7 @@ fn planned(prep: &Prep, scope: &Scope, g: &Graph, context: &str) -> Keys {
 fn run_pulling(prep: &Prep, scope: &Scope, ds: &str, g: Graph, context: &str, rows: &[&str]) -> (Vec<String>, RunRecord) {
     let keys = planned(prep, scope, &g, context);
     let request = RunRequest { id: run_id(), dataset: ds.into(), graph: g };
-    let Begun::Started(mut t) = prep.begin(scope, request, &keys).unwrap() else { panic!("a new run id") };
+    let Now::Started(mut t) = begin_now(prep, scope, request, &keys).unwrap() else { panic!("a new run id") };
     let pulled: Vec<String> = t.pulls.iter().map(|p| p.source.clone()).collect();
     for p in pulled.clone() {
         prep.pulled_for(&mut t, &p, arrived(rows, &vec![100; rows.len()], context)).unwrap();
@@ -1069,20 +1093,21 @@ fn a_query_source_is_pulled_by_a_run_as_its_context_and_read_only_as_it() {
     assert_eq!(run_pulling(&prep, &ann, &d.id, g(json!("pull")), "ann", &["NY"]).0.len(), 1);
     assert!(run_pulling(&prep, &ann, &d.id, g(json!({ "max_age": 3600 })), "ann", &[]).0.is_empty());
     // A snapshot named that another context took is refused.
-    let e = prep
-        .begin(
-            &ann,
-            RunRequest { id: run_id(), dataset: d.id.clone(), graph: g(json!({ "snapshot": 2 })) },
-            &planned(&prep, &ann, &g(json!("latest")), "ann"),
-        )
-        .err()
-        .unwrap();
+    let e = begin_now(
+        &prep,
+        &ann,
+        RunRequest { id: run_id(), dataset: d.id.clone(), graph: g(json!({ "snapshot": 2 })) },
+        &planned(&prep, &ann, &g(json!("latest")), "ann"),
+    )
+    .err()
+    .unwrap();
     assert!(e.to_string().contains("snapshot 2 of revenue was taken by another statement"), "{e}");
     // A spec that does not plan is refused before anything is pulled.
     let unplanned = Keys::new("ann").with(s.id.clone(), Err("no field revenue".into()));
     let e = prep.check(&ann, &g(json!("latest")), &unplanned).unwrap();
     assert!(!e.ok && e.said.contains("does not plan: no field revenue"), "{}", e.said);
-    let e = prep.begin(&ann, RunRequest { id: run_id(), dataset: d.id.clone(), graph: g(json!("latest")) }, &unplanned).err().unwrap();
+    let e =
+        begin_now(&prep, &ann, RunRequest { id: run_id(), dataset: d.id.clone(), graph: g(json!("latest")) }, &unplanned).err().unwrap();
     assert!(matches!(&e, Error::Problems(p) if p[0].code == crate::graph::Code::Plan), "{e}");
     // A query source takes no file.
     assert!(prep.add_upload(&ann, &s.id, csv(BUDGET)).err().unwrap().to_string().contains("pulled by a run"));
@@ -1120,7 +1145,8 @@ fn two_runs_pulling_one_source_at_once_both_keep_what_they_pulled() {
     let tickets: Vec<Ticket> = (0..2)
         .map(|_| {
             let d = prep.create_dataset(&ann, Named::default(), None).unwrap();
-            let Begun::Started(t) = prep.begin(&ann, RunRequest { id: run_id(), dataset: d.id, graph: g.clone() }, &keys).unwrap() else {
+            let Now::Started(t) = begin_now(&prep, &ann, RunRequest { id: run_id(), dataset: d.id, graph: g.clone() }, &keys).unwrap()
+            else {
                 panic!()
             };
             *t
@@ -1157,7 +1183,8 @@ fn a_source_a_run_reads_is_not_deleted_or_pruned_under_it() {
         { "id": "in", "kind": "source", "source": s.id, "read": { "snapshot": 1 } },
         { "id": "out", "kind": "output", "input": "in" },
     ]));
-    let Begun::Started(t) = prep.begin(&ann, RunRequest { id: run_id(), dataset: d.id.clone(), graph: g }, &Keys::new(ANN)).unwrap() else {
+    let Now::Started(t) = begin_now(&prep, &ann, RunRequest { id: run_id(), dataset: d.id.clone(), graph: g }, &Keys::new(ANN)).unwrap()
+    else {
         panic!()
     };
     // Its delete waits for the run.
@@ -1185,13 +1212,13 @@ fn a_run_id_sent_twice_at_once_is_begun_once() {
     for k in 0..10 {
         let id = format!("twice-{k}");
         let gate = std::sync::Barrier::new(2);
-        let begun: Vec<Begun> = std::thread::scope(|scope| {
+        let begun: Vec<Now> = std::thread::scope(|scope| {
             let jobs: Vec<_> = (0..2)
                 .map(|_| {
                     let (prep, ann, gate, g, id, ds) = (&prep, &ann, &gate, g.clone(), id.clone(), d.id.clone());
                     scope.spawn(move || {
                         gate.wait();
-                        prep.begin(ann, RunRequest { id, dataset: ds, graph: g }, &Keys::new(ANN)).unwrap()
+                        begin_now(prep, ann, RunRequest { id, dataset: ds, graph: g }, &Keys::new(ANN)).unwrap()
                     })
                 })
                 .collect();
@@ -1200,11 +1227,11 @@ fn a_run_id_sent_twice_at_once_is_begun_once() {
         let mut started = 0;
         for b in begun {
             match b {
-                Begun::Started(t) => {
+                Now::Started(t) => {
                     started += 1;
                     assert_eq!(prep.execute(*t).state, RunState::Succeeded);
                 }
-                Begun::Answered(r) => assert_eq!(r.id, id),
+                Now::Answered(r) | Now::Queued(r) => assert_eq!(r.id, id),
             }
         }
         assert_eq!(started, 1, "one of the two begins it, the other is answered");
@@ -1259,19 +1286,25 @@ fn a_run_id_answers_its_first_request_and_a_dataset_takes_one_run_at_a_time() {
     let ann = scope();
     let (s, d) = upload(&prep, &ann, SALES);
     let g = steps_graph(&s.id, json!([]));
-    let ask = |id: &str, g: Graph| prep.begin(&ann, RunRequest { id: id.into(), dataset: d.id.clone(), graph: g }, &Keys::new(ANN));
-    let Begun::Started(t) = ask("r1", g.clone()).unwrap() else { panic!() };
-    assert!(matches!(ask("r2", g.clone()), Err(Error::Conflict(m)) if m.contains("being made by run r1")));
-    let Begun::Answered(running) = ask("r1", g.clone()).unwrap() else { panic!("a retry") };
+    let ask = |id: &str, g: Graph| begin_now(&prep, &ann, RunRequest { id: id.into(), dataset: d.id.clone(), graph: g }, &Keys::new(ANN));
+    let Now::Started(t) = ask("r1", g.clone()).unwrap() else { panic!() };
+    // Another run of the dataset waits its turn.
+    let Now::Queued(second) = ask("r2", g.clone()).unwrap() else { panic!("one run of a dataset at a time") };
+    assert_eq!(second.state, RunState::Queued);
+    assert!(prep.take(&second.job, &Keys::new(ANN)).unwrap().is_none(), "not while r1 runs");
+    let Now::Answered(running) = ask("r1", g.clone()).unwrap() else { panic!("a retry") };
     assert_eq!(running.state, RunState::Running);
     let done = prep.execute(*t);
-    let Begun::Answered(again) = ask("r1", g.clone()).unwrap() else { panic!() };
+    let t2 = prep.take(&second.job, &Keys::new(ANN)).unwrap().expect("its turn");
+    assert_eq!(prep.execute(t2).state, RunState::Succeeded);
+    let Now::Answered(again) = ask("r1", g.clone()).unwrap() else { panic!() };
     assert_eq!((again.state, again.version), (RunState::Succeeded, done.version));
     assert_eq!(prep.run(&ann, "r1").unwrap().version, Some(2));
+    assert_eq!(prep.run(&ann, "r2").unwrap().version, Some(3));
     let other = steps_graph(&s.id, json!([{ "op": "sort", "by": [{ "column": "amount" }] }]));
     assert!(matches!(ask("r1", other), Err(Error::Conflict(m)) if m.contains("a new run takes a new id")));
     assert!(matches!(ask("../r", g), Err(Error::Invalid(_))));
-    assert_eq!(prep.get(&ann, &d.id).unwrap().last_run.unwrap().id, "r1");
+    assert_eq!(prep.get(&ann, &d.id).unwrap().last_run.unwrap().id, "r2", "the last to run");
 }
 
 #[test]
@@ -1619,66 +1652,101 @@ mod recovery_tests {
     use super::*;
     use crate::recovery::{Cause, JobKind};
 
+    /// A run the server died with is queued again at the next start
+    /// and resumes: what its first attempt pulled is not pulled again. A
+    /// second death with it running ends it as lost; sent again, it
+    /// resumes once more.
     #[test]
-    fn a_run_found_running_at_start_is_interrupted_and_never_run_again() {
+    fn a_run_found_running_at_start_resumes_once_and_no_more() {
         let (dir, prep) = prep();
         let ann = scope();
-        let (s, d) = upload(&prep, &ann, BUDGET);
-        let Begun::Started(_t) = prep
-            .begin(&ann, RunRequest { id: "crashed".into(), dataset: d.id.clone(), graph: steps_graph(&s.id, json!([])) }, &Keys::new(ANN))
-            .unwrap()
+        let query = Query { branch: "main".into(), spec: Some(json!({ "fields": ["region", "revenue"] })), expr: None };
+        let src = prep.create_query(&ann, Named::default(), query).unwrap();
+        let d = prep.create_dataset(&ann, Named::default(), None).unwrap();
+        let pulling =
+            graph(json!([{ "id": "rev", "kind": "source", "source": src.id }, { "id": "out", "kind": "output", "input": "rev" }]));
+        let keys = planned(&prep, &ann, &pulling, "ann");
+        let Now::Started(mut t) =
+            begin_now(&prep, &ann, RunRequest { id: "crashed".into(), dataset: d.id.clone(), graph: pulling.clone() }, &keys).unwrap()
         else {
             panic!()
         };
-        // The process dies with it running.
+        assert_eq!(t.pulls.len(), 1);
+        let job = t.job.clone();
+        prep.pulled_for(&mut t, &src.id, arrived(&["NY", "LA"], &[100, 200], "ann")).unwrap();
+        // The process dies after the pull, before the graph ran.
+        drop(t);
         drop(prep);
         let prep = reopen(&dir.0);
         let r = prep.run(&ann, "crashed").unwrap();
-        assert_eq!(r.state, RunState::Interrupted);
-        let i = r.interrupted.unwrap();
-        assert_eq!((i.job, i.cause), (JobKind::Run, Cause::Crash));
-        assert!(
-            i.reason.contains("may be what stopped the server, so it was not run again") && i.reason.contains("Send it again"),
-            "{}",
-            i.reason
-        );
-        let got = prep.get(&ann, &d.id).unwrap();
-        assert_eq!((got.live, got.last_run.map(|l| l.state)), (Some(1), Some(RunState::Interrupted)), "it keeps the output it had");
-        assert!(got.interrupted.is_some());
-        // The next run the application sends ends it.
-        ran(&prep, &ann, &d.id, steps_graph(&s.id, json!([])));
-        assert!(prep.get(&ann, &d.id).unwrap().interrupted.is_none());
-        // So does the same id: it answers what it came to.
-        let Begun::Answered(again) = prep
-            .begin(&ann, RunRequest { id: "crashed".into(), dataset: d.id.clone(), graph: steps_graph(&s.id, json!([])) }, &Keys::new(ANN))
-            .unwrap()
+        assert_eq!((r.state, r.attempts), (RunState::Queued, 1), "{}", r.summary);
+        let t = prep.take(&job, &keys).unwrap().expect("its turn");
+        assert_eq!((t.attempt, t.pulls.len()), (2, 0), "what was pulled is not pulled again");
+        let done = prep.execute(t);
+        assert_eq!(done.state, RunState::Succeeded, "{}", done.summary);
+        assert_eq!(rows_of(&prep, &ann, &d.id).len(), 2, "from the first attempt's pull");
+
+        let (s, d) = upload(&prep, &ann, BUDGET);
+        let g = steps_graph(&s.id, json!([{ "op": "sort", "by": [{ "column": "amount" }] }]));
+        // A second run dies twice: queued once, then lost.
+        let Now::Started(t) =
+            begin_now(&prep, &ann, RunRequest { id: "twice".into(), dataset: d.id.clone(), graph: g.clone() }, &Keys::new(ANN)).unwrap()
         else {
             panic!()
         };
-        assert_eq!(again.state, RunState::Interrupted);
+        let job = t.job.clone();
+        drop((t, prep));
+        let prep = reopen(&dir.0);
+        let t = prep.take(&job, &Keys::new(ANN)).unwrap().expect("queued again");
+        drop((t, prep));
+        let prep = reopen(&dir.0);
+        let r = prep.run(&ann, "twice").unwrap();
+        assert_eq!((r.state, r.reason.as_deref()), (RunState::Failed, Some("node_lost")), "{}", r.summary);
+        let got = prep.get(&ann, &d.id).unwrap();
+        assert_eq!(got.last_run.map(|l| l.state), Some(RunState::Failed));
+        // The same id sent again resumes it: a failure is not the end.
+        let Now::Started(t) =
+            begin_now(&prep, &ann, RunRequest { id: "twice".into(), dataset: d.id.clone(), graph: g }, &Keys::new(ANN)).unwrap()
+        else {
+            panic!("sent again, it is queued and taken up")
+        };
+        assert_eq!(t.attempt, 1, "a resend counts its attempts afresh");
+        assert_eq!(prep.execute(*t).state, RunState::Succeeded);
     }
 
+    /// A stop that cuts a run short leaves it queued, to resume at the
+    /// next start; nothing new starts once the server is stopping.
     #[test]
-    fn a_stop_suspends_what_runs_past_its_grace_and_the_next_start_says_so() {
+    fn a_stop_leaves_what_runs_past_its_grace_queued_to_resume() {
         let (dir, prep) = prep();
         let ann = scope();
         let (s, d) = upload(&prep, &ann, BUDGET);
         let slow = json!([{ "op": "sql", "query": "SELECT region, month, amount FROM input, range(100000000000) a, range(1000) b" }]);
-        let Begun::Started(t) = prep
-            .begin(&ann, RunRequest { id: "slow".into(), dataset: d.id.clone(), graph: steps_graph(&s.id, slow) }, &Keys::new(ANN))
-            .unwrap()
-        else {
+        let Now::Started(t) = begin_now(
+            &prep,
+            &ann,
+            RunRequest { id: "slow".into(), dataset: d.id.clone(), graph: steps_graph(&s.id, slow) },
+            &Keys::new(ANN),
+        )
+        .unwrap() else {
             panic!()
         };
         let started = std::time::Instant::now();
+        let job_id = t.job.clone();
         std::thread::scope(|scope| {
             let job = scope.spawn(|| prep.execute(*t));
-            std::thread::sleep(std::time::Duration::from_millis(800));
+            // Its first node finished, its slow one running.
+            while !prep.jobs().steps(&job_id).unwrap().iter().any(|(s, _)| s == "node:in") {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20), "the first node never finished");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
             prep.stop(std::time::Duration::from_millis(200));
-            assert_eq!(job.join().unwrap().state, RunState::Suspended);
+            assert_eq!(job.join().unwrap().state, RunState::Queued);
         });
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
-        let e = prep.begin(
+        let e = begin_now(
+            &prep,
             &ann,
             RunRequest { id: "late".into(), dataset: d.id.clone(), graph: steps_graph(&s.id, json!([])) },
             &Keys::new(ANN),
@@ -1687,9 +1755,40 @@ mod recovery_tests {
         assert!(matches!(prep.add_upload(&ann, &s.id, csv(BUDGET)), Err(Error::Stopping(_))));
         drop(prep);
         let prep = reopen(&dir.0);
-        let i = prep.run(&ann, "slow").unwrap().interrupted.unwrap();
-        assert_eq!((i.job, i.cause), (JobKind::Run, Cause::Stop));
-        assert!(i.reason.contains("stopped while this run ran, and nothing is resumed"), "{}", i.reason);
+        let r = prep.run(&ann, "slow").unwrap();
+        assert_eq!(r.state, RunState::Queued, "{}", r.summary);
+        // Taken up again, it resumes past the node its first attempt
+        // finished, whose table is in the session it kept.
+        let t = prep.take(&r.job, &Keys::new(ANN)).unwrap().expect("its turn");
+        assert_eq!(t.resumed(), ["in"], "{}", prep.run(&ann, "slow").unwrap().summary);
+        prep.jobs().cancel(&t.job).unwrap();
+        assert_eq!(prep.execute(t).state, RunState::Cancelled);
+    }
+
+    /// A cancel stops a run before its next node, and a queued one before
+    /// it starts.
+    #[test]
+    fn a_cancel_stops_a_run_between_its_nodes() {
+        let (_dir, prep) = prep();
+        let ann = scope();
+        let (s, d) = upload(&prep, &ann, BUDGET);
+        let g = steps_graph(&s.id, json!([{ "op": "sort", "by": [{ "column": "amount" }] }]));
+        let Now::Started(t) =
+            begin_now(&prep, &ann, RunRequest { id: "c".into(), dataset: d.id.clone(), graph: g.clone() }, &Keys::new(ANN)).unwrap()
+        else {
+            panic!()
+        };
+        let Now::Queued(waiting) =
+            begin_now(&prep, &ann, RunRequest { id: "w".into(), dataset: d.id.clone(), graph: g }, &Keys::new(ANN)).unwrap()
+        else {
+            panic!()
+        };
+        prep.jobs().cancel(&t.job).unwrap();
+        prep.jobs().cancel(&waiting.job).unwrap();
+        let r = prep.execute(*t);
+        assert_eq!((r.state, r.reason.as_deref()), (RunState::Cancelled, Some("cancelled")), "{}", r.summary);
+        assert_eq!(prep.run(&ann, "w").unwrap().state, RunState::Cancelled);
+        assert_eq!(prep.get(&ann, &d.id).unwrap().live, Some(1), "nothing new was kept");
     }
 
     #[test]
@@ -1701,7 +1800,8 @@ mod recovery_tests {
         let d = prep.create_dataset(&ann, Named::default(), None).unwrap();
         let g = graph(json!([{ "id": "rev", "kind": "source", "source": s.id }, { "id": "out", "kind": "output", "input": "rev" }]));
         let keys = planned(&prep, &ann, &g, "ann");
-        let Begun::Started(mut t) = prep.begin(&ann, RunRequest { id: "graced".into(), dataset: d.id.clone(), graph: g }, &keys).unwrap()
+        let Now::Started(mut t) =
+            begin_now(&prep, &ann, RunRequest { id: "graced".into(), dataset: d.id.clone(), graph: g }, &keys).unwrap()
         else {
             panic!()
         };
@@ -1725,7 +1825,8 @@ mod recovery_tests {
         let d = prep.create_dataset(&ann, Named::default(), None).unwrap();
         let g = graph(json!([{ "id": "rev", "kind": "source", "source": s.id }, { "id": "out", "kind": "output", "input": "rev" }]));
         let keys = planned(&prep, &ann, &g, "ann");
-        let Begun::Started(t) = prep.begin(&ann, RunRequest { id: "bad".into(), dataset: d.id.clone(), graph: g }, &keys).unwrap() else {
+        let Now::Started(t) = begin_now(&prep, &ann, RunRequest { id: "bad".into(), dataset: d.id.clone(), graph: g }, &keys).unwrap()
+        else {
             panic!()
         };
         std::thread::scope(|scope| {
@@ -1737,7 +1838,7 @@ mod recovery_tests {
         drop(prep);
         let prep = reopen(&dir.0);
         let r = prep.run(&ann, "bad").unwrap();
-        assert_eq!((r.state, r.interrupted), (RunState::Failed, None));
+        assert_eq!((r.state, r.reason.as_deref()), (RunState::Failed, Some("source_error")));
     }
 
     #[test]

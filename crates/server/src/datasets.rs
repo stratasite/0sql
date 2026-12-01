@@ -545,27 +545,114 @@ pub(crate) async fn run(
     let begun = {
         let (prep, scope) = (prep.clone(), scope.clone());
         let request = zsql_prep::RunRequest { id: id.clone(), dataset, graph: body.graph };
-        blocking(move || Ok(prep.begin(&scope, request, &keys))).await?
+        // What a worker takes the run up with, after a restart too: the
+        // context, and the connection sealed while its job lives.
+        let carried = json!({ "context": body.context });
+        let secret = (!body.connection.is_empty()).then(|| serde_json::to_vec(&body.connection).unwrap_or_default());
+        blocking(move || Ok(prep.begin(&scope, request, &keys, carried, secret))).await?
     };
-    let ticket = match begun {
+    match begun {
         Ok(zsql_prep::Begun::Answered(r)) => return Ok(answered(&r)),
-        Ok(zsql_prep::Begun::Started(t)) => t,
+        Ok(zsql_prep::Begun::Queued(_)) => {}
         Err(e) => return Ok(refusal(e)),
-    };
-    let (context, connection) = (body.context, body.connection);
-    let work = {
-        let (app, prep) = (app.clone(), prep.clone());
-        tokio::spawn(async move { carry_out(app, prep, *ticket, context, connection).await })
-    };
+    }
     // Answered when it is over, or as it stands when the wait is up; it
     // goes on either way, and GET /runs/{id} says how it ended.
-    let _ = tokio::time::timeout(wait, work).await;
-    let r = blocking(move || Ok(prep.run(&scope, &id)?)).await?;
-    Ok(answered(&r))
+    let until = std::time::Instant::now() + wait;
+    loop {
+        let (prep, scope, asked) = (prep.clone(), scope.clone(), id.clone());
+        let r = blocking(move || Ok(prep.run(&scope, &asked)?)).await?;
+        if r.state.is_final() || std::time::Instant::now() >= until {
+            return Ok(answered(&r));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
-/// A started run, carried to its end: each pull run fresh under the
-/// run's context and kept as a snapshot, then the graph.
+/// How many prep runs a server carries out at once.
+const PREP_AT_ONCE: usize = 4;
+
+/// Starts the worker that takes queued prep runs up in their turn, one
+/// run of a dataset at a time: what the run route queues, and what a
+/// restart left queued. It stops when data prep does.
+pub(crate) fn start_worker(app: &Shared) {
+    let (Some(prep), Ok(handle)) = (app.prep.clone(), tokio::runtime::Handle::try_current()) else { return };
+    let app = Arc::downgrade(app);
+    handle.spawn(async move {
+        let seats = Arc::new(tokio::sync::Semaphore::new(PREP_AT_ONCE));
+        loop {
+            if prep.is_stopping() {
+                return;
+            }
+            let Ok(seat) = seats.clone().acquire_owned().await else { return };
+            let Some(app) = app.upgrade() else { return };
+            let jobs = app.runs.jobs().clone();
+            let claimed = tokio::task::spawn_blocking(move || jobs.claim(&["prep"], "prep", true)).await;
+            match claimed {
+                Ok(Ok(Some((job, attempt)))) => {
+                    let prep = prep.clone();
+                    tokio::spawn(async move {
+                        take_up(app, prep, job, attempt).await;
+                        drop(seat);
+                    });
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("queued prep runs could not be read: {e}");
+                    drop((seat, app));
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                _ => {
+                    drop((seat, app));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    });
+}
+
+/// A claimed prep run, taken up: what it was asked as, what its query
+/// sources plan to now, then carried to its end.
+async fn take_up(app: Shared, prep: Arc<Prep>, job: String, attempt: u32) {
+    let fail = |prep: Arc<Prep>, job: String, why: String| async move {
+        tracing::warn!("prep job {job} could not be taken up: {why}");
+        let jobs = prep.jobs();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = jobs.end(&job, attempt, zsql_exec::Status::Failed, Some(zsql_exec::reason::NODE_LOST), Some(&why));
+        })
+        .await;
+    };
+    let asked = {
+        let (prep, job) = (prep.clone(), job.clone());
+        tokio::task::spawn_blocking(move || prep.asked(&job)).await
+    };
+    let (scope, asked) = match asked {
+        Ok(Ok(Some(found))) => found,
+        Ok(Ok(None)) => return,
+        Ok(Err(e)) => return fail(prep, job, e.to_string()).await,
+        Err(e) => return fail(prep, job, e.to_string()).await,
+    };
+    let context: Option<SecurityContext> = serde_json::from_value(asked.carried["context"].clone()).ok().flatten();
+    let connection: Map<String, Value> = match app.runs.jobs().secret(&job) {
+        Ok(Some(Ok(bytes))) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(Some(Err(why))) => return fail(prep, job, why).await,
+        Ok(None) => Map::new(),
+        Err(e) => return fail(prep, job, e.to_string()).await,
+    };
+    let keys = match keys(&app, &prep, &scope, &asked.graph, &context).await {
+        Ok(keys) => keys,
+        Err(e) => return fail(prep, job, e.2).await,
+    };
+    let started = {
+        let (prep, scope, job) = (prep.clone(), scope.clone(), job.clone());
+        tokio::task::spawn_blocking(move || prep.start(&scope, &job, attempt, &keys)).await
+    };
+    // A start that failed has ended the run, and says why in its record.
+    let Ok(Ok(ticket)) = started else { return };
+    carry_out(app, prep, ticket, context, connection).await;
+}
+
+/// A started run, carried to its end: each pull not already made run
+/// fresh under the run's context and kept as a snapshot, then the graph.
 async fn carry_out(
     app: Shared,
     prep: Arc<Prep>,
@@ -575,7 +662,12 @@ async fn carry_out(
 ) {
     let pulls = ticket.pulls.clone();
     for p in pulls {
-        match pull(&app, &ticket.scope, &p, context.clone(), connection.clone(), PULL_LIMIT, true).await {
+        if prep.cancel_asked(&ticket) {
+            let _ = tokio::task::spawn_blocking(move || prep.fail(ticket, "cancelled")).await;
+            return;
+        }
+        let parent = crate::exec::Parent { job: ticket.job.clone(), left: prep.left_of(&ticket) };
+        match pull(&app, &ticket.scope, &p, context.clone(), connection.clone(), PULL_LIMIT, true, Some(parent)).await {
             Ok(arrived) => {
                 let source = p.source.clone();
                 let kept = {
@@ -619,6 +711,7 @@ async fn carry_out(
 /// its rows as a snapshot takes them. `fresh` for a run's pull; a
 /// preview's joins a run already going or answered, so sending it again
 /// is answered when the warehouse is done.
+#[allow(clippy::too_many_arguments)]
 async fn pull(
     app: &Shared,
     scope: &Scope,
@@ -627,12 +720,13 @@ async fn pull(
     connection: Map<String, Value>,
     wait: Duration,
     fresh: bool,
+    parent: Option<crate::exec::Parent>,
 ) -> Result<Arrived, ApiError> {
     crate::names::check_branch(&p.query.branch)?;
     let (record, _, _) = {
         let (app, org, uid, q) = (app.clone(), scope.org.clone(), scope.project.clone(), p.query.clone());
         blocking(move || {
-            crate::exec::submit_spec(&app, (&org, &uid, &q.branch), (q.spec, q.expr), context, connection, Some(0.0), (fresh, None))
+            crate::exec::submit_spec(&app, (&org, &uid, &q.branch), (q.spec, q.expr), context, connection, Some(0.0), (fresh, None), parent)
         })
         .await?
     };
@@ -746,7 +840,7 @@ pub(crate) async fn preview(
     // keeps nothing.
     let mut pulled = Vec::new();
     for p in &pulls {
-        let arrived = match pull(&app, &scope, p, body.context.clone(), body.connection.clone(), wait, false).await {
+        let arrived = match pull(&app, &scope, p, body.context.clone(), body.connection.clone(), wait, false, None).await {
             Ok(a) => a,
             Err(e) if e.0 == StatusCode::ACCEPTED => {
                 return Ok((StatusCode::ACCEPTED, Json(json!({ "status": "pulling", "source": p.source, "message": e.2 }))).into_response())
@@ -923,6 +1017,7 @@ pub(crate) async fn blend(
                 connection,
                 wait,
                 (fresh, ttl),
+                None,
             )
         })
         .await?

@@ -149,6 +149,10 @@ impl ServeArgs {
             if let Some(v) = var("ZSQL_PREP_THREADS") {
                 d.engine.threads = number(&v, "ZSQL_PREP_THREADS")?;
             }
+            // How long a data prep run may take, time queued included.
+            if let Some(v) = var("ZSQL_PREP_TIMEOUT") {
+                d.run_timeout = span(&v, "ZSQL_PREP_TIMEOUT")?;
+            }
         }
         let tools = var("ZSQL_MCP_TOOLS").map(|v| v.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect());
         cfg.mcp = McpSettings::new(file("ZSQL_MCP_PROMPTS")?.as_deref(), file("ZSQL_MCP_SPEC_SCHEMA")?.as_deref(), tools)

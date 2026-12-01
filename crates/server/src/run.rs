@@ -302,8 +302,9 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
             let dir = config.data_dir.clone();
             // With an object store, each dataset is copied there as it changes.
             let objects = runs.objects().cloned();
+            let jobs = runs.jobs().clone();
             Some(Arc::new(
-                tokio::task::spawn_blocking(move || zsql_prep::Prep::open(&dir, settings).map(|p| p.with_backup(objects))).await??,
+                tokio::task::spawn_blocking(move || zsql_prep::Prep::open(&dir, settings, jobs).map(|p| p.with_backup(objects))).await??,
             ))
         }
         None => {
@@ -327,6 +328,7 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
     // Jobs queued before a restart run once there is a model to open
     // their datasources from.
     app.runs.resolve_with(crate::exec::resolver(&app))?;
+    crate::datasets::start_worker(&app);
     tracing::info!("{n} deployment(s) loaded from {}", app.data_dir.display());
     if !skipped.is_empty() {
         // Said again, together, after the per-branch lines above: the

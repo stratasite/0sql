@@ -87,6 +87,23 @@ const MIGRATIONS: &[&str] = &[
         job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
         sealed BLOB NOT NULL
     );",
+    // 2: data prep runs, and the steps each has done.
+    "CREATE TABLE prep_runs (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+        run_id TEXT NOT NULL,
+        request TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        inputs_hash TEXT,
+        record TEXT NOT NULL
+    );
+    CREATE INDEX prep_runs_run ON prep_runs (run_id);
+    CREATE TABLE prep_steps (
+        job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+        step TEXT NOT NULL,
+        finished_at INTEGER NOT NULL,
+        detail TEXT,
+        PRIMARY KEY (job_id, step)
+    );",
 ];
 
 /// The job types a statement is.
@@ -216,6 +233,46 @@ pub(crate) struct NewJob<'a> {
     pub ttl: Option<zsql_datasource::CacheTtl>,
     pub sealed: Option<Vec<u8>>,
     pub request_id: Option<&'a str>,
+}
+
+/// A data prep run to record as queued.
+pub struct NewPrep<'a> {
+    pub id: &'a str,
+    pub org_uid: &'a str,
+    pub project_uid: &'a str,
+    pub dataset: &'a str,
+    pub run_id: &'a str,
+    /// What was asked, as JSON: what a worker runs it from.
+    pub request: &'a str,
+    pub request_hash: &'a str,
+    /// Its record, as JSON.
+    pub record: &'a str,
+    pub hostname: &'a str,
+    pub deadline_ms: i64,
+    pub sealed: Option<Vec<u8>>,
+}
+
+/// A data prep run as kept: its lifecycle and what only it has.
+#[derive(Debug, Clone)]
+pub struct PrepRow {
+    pub job_id: String,
+    pub org_uid: String,
+    pub project_uid: String,
+    pub run_id: String,
+    pub status: Status,
+    pub reason: Option<String>,
+    pub error: Option<String>,
+    pub attempts: u32,
+    pub queued_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub deadline_at: Option<i64>,
+    pub cancelled_at: Option<i64>,
+    pub dataset: String,
+    pub request: String,
+    pub request_hash: String,
+    pub inputs_hash: Option<String>,
+    pub record: String,
 }
 
 /// One row of `jobs`, for a list: what every kind of job has.
@@ -578,6 +635,16 @@ impl Jobs {
     /// With `any` false, only a job this host took the request for: a
     /// server that cannot open another's jobs leaves them be.
     pub fn claim(&self, types: &[&str], hostname: &str, any: bool) -> Result<Option<(String, u32)>> {
+        self.claim_where(types, hostname, any, None)
+    }
+
+    /// [`claim`](Self::claim), of one job only: its attempt, when it
+    /// could be taken now.
+    pub fn claim_id(&self, id: &str, hostname: &str) -> Result<Option<u32>> {
+        Ok(self.claim_where(&STATEMENTS.iter().copied().chain(["prep"]).collect::<Vec<_>>(), hostname, true, Some(id))?.map(|(_, a)| a))
+    }
+
+    fn claim_where(&self, types: &[&str], hostname: &str, any: bool, only: Option<&str>) -> Result<Option<(String, u32)>> {
         let now = now_ms();
         let types = types.iter().map(|t| format!("'{}'", t.replace('\'', ""))).collect::<Vec<_>>().join(", ");
         self.write(|tx| {
@@ -585,7 +652,7 @@ impl Jobs {
                 .query_row(
                     &format!(
                         "SELECT j.id, j.attempts FROM jobs j WHERE j.status = 'queued' AND j.type IN ({types}) \
-                         AND (j.deadline_at IS NULL OR j.deadline_at > ?1) AND (?2 OR j.hostname = ?3) \
+                         AND (j.deadline_at IS NULL OR j.deadline_at > ?1) AND (?2 OR j.hostname = ?3) AND (?4 IS NULL OR j.id = ?4) \
                          AND (j.type = 'prep' OR j.cap IS NULL OR (SELECT count(*) FROM jobs o WHERE o.status = 'running' \
                               AND o.type <> 'prep' AND o.org_uid = j.org_uid AND o.project_uid = j.project_uid \
                               AND o.datasource_uid = j.datasource_uid) < j.cap) \
@@ -593,7 +660,7 @@ impl Jobs {
                               AND o.org_uid = j.org_uid AND o.project_uid = j.project_uid AND o.dataset = j.dataset)) \
                          ORDER BY j.priority, j.seq LIMIT 1"
                     ),
-                    params![now, any, hostname],
+                    params![now, any, hostname, only],
                     |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32)),
                 )
                 .optional()
@@ -865,6 +932,229 @@ impl Jobs {
                  AND NOT EXISTS (SELECT 1 FROM results r WHERE r.job_id = jobs.id AND r.dirty = 0 AND r.expires_at > ?2 AND jobs.status = 'succeeded') \
                  AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_id = jobs.id AND c.status IN ('queued', 'running'))",
                 params![before, now],
+            )
+            .map_err(db)
+        })
+    }
+
+    // --- data prep runs ---------------------------------------------
+
+    const PREP_COLUMNS: &'static str =
+        "j.id, p.run_id, j.status, j.reason, j.error, j.attempts, j.queued_at, j.started_at, j.finished_at, \
+         j.deadline_at, j.cancelled_at, j.dataset, p.request, p.request_hash, p.inputs_hash, p.record, j.org_uid, j.project_uid";
+
+    fn prep_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PrepRow> {
+        let status: String = row.get(2)?;
+        Ok(PrepRow {
+            job_id: row.get(0)?,
+            org_uid: row.get(16)?,
+            project_uid: row.get(17)?,
+            run_id: row.get(1)?,
+            status: status_of(&status).unwrap_or(Status::Failed),
+            reason: row.get(3)?,
+            error: row.get(4)?,
+            attempts: row.get::<_, i64>(5)? as u32,
+            queued_at: row.get(6)?,
+            started_at: row.get(7)?,
+            finished_at: row.get(8)?,
+            deadline_at: row.get(9)?,
+            cancelled_at: row.get(10)?,
+            dataset: row.get::<_, Option<String>>(11)?.unwrap_or_default(),
+            request: row.get(12)?,
+            request_hash: row.get(13)?,
+            inputs_hash: row.get(14)?,
+            record: row.get(15)?,
+        })
+    }
+
+    /// A prep run by the id its application gave it, in a project.
+    pub fn prep_by_run(&self, org_uid: &str, project_uid: &str, run_id: &str) -> Result<Option<PrepRow>> {
+        self.lock()
+            .query_row(
+                &format!(
+                    "SELECT {} FROM jobs j JOIN prep_runs p ON p.job_id = j.id WHERE j.org_uid = ?1 AND j.project_uid = ?2 AND p.run_id = ?3 \
+                     ORDER BY j.seq DESC LIMIT 1",
+                    Jobs::PREP_COLUMNS
+                ),
+                params![org_uid, project_uid, run_id],
+                Jobs::prep_of,
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    /// A prep run by its job's id.
+    pub fn prep(&self, job_id: &str) -> Result<Option<PrepRow>> {
+        self.lock()
+            .query_row(
+                &format!("SELECT {} FROM jobs j JOIN prep_runs p ON p.job_id = j.id WHERE j.id = ?1", Jobs::PREP_COLUMNS),
+                [job_id],
+                Jobs::prep_of,
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    /// Records a prep run as queued, unless its run id is already taken
+    /// in the project: then that run, whatever it came to.
+    pub fn insert_prep(&self, new: &NewPrep<'_>) -> Result<std::result::Result<(), PrepRow>> {
+        let now = now_ms();
+        self.write(|tx| {
+            let taken = tx
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM jobs j JOIN prep_runs p ON p.job_id = j.id WHERE j.org_uid = ?1 AND j.project_uid = ?2 AND p.run_id = ?3 \
+                         ORDER BY j.seq DESC LIMIT 1",
+                        Jobs::PREP_COLUMNS
+                    ),
+                    params![new.org_uid, new.project_uid, new.run_id],
+                    Jobs::prep_of,
+                )
+                .optional()
+                .map_err(db)?;
+            if let Some(taken) = taken {
+                return Ok(Err(taken));
+            }
+            tx.execute(
+                "INSERT INTO jobs (id, type, status, attempts, priority, org_uid, project_uid, branch, dataset, hostname, queued_at, \
+                 deadline_at, updated_at) VALUES (?1, 'prep', 'queued', 0, 0, ?2, ?3, '', ?4, ?5, ?6, ?7, ?6)",
+                params![new.id, new.org_uid, new.project_uid, new.dataset, new.hostname, now, new.deadline_ms],
+            )
+            .map_err(db)?;
+            tx.execute(
+                "INSERT INTO prep_runs (job_id, run_id, request, request_hash, record) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![new.id, new.run_id, new.request, new.request_hash, new.record],
+            )
+            .map_err(db)?;
+            if let Some(sealed) = &new.sealed {
+                tx.execute("INSERT INTO job_secrets (job_id, sealed) VALUES (?1, ?2)", params![new.id, sealed]).map_err(db)?;
+            }
+            Ok(Ok(()))
+        })
+    }
+
+    /// Keeps a prep run's record as it now stands.
+    pub fn set_prep_record(&self, job_id: &str, record: &str) -> Result<()> {
+        self.lock().execute("UPDATE prep_runs SET record = ?2 WHERE job_id = ?1", params![job_id, record]).map_err(db)?;
+        Ok(())
+    }
+
+    /// Says what a prep run's inputs resolved to, for a resume to compare.
+    pub fn set_inputs_hash(&self, job_id: &str, hash: &str) -> Result<()> {
+        self.lock().execute("UPDATE prep_runs SET inputs_hash = ?2 WHERE job_id = ?1", params![job_id, hash]).map_err(db)?;
+        Ok(())
+    }
+
+    /// A step a prep run has done, with what a resume needs of it.
+    pub fn step_done(&self, job_id: &str, step: &str, detail: &str) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT INTO prep_steps (job_id, step, finished_at, detail) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (job_id, step) DO UPDATE SET finished_at = excluded.finished_at, detail = excluded.detail",
+                params![job_id, step, now_ms(), detail],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// The steps a prep run has done, in the order it did them.
+    pub fn steps(&self, job_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut st =
+            conn.prepare("SELECT step, coalesce(detail, '') FROM prep_steps WHERE job_id = ?1 ORDER BY finished_at, rowid").map_err(db)?;
+        let rows = st.query_map([job_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+    }
+
+    /// Forgets every step a prep run did: it starts over.
+    pub fn clear_steps(&self, job_id: &str) -> Result<()> {
+        self.lock().execute("DELETE FROM prep_steps WHERE job_id = ?1", [job_id]).map_err(db)?;
+        Ok(())
+    }
+
+    /// A worker's last word on a job of any kind, as [`finish`](Self::finish)
+    /// keeps it for a statement: counts only under `attempt`.
+    pub fn end(&self, id: &str, attempt: u32, status: Status, reason: Option<&str>, error: Option<&str>) -> Result<bool> {
+        let now = now_ms();
+        self.write(|tx| {
+            let n = tx
+                .execute(
+                    "UPDATE jobs SET status = ?3, reason = ?4, error = ?5, finished_at = ?6, updated_at = ?6, \
+                     cancelled_at = CASE WHEN ?3 = 'cancelled' THEN COALESCE(cancelled_at, ?6) ELSE cancelled_at END \
+                     WHERE id = ?1 AND status = 'running' AND attempts = ?2",
+                    params![id, attempt, status.as_str(), reason, error, now],
+                )
+                .map_err(db)?;
+            if n == 1 {
+                tx.execute("DELETE FROM job_secrets WHERE job_id = ?1", [id]).map_err(db)?;
+            }
+            Ok(n == 1)
+        })
+    }
+
+    /// A failed or cancelled prep run sent again under its run id: queued
+    /// once more with a deadline of its own and its attempts counted
+    /// afresh, to resume from the steps it had done. Whether it was.
+    pub fn resend(&self, id: &str, deadline_ms: i64, sealed: Option<Vec<u8>>) -> Result<bool> {
+        let now = now_ms();
+        self.write(|tx| {
+            let n = tx
+                .execute(
+                    "UPDATE jobs SET status = 'queued', reason = NULL, error = NULL, attempts = 0, started_at = NULL, finished_at = NULL, \
+                     cancelled_at = NULL, queued_at = ?2, deadline_at = ?3, updated_at = ?2 WHERE id = ?1 AND status IN ('failed', 'cancelled')",
+                    params![id, now, deadline_ms],
+                )
+                .map_err(db)?;
+            if n == 1 {
+                if let Some(sealed) = sealed {
+                    tx.execute("INSERT OR REPLACE INTO job_secrets (job_id, sealed) VALUES (?1, ?2)", params![id, sealed]).map_err(db)?;
+                }
+            }
+            Ok(n == 1)
+        })
+    }
+
+    /// What a start does with the prep runs the last process left
+    /// running: one inside its deadline and its attempts is queued
+    /// again, to resume; any other ends as `failed/node_lost`. Their ids,
+    /// requeued and ended.
+    pub fn recover_prep(&self, why: &str) -> Result<(Vec<String>, Vec<String>)> {
+        let now = now_ms();
+        self.write(|tx| {
+            let running = {
+                let mut st = tx
+                    .prepare("SELECT id, attempts < ?2 AND cancelled_at IS NULL AND (deadline_at IS NULL OR deadline_at > ?1) FROM jobs WHERE status = 'running' AND type = 'prep'")
+                    .map_err(db)?;
+                let rows = st.query_map(params![now, MAX_ATTEMPTS], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).map_err(db)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+            };
+            let (mut requeued, mut ended) = (Vec::new(), Vec::new());
+            for (id, again) in running {
+                if again {
+                    tx.execute("UPDATE jobs SET status = 'queued', started_at = NULL, updated_at = ?2 WHERE id = ?1", params![id, now]).map_err(db)?;
+                    requeued.push(id);
+                } else {
+                    tx.execute(
+                        "UPDATE jobs SET status = CASE WHEN cancelled_at IS NULL THEN 'failed' ELSE 'cancelled' END, \
+                         reason = CASE WHEN cancelled_at IS NULL THEN ?2 ELSE ?3 END, error = CASE WHEN cancelled_at IS NULL THEN ?4 END, \
+                         finished_at = ?5, updated_at = ?5 WHERE id = ?1",
+                        params![id, reason::NODE_LOST, reason::CANCELLED, why, now],
+                    )
+                    .map_err(db)?;
+                    tx.execute("DELETE FROM job_secrets WHERE job_id = ?1", [&id]).map_err(db)?;
+                    ended.push(id);
+                }
+            }
+            Ok((requeued, ended))
+        })
+    }
+
+    /// The prep runs of a dataset, for when it goes.
+    pub fn forget_prep(&self, org_uid: &str, project_uid: &str, dataset: &str) -> Result<usize> {
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM jobs WHERE type = 'prep' AND org_uid = ?1 AND project_uid = ?2 AND dataset = ?3 AND status NOT IN ('queued', 'running')",
+                params![org_uid, project_uid, dataset],
             )
             .map_err(db)
         })

@@ -531,6 +531,7 @@ same thing. The ones an operator sets:
 | `ZSQL_POOL_IDLE_SECS` | how long a connection nothing uses is kept; 60 |
 | `ZSQL_CONCURRENT_RUNS` | how many statements run at once; 100 |
 | `ZSQL_MAX_CONCURRENT_QUERIES` | how many of one datasource's statements run at once when its `max_concurrent_queries` does not say; 40 |
+| `ZSQL_PREP_TIMEOUT` | how long a data prep run may take, its time queued and its pulls included: seconds, or `30m`, `1h`; an hour |
 | `ZSQL_JOB_RETENTION` | how long a job is kept once it has ended, unless its result still answers: seconds, or `30m`, `12h`, `30d`; 30 days |
 | `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | the row limit a run is given when its request has none; unset, which is no limit |

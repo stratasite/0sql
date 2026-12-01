@@ -14,24 +14,22 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
+    /// Waiting its turn: for its dataset's run before it, or a seat.
+    Queued,
     /// Pulling or running now.
     Running,
-    /// A stop cut it short; the next start says it was interrupted.
-    Suspended,
     /// It made an output version.
     Succeeded,
-    /// It made nothing: refused, or something failed.
+    /// It made nothing: refused, held by a check (`reason` `held`), lost
+    /// with the server, or something failed.
     Failed,
-    /// An output check that holds failed: nothing was kept, and the last
-    /// output stays.
-    Held,
-    /// A start found it in flight, and did not run it again.
-    Interrupted,
+    /// Somebody cancelled it.
+    Cancelled,
 }
 
 impl RunState {
     pub fn is_final(self) -> bool {
-        !matches!(self, RunState::Running | RunState::Suspended)
+        !matches!(self, RunState::Queued | RunState::Running)
     }
 }
 
@@ -42,6 +40,17 @@ pub struct RunRecord {
     pub id: String,
     pub dataset: String,
     pub state: RunState,
+    /// Why it ended as it did, as a job's `reason` says it: `held` for a
+    /// check that held, `node_lost`, `timeout`, `cancelled`, ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// How many times a worker has taken it up: 2 for one resumed after
+    /// a restart.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Its job: what `/jobs` lists and cancels it by.
+    #[serde(default)]
+    pub job: String,
     pub started: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
@@ -65,8 +74,6 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interrupted: Option<crate::recovery::Interrupted>,
 }
 
 /// A source or a dataset, by kind and id.

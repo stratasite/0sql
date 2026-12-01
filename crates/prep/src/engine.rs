@@ -91,6 +91,8 @@ pub struct Session {
     preloaded: HashMap<String, Duration>,
     /// The input that failed to load as it opened, and why.
     failed: std::sync::Mutex<Option<(String, Error)>>,
+    /// Kept in a file, for a job that may be taken up again.
+    file: bool,
     _spill: Spill,
 }
 
@@ -136,6 +138,11 @@ impl Engine {
         self.stopping.store(true, Ordering::SeqCst);
     }
 
+    /// Where sessions spill, and where a run's kept session goes.
+    pub fn spill_root(&self) -> &Path {
+        &self.limits.spill
+    }
+
     /// How long a job may run.
     pub fn job_limit(&self) -> Duration {
         self.limits.job
@@ -148,7 +155,7 @@ impl Engine {
     /// A session that stops at `deadline`: one opened for a part of a
     /// job, which has no more time than the job.
     pub fn session_until(&self, deadline: Instant) -> Result<Session> {
-        let mut s = self.open(deadline)?;
+        let mut s = self.open(deadline, None)?;
         s.seal()?;
         Ok(s)
     }
@@ -163,8 +170,38 @@ impl Engine {
     /// meet when it reaches that input ([`Session::take_failed`]), as it
     /// would have met it loading the input itself.
     pub fn session_loading(&self, deadline: Instant, inputs: &[Preload<'_>]) -> Result<Session> {
-        let mut s = self.open(deadline)?;
+        self.loading(self.open(deadline, None)?, inputs)
+    }
+
+    /// A session kept in `file`, not in memory, so what its job made is
+    /// still there if the job is taken up again: a run that resumes
+    /// opens the file its last attempt left. An input already in it is
+    /// not read again; every other table but `keep` is dropped, being
+    /// what a step that did not finish began.
+    pub fn session_in_file(&self, file: &Path, deadline: Instant, inputs: &[Preload<'_>], keep: &[String]) -> Result<Session> {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        let mut s = self.open(deadline, Some(file))?;
+        let tables = s.tables()?;
+        for t in &tables {
+            if !keep.contains(t) && !inputs.iter().any(|i| &i.table == t) {
+                s.conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", ident(t)))?;
+            }
+        }
         for i in inputs {
+            if tables.contains(&i.table) {
+                s.preloaded.insert(i.table.clone(), Duration::ZERO);
+            }
+        }
+        self.loading(s, inputs)
+    }
+
+    fn loading(&self, mut s: Session, inputs: &[Preload<'_>]) -> Result<Session> {
+        for i in inputs {
+            if s.preloaded.contains_key(&i.table) && s.file {
+                continue;
+            }
             if s.preloaded.contains_key(&i.table) {
                 return Err(Error::Internal(format!("the input table {} was given twice", i.table)));
             }
@@ -179,10 +216,22 @@ impl Engine {
             let t0 = Instant::now();
             let defs: Vec<String> = i.columns.iter().map(|(n, t)| format!("{} {}", ident(n), t.sql())).collect();
             let limit = i.limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
+            // In one transaction: a table in a kept file is there whole
+            // or not at all.
             let loaded = s.ran(|| {
-                s.conn.execute_batch(&format!("CREATE TABLE {} ({})", ident(&i.table), defs.join(", ")))?;
-                s.conn.prepare(&format!("INSERT INTO {} SELECT * FROM read_parquet(?, hive_partitioning = false, union_by_name = false, filename = false){limit}", ident(&i.table)))?.execute([path])?;
-                Ok(())
+                s.conn.execute_batch("BEGIN")?;
+                let made = (|| {
+                    s.conn.execute_batch(&format!("CREATE TABLE {} ({})", ident(&i.table), defs.join(", ")))?;
+                    s.conn.prepare(&format!("INSERT INTO {} SELECT * FROM read_parquet(?, hive_partitioning = false, union_by_name = false, filename = false){limit}", ident(&i.table)))?.execute([path])?;
+                    Ok(())
+                })();
+                match made {
+                    Ok(()) => s.conn.execute_batch("COMMIT"),
+                    Err(e) => {
+                        let _ = s.conn.execute_batch("ROLLBACK");
+                        Err(e)
+                    }
+                }
             });
             if let Err(e) = loaded {
                 s.failed = std::sync::Mutex::new(Some((i.table.clone(), e)));
@@ -196,7 +245,7 @@ impl Engine {
 
     /// A session not yet sealed: external access is on. Never handed out
     /// as it is.
-    fn open(&self, deadline: Instant) -> Result<Session> {
+    fn open(&self, deadline: Instant, file: Option<&Path>) -> Result<Session> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = self.limits.spill.join(format!("s{}-{n}-{}", std::process::id(), crate::time::nanos()));
@@ -208,7 +257,10 @@ impl Engine {
             .threads(self.limits.threads.max(1) as i64)?
             .with("temp_directory", spill.0.to_string_lossy())?
             .with("autoinstall_known_extensions", "false")?;
-        let conn = duckdb::Connection::open_in_memory_with_flags(config)?;
+        let conn = match file {
+            Some(file) => duckdb::Connection::open_with_flags(file, config)?,
+            None => duckdb::Connection::open_in_memory_with_flags(config)?,
+        };
         let expired = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let (done, waiting) = std::sync::mpsc::channel::<()>();
         let (handle, flag, stopping) = (conn.interrupt_handle(), expired.clone(), self.stopping.clone());
@@ -236,6 +288,7 @@ impl Engine {
             deadline,
             preloaded: HashMap::new(),
             failed: std::sync::Mutex::new(None),
+            file: file.is_some(),
             _spill: spill,
         })
     }
@@ -285,6 +338,13 @@ impl Session {
 
     /// Whether `table` was read from its file as the session opened, and
     /// how long that took.
+    /// The tables the session holds.
+    pub fn tables(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT table_name FROM duckdb_tables()")?;
+        let names = st.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(names)
+    }
+
     pub fn preloaded(&self, table: &str) -> Option<Duration> {
         self.preloaded.get(table).copied()
     }

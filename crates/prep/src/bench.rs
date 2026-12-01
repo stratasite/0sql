@@ -110,7 +110,9 @@ fn bench() {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/prep-bench");
     let dir = base.join(format!("{}-{}", std::process::id(), time::nanos()));
     std::fs::create_dir_all(&dir).unwrap();
-    let prep = Prep::open(&dir, Settings::defaults(&dir)).unwrap();
+    let key = zsql_exec::SecretKey::parse(&"5a".repeat(32)).unwrap();
+    let jobs = std::sync::Arc::new(zsql_exec::Jobs::open(&dir.join(".cache/jobs.db"), key).unwrap());
+    let prep = Prep::open(&dir, Settings::defaults(&dir), jobs).unwrap();
     let scope = Scope { org: "default".into(), project: "bench".into() };
     let mut out: Vec<Value> = Vec::new();
     let mut times: Vec<(String, u128)> = Vec::new();
@@ -138,8 +140,9 @@ fn bench() {
     for k in 0..2 {
         let t = Instant::now();
         let request = RunRequest { id: format!("bench-{k}"), dataset: d.id.clone(), graph: g.clone() };
-        let r = match prep.begin(&scope, request, &Keys::new("ctx")).unwrap() {
-            Begun::Started(t) => prep.execute(*t),
+        let keys = Keys::new("ctx");
+        let r = match prep.begin(&scope, request, &keys, serde_json::Value::Null, None).unwrap() {
+            Begun::Queued(r) => prep.execute(prep.take(&r.job, &keys).unwrap().unwrap()),
             Begun::Answered(r) => *r,
         };
         timed(&format!("run {}", k + 1), t);

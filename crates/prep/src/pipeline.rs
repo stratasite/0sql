@@ -359,6 +359,18 @@ pub(crate) struct Options {
     pub profile: bool,
 }
 
+/// What a run that may be taken up again is told and tells, node by
+/// node: what an earlier attempt finished, what to look at before each
+/// node (a cancel), and each node as it finishes.
+pub(crate) trait Steps {
+    /// What an earlier attempt recorded of this node, when it finished it.
+    fn done(&self, node: &str) -> Option<NodeRecord>;
+    /// Asked before each node runs; an error stops the run there.
+    fn before(&mut self, node: &str) -> Result<()>;
+    /// Told each node as it finishes.
+    fn after(&mut self, record: &NodeRecord) -> Result<()>;
+}
+
 /// What a run of the compiled nodes came to.
 pub(crate) struct Executed {
     pub records: Vec<NodeRecord>,
@@ -385,7 +397,23 @@ pub(crate) fn execute(
     loaded: &HashMap<usize, Loaded>,
     options: &Options,
 ) -> Result<Executed> {
+    execute_steps(engine, session, graph, planned, loaded, options, None)
+}
+
+/// [`execute`], for a run that may be taken up again: a node an earlier
+/// attempt finished, whose table is still in the session, is not run
+/// again. An output is always run: its checks are what decide.
+pub(crate) fn execute_steps(
+    engine: &Engine,
+    session: &Session,
+    graph: &Graph,
+    planned: &[Planned],
+    loaded: &HashMap<usize, Loaded>,
+    options: &Options,
+    mut steps: Option<&mut dyn Steps>,
+) -> Result<Executed> {
     let mut done = Executed { records: Vec::new(), problems: Vec::new(), held: false, warnings: Vec::new(), last: None };
+    let tables = if steps.is_some() { session.tables()? } else { Vec::new() };
     let mut rows_of: HashMap<String, u64> = HashMap::new();
     // Each table's profile, by its name: a table, once made, is never
     // changed.
@@ -393,6 +421,17 @@ pub(crate) fn execute(
     for p in planned {
         let node = &graph.nodes[p.node];
         let id = node.id();
+        if let Some(steps) = steps.as_deref_mut() {
+            let kept = steps.done(id).filter(|_| !matches!(p.plan, Plan::Output { .. }) && tables.contains(&p.out.name));
+            if let Some(rec) = kept {
+                rows_of.insert(id.to_string(), rec.rows);
+                profiled.insert(p.out.name.clone(), rec.profile.clone());
+                done.records.push(rec);
+                done.last = Some(p.out.clone());
+                continue;
+            }
+            steps.before(id)?;
+        }
         // An input read as the session opened took its time then.
         let read = match &p.plan {
             Plan::Load { table, .. } => session.preloaded(table).unwrap_or_default(),
@@ -449,6 +488,9 @@ pub(crate) fn execute(
         rec.summary = summary(node, &rec, loaded.get(&p.node), options.sample.is_some());
         rec.ms = t0.elapsed().as_millis() as u64;
         rows_of.insert(id.to_string(), rec.rows);
+        if let Some(steps) = steps.as_deref_mut() {
+            steps.after(&rec)?;
+        }
         done.records.push(rec);
         done.last = Some(p.out.clone());
     }
