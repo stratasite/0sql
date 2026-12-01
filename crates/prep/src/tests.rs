@@ -1765,6 +1765,87 @@ mod recovery_tests {
         assert_eq!(prep.execute(t).state, RunState::Cancelled);
     }
 
+    /// A resume whose pulled snapshot has gone since starts over: it
+    /// pulls again rather than read what the snapshot was made into.
+    #[test]
+    fn a_resume_whose_snapshot_is_gone_starts_over() {
+        let (dir, prep) = prep();
+        let ann = scope();
+        let query = Query { branch: "main".into(), spec: Some(json!({ "fields": ["region", "revenue"] })), expr: None };
+        let src = prep.create_query(&ann, Named::default(), query).unwrap();
+        let d = prep.create_dataset(&ann, Named::default(), None).unwrap();
+        let g = graph(json!([{ "id": "rev", "kind": "source", "source": src.id }, { "id": "out", "kind": "output", "input": "rev" }]));
+        let keys = planned(&prep, &ann, &g, "ann");
+        let Now::Started(mut t) = begin_now(&prep, &ann, RunRequest { id: "gone".into(), dataset: d.id.clone(), graph: g }, &keys).unwrap()
+        else {
+            panic!()
+        };
+        let job = t.job.clone();
+        prep.pulled_for(&mut t, &src.id, arrived(&["NY"], &[100], "ann")).unwrap();
+        drop((t, prep));
+        let prep = reopen(&dir.0);
+        let (sdir, _) = prep.find_source(&ann, &src.id).unwrap();
+        std::fs::remove_dir_all(store::snapshot_dir(&sdir, 1)).unwrap();
+        let t = prep.take(&job, &keys).unwrap().expect("its turn");
+        assert_eq!((t.pulls.len(), t.resumed().len()), (1, 0), "it pulls again");
+        assert!(prep.jobs().steps(&job).unwrap().is_empty(), "and forgets what it had done");
+    }
+
+    /// A run a stop cut short in its third node resumes there: the two
+    /// nodes it finished (an edits node among them) are not run again,
+    /// and what it makes is what a run never interrupted makes.
+    #[test]
+    fn a_resumed_run_skips_the_nodes_it_finished_and_makes_the_same_output() {
+        let (dir, prep) = prep();
+        let ann = scope();
+        let (s, d) = upload(&prep, &ann, BUDGET);
+        let slow = "SELECT region, month, amount FROM input WHERE (SELECT sum(i % 7) FROM range(200000000) t(i)) >= 0";
+        let g = graph(json!([
+            { "id": "in", "kind": "source", "source": s.id },
+            { "id": "fix", "kind": "edits", "input": "in", "edits": [{ "id": "e1", "kind": "remap", "column": "region", "from": "EMEA", "to": "Europe" }] },
+            { "id": "shape", "kind": "steps", "input": "fix", "steps": [{ "op": "sql", "query": slow }] },
+            { "id": "out", "kind": "output", "input": "shape" },
+        ]));
+        let Now::Started(t) =
+            begin_now(&prep, &ann, RunRequest { id: "cut".into(), dataset: d.id.clone(), graph: g.clone() }, &Keys::new(ANN)).unwrap()
+        else {
+            panic!()
+        };
+        let job = t.job.clone();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| prep.execute(*t));
+            while !prep.jobs().steps(&job).unwrap().iter().any(|(s, _)| s == "node:fix") {
+                assert!(started.elapsed() < std::time::Duration::from_secs(30), "the edits node never finished");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            prep.stop(std::time::Duration::ZERO);
+            assert_eq!(running.join().unwrap().state, RunState::Queued, "cut short in its slow node");
+        });
+        drop(prep);
+        // Marks on what the first attempt recorded, so a node not run
+        // again is told apart from one run again.
+        let prep = reopen(&dir.0);
+        for (step, detail) in prep.jobs().steps(&job).unwrap() {
+            let mut rec: NodeRecord = serde_json::from_str(&detail).unwrap();
+            rec.summary = format!("from the first attempt: {}", rec.summary);
+            prep.jobs().step_done(&job, &step, &serde_json::to_string(&rec).unwrap()).unwrap();
+        }
+        let t = prep.take(&job, &Keys::new(ANN)).unwrap().expect("its turn");
+        assert_eq!(t.resumed(), ["fix", "in"]);
+        let r = prep.execute(t);
+        assert_eq!(r.state, RunState::Succeeded, "{}", r.summary);
+        let said: Vec<(&str, bool)> = r.nodes.iter().map(|n| (n.id.as_str(), n.summary.starts_with("from the first attempt"))).collect();
+        assert_eq!(said, [("in", true), ("fix", true), ("shape", false), ("out", false)], "{:?}", r.nodes);
+
+        // The same graph never interrupted, into another dataset.
+        let other = prep.create_dataset(&ann, Named::default(), None).unwrap();
+        ran(&prep, &ann, &other.id, g);
+        assert_eq!(rows_of(&prep, &ann, &d.id), rows_of(&prep, &ann, &other.id));
+        assert!(rows_of(&prep, &ann, &d.id).iter().any(|row| row[0] == "Europe"), "the edit holds");
+        assert!(!prep.session_file(&job).exists(), "its session goes with the success");
+    }
+
     /// A cancel stops a run before its next node, and a queued one before
     /// it starts.
     #[test]

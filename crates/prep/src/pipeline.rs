@@ -422,7 +422,8 @@ pub(crate) fn execute_steps(
         let node = &graph.nodes[p.node];
         let id = node.id();
         if let Some(steps) = steps.as_deref_mut() {
-            let kept = steps.done(id).filter(|_| !matches!(p.plan, Plan::Output { .. }) && tables.contains(&p.out.name));
+            let kept =
+                steps.done(id).filter(|_| !matches!(p.plan, Plan::Output { .. }) && tables.contains(&crate::schema::bare(&p.out.name)));
             if let Some(rec) = kept {
                 rows_of.insert(id.to_string(), rec.rows);
                 profiled.insert(p.out.name.clone(), rec.profile.clone());

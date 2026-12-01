@@ -148,9 +148,13 @@ pub(crate) fn sweep(data_dir: &Path) -> usize {
             Err(e) => tracing::warn!("{} was left by a job that did not finish and could not be removed: {e}", p.display()),
         }
     };
-    // Spill directories: no session outlives the process.
+    // Spill directories: no session outlives the process, but for a
+    // run's kept session under `runs/`, which a resume reopens and the
+    // run's own sweep clears.
     for e in entries(&data_dir.join(".cache").join("prep")) {
-        gone(&e);
+        if name(&e) != "runs" {
+            gone(&e);
+        }
     }
     // A blend kept half.
     for (o, p, _) in roots(data_dir) {

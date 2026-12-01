@@ -796,21 +796,20 @@ impl Prep {
             return Err(fail(&mut r, Error::Problems(res.problems)));
         }
         let reads = sha256(&serde_json::to_vec(&(&keys.sources, res.inputs.iter().map(|i| (&i.id, i.number)).collect::<Vec<_>>()))?);
-        let steps = self.jobs.steps(job).map_err(jobs)?;
-        let resumes = row.inputs_hash.as_deref() == Some(reads.as_str()) && !steps.is_empty();
-        if !resumes {
-            self.jobs.clear_steps(job).map_err(jobs)?;
-            let _ = std::fs::remove_file(&session);
-            let _ = std::fs::remove_file(session.with_extension("duckdb.wal"));
-            self.jobs.set_inputs_hash(job, &reads).map_err(jobs)?;
-        }
+        let mut steps = self.jobs.steps(job).map_err(jobs)?;
+        let mut resumes = row.inputs_hash.as_deref() == Some(reads.as_str()) && !steps.is_empty();
         let mut pulled = HashMap::new();
         let mut done = HashMap::new();
         if resumes {
             for (step, detail) in &steps {
                 if let Some(source) = step.strip_prefix("pull:") {
-                    if let Some(took) = detail.parse::<u32>().ok().and_then(|n| self.took_again(scope, source, n)) {
-                        pulled.insert(source.to_string(), took);
+                    match detail.parse::<u32>().ok().and_then(|n| self.took_again(scope, source, n)) {
+                        Some(took) => {
+                            pulled.insert(source.to_string(), took);
+                        }
+                        // A snapshot it read is gone: what was made from
+                        // it is not to be trusted, so it starts over.
+                        None => resumes = false,
                     }
                 } else if let Some(node) = step.strip_prefix("node:") {
                     if let Ok(rec) = serde_json::from_str::<NodeRecord>(detail) {
@@ -818,7 +817,22 @@ impl Prep {
                     }
                 }
             }
-            res = self.resolve(scope, &asked.graph, &order, keys, Mode::Run, &pulled);
+            if resumes {
+                res = self.resolve(scope, &asked.graph, &order, keys, Mode::Run, &pulled);
+                // A source still to pull, with nodes already made, would
+                // be read again under them: it starts over instead.
+                if !res.pulls.is_empty() && !done.is_empty() {
+                    resumes = false;
+                }
+            }
+        }
+        if !resumes {
+            self.forget_steps(job, &session)?;
+            self.jobs.set_inputs_hash(job, &reads).map_err(jobs)?;
+            steps.clear();
+            pulled.clear();
+            done.clear();
+            res = self.resolve(scope, &asked.graph, &order, keys, Mode::Run, &HashMap::new());
         }
         {
             let mut running = lock(&self.running);
@@ -861,6 +875,14 @@ impl Prep {
             pulls: res.pulls,
             pulled,
         })
+    }
+
+    /// Forgets what a run's earlier attempts did: their steps and session.
+    fn forget_steps(&self, job: &str, session: &std::path::Path) -> Result<()> {
+        self.jobs.clear_steps(job).map_err(|e| Error::Internal(format!("jobs: {e}")))?;
+        let _ = std::fs::remove_file(session);
+        let _ = std::fs::remove_file(session.with_extension("duckdb.wal"));
+        Ok(())
     }
 
     /// A pull an earlier attempt made, if its snapshot is still there.
@@ -1065,6 +1087,11 @@ impl Prep {
                 if let Some(r) = self.stopped_or_cancelled(&ticket, &r) {
                     return r;
                 }
+                // A resumed attempt that failed may have failed on what
+                // its last attempt left: the next starts over.
+                if !ticket.done.is_empty() {
+                    let _ = self.forget_steps(&ticket.job, &ticket.session);
+                }
                 r.state = RunState::Failed;
                 match e {
                     Error::Problems(p) => {
@@ -1122,7 +1149,7 @@ impl Prep {
         let pinned_at = time::now();
         let planned = self.compile(graph, &order, &res.loaded, &pinned_at)?.map_err(Error::Problems)?;
         let keep: Vec<String> =
-            planned.iter().filter(|p| ticket.done.contains_key(graph.nodes[p.node].id())).map(|p| p.out.name.clone()).collect();
+            planned.iter().filter(|p| ticket.done.contains_key(graph.nodes[p.node].id())).map(|p| schema::bare(&p.out.name)).collect();
         let session = self.engine.session_in_file(
             &ticket.session,
             std::time::Instant::now() + self.left(ticket),

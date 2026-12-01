@@ -177,20 +177,31 @@ impl Engine {
     /// still there if the job is taken up again: a run that resumes
     /// opens the file its last attempt left. An input already in it is
     /// not read again; every other table but `keep` is dropped, being
-    /// what a step that did not finish began.
+    /// what a step that did not finish began. Every view goes: a view is
+    /// a step's own intermediate, and the step that made one is either
+    /// done, its table kept, or made again. Names are bare, as the
+    /// engine lists them.
     pub fn session_in_file(&self, file: &Path, deadline: Instant, inputs: &[Preload<'_>], keep: &[String]) -> Result<Session> {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         }
         let mut s = self.open(deadline, Some(file))?;
+        let views: Vec<String> = {
+            let mut st = s.conn.prepare("SELECT view_name FROM duckdb_views() WHERE NOT internal")?;
+            let names = st.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            names
+        };
+        for v in &views {
+            s.conn.execute_batch(&format!("DROP VIEW IF EXISTS {}", ident(v)))?;
+        }
         let tables = s.tables()?;
         for t in &tables {
-            if !keep.contains(t) && !inputs.iter().any(|i| &i.table == t) {
+            if !keep.contains(t) && !inputs.iter().any(|i| crate::schema::bare(&i.table) == *t) {
                 s.conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", ident(t)))?;
             }
         }
         for i in inputs {
-            if tables.contains(&i.table) {
+            if tables.contains(&crate::schema::bare(&i.table)) {
                 s.preloaded.insert(i.table.clone(), Duration::ZERO);
             }
         }
