@@ -207,8 +207,8 @@ pub struct Config {
     pub public_url: Option<String>,
     pub admission: AdmissionCounts,
     pub mcp: mcp::Settings,
-    /// How many statements run at once, how many may wait, and the row
-    /// limit a run is given when its request has none.
+    /// How many statements run at once, how long jobs are kept, and the
+    /// row limit a run is given when its request has none.
     pub runs: RunLimits,
     /// What data prep is allowed; `None` turns datasets off.
     pub datasets: Option<zsql_prep::Settings>,
@@ -218,10 +218,15 @@ pub struct Config {
 #[derive(Debug, Clone)]
 pub struct RunLimits {
     pub concurrent: usize,
-    pub queue_max: usize,
-    /// Where the records of runs are kept: a Postgres every node
-    /// shares, or, with `None`, this node's own disk.
-    pub db: Option<zsql_exec::PostgresSettings>,
+    /// How many of one datasource's statements run at once when its
+    /// `max_concurrent_queries` does not say.
+    pub max_concurrent_queries: u32,
+    /// How long a job that has ended is kept, its result permitting.
+    pub retention: Duration,
+    /// The key a request's own credential is sealed with while its job
+    /// waits, as 64 hex digits; with `None`, a key file made in the data
+    /// directory.
+    pub secret_key: Option<String>,
     /// `None` is no limit: a query with no limit of its own returns
     /// every row.
     pub default_sql_limit: Option<u64>,
@@ -242,8 +247,9 @@ impl Default for RunLimits {
     fn default() -> Self {
         RunLimits {
             concurrent: 100,
-            queue_max: 5_000,
-            db: None,
+            max_concurrent_queries: 40,
+            retention: Duration::from_secs(30 * 86_400),
+            secret_key: None,
             default_sql_limit: None,
             object_store: None,
             local_cache_max_percent: 60,
@@ -309,17 +315,18 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
         dialects,
         data_dir: config.data_dir,
         models: RwLock::new(HashMap::new()),
-        admission: Admission::new(&AdmissionCounts {
-            run: 2 * (config.runs.concurrent + config.runs.queue_max),
-            ..config.admission.clone()
-        }),
+        admission: Admission::new(&AdmissionCounts { run: (2 * config.runs.concurrent).max(10_000), ..config.admission.clone() }),
         mcp: config.mcp,
         deploying: std::sync::Mutex::new(()),
         runs,
         default_sql_limit: config.runs.default_sql_limit,
+        max_concurrent_queries: config.runs.max_concurrent_queries,
         prep,
     });
     let (n, skipped) = reload(&app)?;
+    // Jobs queued before a restart run once there is a model to open
+    // their datasources from.
+    app.runs.resolve_with(crate::exec::resolver(&app))?;
     tracing::info!("{n} deployment(s) loaded from {}", app.data_dir.display());
     if !skipped.is_empty() {
         // Said again, together, after the per-branch lines above: the
@@ -372,6 +379,10 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
     listening(addr);
     axum::serve(listener, router).with_graceful_shutdown(shutdown).await?;
     let _ = stopped_rx.await;
+    // Statements still running are told to stop: a semantic one that may
+    // run again waits for the next start, and the rest end as lost.
+    let runs = app.runs.clone();
+    tokio::task::spawn_blocking(move || runs.shutdown(RUN_GRACE)).await?;
     tracing::info!("stopped");
     Ok(())
 }
@@ -380,6 +391,9 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
 /// before what still runs is interrupted. Inside the twenty seconds
 /// `zsql server stop` waits before it kills.
 const PREP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long running statements are given to stop when the server does.
+const RUN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// [`serve`] on a runtime of its own, for a caller that is not async.
 pub fn run_blocking(config: Config, listening: impl FnOnce(SocketAddr) + Send + 'static) -> anyhow::Result<()> {

@@ -1,43 +1,48 @@
-//! Running statements for a server: a record first, then a seat, then
-//! the statement, its rows written to disk as they arrive.
+//! Running statements for a server: a job first, then a seat, then the
+//! statement, its rows written to disk as they arrive.
 //!
-//! A run is a thread of this process. So many run at once and the rest
-//! wait in a queue that has an end; a request past the end is refused
-//! as busy rather than left to pile up behind a warehouse that has
-//! stopped answering. Nothing here knows HTTP or a model: what arrives
-//! is a statement, where it came from, and how to open the datasource
-//! it runs on.
+//! A job is recorded queued in the server's jobs file (`jobs`), and a
+//! worker of this process claims it from there: the queue is the table,
+//! so what was waiting when the server stopped is still waiting when it
+//! starts. So many run at once, and a datasource's own cap says how many
+//! of its statements may. A job's deadline counts its time queued as
+//! well as its time running; a job still queued at its deadline ends
+//! there, and one that is taken is given only what is left. Nothing here
+//! knows HTTP or a model: what arrives is a statement, where it came
+//! from, and how to open the datasource it runs on.
 
 use crate::engine::{rfc3339, unix_now};
 use crate::error::{Error, Result};
+use crate::jobs::{heard, now_ms, said, Jobs, NewJob, STATEMENTS};
 use crate::lines::{layout_file, rows_file, ROWS_FILE};
 use crate::objects::Objects;
-use crate::record::{Kind, Record, Status};
-use crate::registry::{Registry, RESTARTED};
+use crate::record::{reason, Kind, Record, Status};
 use crate::store::Store;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use zsql_datasource::{CacheTtl, Sink, Source};
 
-/// How much runs at once, and how much may wait.
+/// What ended a run nobody is running any more.
+pub const RESTARTED: &str = "the server restarted, which killed queries in progress";
+
+/// How much runs at once.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Statements running at once.
+    /// Statements running at once, across every datasource.
     pub concurrent: usize,
-    /// Runs waiting for a seat; one more is refused as busy.
-    pub queue_max: usize,
     /// This node's name, kept with every run it takes.
     pub hostname: String,
-    /// How often this node says its runs are alive. A run not seen for
-    /// six of these is nobody's, and is ended as failed.
+    /// How often deadlines are checked and idle connections closed.
     pub beat: Duration,
     /// The share of the disk, in percent, this node's results may take.
     pub local_max_percent: u8,
     /// How often expired and dirty results are cleared away.
     pub sweep: Duration,
+    /// How long a job that has ended is kept, its result permitting.
+    pub retention: Duration,
     /// The share as a number of bytes, in place of a share of the disk:
     /// for a test, which cannot fill a disk to see what happens.
     #[doc(hidden)]
@@ -50,15 +55,15 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// A hundred at once, five thousand waiting, a beat every ten seconds.
+    /// A hundred at once, a beat every second.
     pub fn of(hostname: &str) -> Limits {
         Limits {
             concurrent: 100,
-            queue_max: 5_000,
             hostname: hostname.to_string(),
-            beat: Duration::from_secs(10),
+            beat: Duration::from_secs(1),
             local_max_percent: 60,
             sweep: Duration::from_secs(300),
+            retention: Duration::from_secs(30 * 86_400),
             local_max_bytes: None,
             pool_max: 200,
             pool_idle: Duration::from_secs(60),
@@ -66,10 +71,24 @@ impl Limits {
     }
 }
 
-/// Opens the datasource a run reads, on the thread that runs it: a
-/// connection never crosses threads, and a credential lives no longer
-/// than the closure that carries it.
-pub type Opener = Box<dyn FnOnce() -> zsql_datasource::Result<Box<dyn Source>> + Send>;
+/// Opens the datasource a run reads, on the thread that runs it, with
+/// what is left of the run's deadline as its timeout: a connection
+/// never crosses threads, and a credential lives no longer than the
+/// closure that carries it.
+pub type Opener = Box<dyn FnOnce(Duration) -> zsql_datasource::Result<Box<dyn Source>> + Send>;
+
+/// How to open a job's datasource: the opener, what a connection it
+/// opens may be kept under, and what to close first.
+pub struct Opened {
+    pub open: Opener,
+    pub pool_key: Option<String>,
+    pub close_first: Option<String>,
+}
+
+/// Makes the opener of a job this process did not take the request
+/// for: one queued before a restart. Handed the job and the credential
+/// its request sent, when it sent one.
+pub type Resolver = Arc<dyn Fn(&Record, Option<Vec<u8>>) -> std::result::Result<Opened, String> + Send + Sync>;
 
 /// A statement to run and where it came from.
 pub struct Submit {
@@ -91,6 +110,20 @@ pub struct Submit {
     pub cache_ttl: CacheTtl,
     /// Run even though a stored result would answer.
     pub fresh: bool,
+    /// How long it may take, queued and running together: the
+    /// datasource's `query_timeout`.
+    pub timeout: Duration,
+    /// Statements of its datasource that may run at once.
+    pub max_concurrent: Option<u32>,
+    /// 0 for a caller waiting on it, 1 for work in the background.
+    pub priority: u8,
+    /// The prep job it was made for.
+    pub parent_id: Option<String>,
+    /// The credential the request sent, kept sealed while the job
+    /// lives so it can still run after a restart.
+    pub secret: Option<Vec<u8>>,
+    /// The request that asked.
+    pub request_id: Option<String>,
     /// Connections kept under a key that starts with this are closed
     /// before this run opens its own: for an engine that cannot be
     /// open two ways at once in one process.
@@ -114,27 +147,24 @@ pub enum How {
     Started,
 }
 
-struct Job {
-    record: Record,
-    pool_key: Option<String>,
-    close_first: Option<String>,
-    open: Opener,
-    cache_ttl: CacheTtl,
-    cancel: Arc<AtomicBool>,
-}
-
 #[derive(Default)]
 struct State {
-    queue: VecDeque<Job>,
     /// Workers waiting for a job.
     idle: usize,
     workers: usize,
-    /// The flag of each run that is running, for a cancel to raise.
+    /// The flag of each run that is running here, for a cancel to raise.
     cancels: HashMap<String, Arc<AtomicBool>>,
+    /// How to open the datasource of each job this process took the
+    /// request for and has not yet run.
+    openers: HashMap<String, Opened>,
+    /// Idle workers woken for a job and not yet up.
+    promised: usize,
+    /// Set once the server is stopping: nothing more is claimed.
+    stopping: bool,
 }
 
 struct Inner {
-    registry: Arc<dyn Registry>,
+    jobs: Arc<Jobs>,
     store: Store,
     /// Where results are kept for every node, when there is such a
     /// place; without one, a result is only on this node's disk.
@@ -142,8 +172,9 @@ struct Inner {
     /// Connections that are open and not in use, oldest first.
     pool: Mutex<Vec<Idle>>,
     limits: Limits,
+    resolver: Mutex<Option<Resolver>>,
     state: Mutex<State>,
-    /// A job was queued.
+    /// A job was queued, or a seat freed.
     queued: Condvar,
     /// A record changed status.
     changed: Condvar,
@@ -162,33 +193,50 @@ const STALE_WITHIN: Duration = Duration::from_secs(2);
 /// How long a worker with nothing to do stays before its thread ends.
 const IDLE: Duration = Duration::from_secs(30);
 
+/// How often a worker that found nothing it may take looks again: a
+/// cap may have freed or a deadline passed with nobody saying so.
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
+
 impl Runs {
     /// The object store results are kept in, when there is one.
     pub fn objects(&self) -> Option<&Arc<Objects>> {
         self.inner.objects.as_ref()
     }
 
-    /// Opens the runs whose results live under `dir`. Whatever this node
-    /// had in progress when it last stopped is ended as failed: nothing
-    /// of it survived.
-    pub fn open(dir: &Path, registry: Arc<dyn Registry>, objects: Option<Arc<Objects>>, limits: Limits) -> Result<Runs> {
+    /// The jobs file the runs are kept in.
+    pub fn jobs(&self) -> &Arc<Jobs> {
+        &self.inner.jobs
+    }
+
+    /// Opens the runs whose results live under `dir` and whose jobs are
+    /// in `jobs`. What the last process left running is queued again
+    /// when it may run once more, and ended as lost when it may not;
+    /// what it left queued is still queued, and runs once a resolver
+    /// says how to open it ([`Runs::resolve_with`]).
+    pub fn open(dir: &Path, jobs: Arc<Jobs>, objects: Option<Arc<Objects>>, limits: Limits) -> Result<Runs> {
         let store = Store::open(dir)?;
-        let ended = registry.fail_unfinished(&limits.hostname, RESTARTED)?;
-        if ended > 0 {
-            tracing::warn!(runs = ended as u64, "runs that were in progress when the server stopped were ended as failed");
+        let (requeued, ended) = jobs.recover_statements(RESTARTED)?;
+        if requeued + ended > 0 {
+            tracing::warn!(
+                requeued = requeued as u64,
+                ended = ended as u64,
+                "statements in progress when the server stopped were queued again, or ended when they may not run again"
+            );
         }
         let inner = Arc::new(Inner {
-            registry,
+            jobs,
             store,
             objects,
             pool: Mutex::default(),
             limits,
+            resolver: Mutex::new(None),
             state: Mutex::default(),
             queued: Condvar::new(),
             changed: Condvar::new(),
         });
-        // The beat: this node's runs are marked alive, and runs no node
-        // has marked for a while are ended. It stops with the runs.
+        // The beat: queued jobs past their deadline are ended, idle
+        // connections closed, and now and then what no longer answers
+        // is cleared away. It stops with the runs.
         let alive = Arc::downgrade(&inner);
         let beat = inner.limits.beat.max(Duration::from_millis(10));
         let mut swept = Instant::now();
@@ -198,14 +246,17 @@ impl Runs {
             .spawn(move || loop {
                 std::thread::sleep(beat);
                 let Some(inner) = alive.upgrade() else { return };
-                // Alive first, and only the runs a thread here holds: a
-                // record anything else left unfinished stops being
-                // marked, and is ended like any other nobody is running.
-                let held = inner.held();
-                let seen = inner.registry.touch(&held).and_then(|()| inner.registry.fail_abandoned(beat * 6, RESTARTED));
+                match inner.jobs.expire() {
+                    Ok(ended) if !ended.is_empty() => {
+                        tracing::warn!(runs = ended.len() as u64, "queued runs whose deadline passed were ended");
+                        let _held = inner.lock();
+                        inner.changed.notify_all();
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("queued runs could not be checked against their deadlines: {e}"),
+                }
                 inner.close_idle();
-                // Cleanup can take a while, and the beat must not wait
-                // on it: other nodes would take this one for dead.
+                // Cleanup can take a while, and the beat must not wait on it.
                 if swept.elapsed() >= inner.limits.sweep && !sweeping.swap(true, Ordering::SeqCst) {
                     swept = Instant::now();
                     let (sweeper, done) = (inner.clone(), sweeping.clone());
@@ -219,18 +270,21 @@ impl Runs {
                         sweeping.store(false, Ordering::SeqCst);
                     }
                 }
-                match seen {
-                    Ok(0) => {}
-                    Ok(ended) => {
-                        tracing::warn!(runs = ended as u64, "runs no node was running any more were ended as failed");
-                        let _held = inner.lock();
-                        inner.changed.notify_all();
-                    }
-                    Err(e) => tracing::warn!("the runs could not be marked alive: {e}"),
-                }
             })
             .map_err(|e| Error::Io("a thread for the beat".into(), e))?;
         Ok(Runs { inner })
+    }
+
+    /// Says how to open a job this process did not take the request for,
+    /// and starts on whatever is waiting.
+    pub fn resolve_with(&self, resolver: Resolver) -> Result<()> {
+        *self.inner.resolver.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolver);
+        let waiting = self.inner.jobs.queued(&STATEMENTS)?;
+        let mut state = self.inner.lock();
+        for _ in 0..waiting.min(self.inner.limits.concurrent.max(1)) {
+            self.inner.spawn_worker(&mut state)?;
+        }
+        Ok(())
     }
 
     /// Takes a statement: answers from a stored result, attaches to an
@@ -238,36 +292,16 @@ impl Runs {
     /// it. The record is written before anything runs.
     pub fn submit(&self, submit: Submit) -> Result<(Record, How)> {
         let inner = &self.inner;
-        let mut state = inner.lock();
-        if let Some(key) = submit.cache_key.as_deref().filter(|_| submit.kind == Kind::Semantic) {
-            if !submit.fresh {
-                // A result another node made is found here too, and
-                // answers only where its rows can be read.
-                // It answers too only when it is young enough for this
-                // request: a result kept for a day by one caller does
-                // not answer another who asked for half an hour.
-                let young = |hit: &Record| {
-                    let finished = hit.finished_at.as_deref().and_then(crate::engine::parse_rfc3339).unwrap_or(0);
-                    submit.cache_ttl.answers(Duration::from_secs(unix_now().saturating_sub(finished)))
-                };
-                if let Some(hit) = inner.registry.cached(key)?.filter(|hit| young(hit) && inner.readable(hit)) {
-                    return Ok((hit, How::Hit));
-                }
-            }
-            // A fresh request too: that run is reading the warehouse now.
-            if let Some(live) = inner.registry.in_flight(key)? {
-                return Ok((live, How::Attached));
-            }
-        }
-        if state.queue.len() >= inner.limits.queue_max {
-            return Err(Error::Busy(inner.limits.queue_max));
-        }
-        let now = rfc3339(unix_now());
+        let now = now_ms();
+        let deadline = now.saturating_add(submit.timeout.as_millis().min(i64::MAX as u128) as i64);
         let record = Record {
             id: new_id(&inner.limits.hostname),
             kind: submit.kind,
             status: Status::Queued,
+            reason: None,
             error: None,
+            attempts: 0,
+            parent_id: submit.parent_id,
             row_count: None,
             cache_key: submit.cache_key,
             dirty: false,
@@ -282,50 +316,81 @@ impl Runs {
             row_limit: submit.row_limit,
             hostname: inner.limits.hostname.clone(),
             object_store_path: None,
-            created_at: now.clone(),
-            queued_at: now.clone(),
+            created_at: said(now),
+            queued_at: said(now),
             started_at: None,
             finished_at: None,
-            updated_at: now,
+            updated_at: said(now),
             cancelled_at: None,
+            deadline_at: Some(said(deadline)),
             expires_at: None,
         };
-        match inner.registry.insert(&record) {
-            Ok(()) => {}
-            // Another node queued the same question between the look
-            // and the insert: this is that run.
-            Err(Error::InFlight(key)) => {
-                let live = inner.registry.in_flight(&key)?.ok_or(Error::InFlight(key))?;
-                return Ok((live, How::Attached));
+        let sealed = submit.secret.as_deref().map(|s| inner.jobs.key().seal(&record.id, s)).transpose()?;
+        let cache = submit.cache_ttl;
+        let fresh = submit.fresh;
+        // The opener is here before the job is in the table: a worker may
+        // claim it the moment it is.
+        inner
+            .lock()
+            .openers
+            .insert(record.id.clone(), Opened { open: submit.open, pool_key: submit.pool_key, close_first: submit.close_first });
+        let written = inner.jobs.write(|tx| {
+            if let Some(key) = record.cache_key.as_deref().filter(|_| record.kind == Kind::Semantic) {
+                if !fresh {
+                    // A result answers only when it is young enough for
+                    // this request, and where its rows can be read.
+                    let young = |hit: &Record| {
+                        let finished = hit.finished_at.as_deref().and_then(crate::engine::parse_rfc3339).unwrap_or(0);
+                        cache.answers(Duration::from_secs(unix_now().saturating_sub(finished)))
+                    };
+                    if let Some(hit) = Jobs::cached_in(tx, key)?.into_iter().find(|hit| young(hit) && inner.readable(hit)) {
+                        return Ok((hit, How::Hit));
+                    }
+                }
+                // A fresh request too: that run is reading the warehouse now.
+                if let Some(live) = Jobs::in_flight_in(tx, key)?.filter(|live| live.status == Status::Queued || inner.readable_later(live))
+                {
+                    return Ok((live, How::Attached));
+                }
             }
-            Err(e) => return Err(e),
-        }
-        state.queue.push_back(Job {
-            record: record.clone(),
-            pool_key: submit.pool_key,
-            close_first: submit.close_first,
-            open: submit.open,
-            cache_ttl: submit.cache_ttl,
-            cancel: Arc::default(),
+            Jobs::insert(
+                tx,
+                &NewJob {
+                    record: &record,
+                    queued_ms: now,
+                    deadline_ms: Some(deadline),
+                    cap: submit.max_concurrent,
+                    priority: submit.priority,
+                    dataset: None,
+                    ttl: Some(cache),
+                    sealed,
+                    request_id: submit.request_id.as_deref(),
+                },
+            )?;
+            Ok((record.clone(), How::Started))
         });
-        // A worker for this job unless one that is idle will take it:
-        // an idle worker is counted until it wakes, so the jobs already
-        // waiting are counted against the idle ones, and a burst gets a
-        // thread each rather than one between them.
-        if state.queue.len() > state.idle && state.workers < inner.limits.concurrent.max(1) {
-            state.workers += 1;
-            let worker = inner.clone();
-            std::thread::Builder::new()
-                .name("zsql-run".into())
-                .spawn(move || worker.work())
-                .map_err(|e| Error::Io("a thread for the run".into(), e))?;
+        let mut state = inner.lock();
+        let (found, how) = match written {
+            Ok((found, How::Started)) => (found, How::Started),
+            other => {
+                state.openers.remove(&record.id);
+                return other;
+            }
+        };
+        // A worker for this job unless an idle one is free to take it:
+        // an idle worker already promised to an earlier job is not, so a
+        // burst gets a seat each rather than one between them.
+        if state.idle > state.promised {
+            state.promised += 1;
+            inner.queued.notify_one();
+        } else {
+            inner.spawn_worker(&mut state)?;
         }
-        inner.queued.notify_one();
-        Ok((record, How::Started))
+        Ok((found, how))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Record>> {
-        self.inner.registry.get(id)
+        self.inner.jobs.get(id)
     }
 
     /// The record once the run is over, or as it stands after `wait`.
@@ -336,35 +401,56 @@ impl Runs {
         // change between the read and the wait cannot be missed.
         let mut state = inner.lock();
         loop {
-            let Some(record) = inner.registry.get(id)? else { return Ok(None) };
+            let Some(record) = inner.jobs.get(id)? else { return Ok(None) };
             let left = deadline.saturating_duration_since(Instant::now());
             if record.status.is_final() || left.is_zero() {
                 return Ok(Some(record));
             }
-            state = inner.changed.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            state =
+                inner.changed.wait_timeout(state, left.min(Duration::from_secs(1))).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
     }
 
-    /// Cancels a run. One still waiting never starts. One that is
-    /// running is told to stop, and stops when its read next hands over
-    /// rows or gives up: the record says `cancelled` once it has.
+    /// Cancels a job, for everyone waiting on it. One still queued never
+    /// starts. One that is running is told to stop, and stops when its
+    /// read next hands over rows or gives up: the record says
+    /// `cancelled` once it has.
     pub fn cancel(&self, id: &str) -> Result<Option<Record>> {
         let inner = &self.inner;
+        let Some(before) = inner.jobs.cancel(id)? else { return Ok(None) };
         let mut state = inner.lock();
-        let Some(mut record) = inner.registry.get(id)? else { return Ok(None) };
-        if let Some(at) = state.queue.iter().position(|j| j.record.id == id) {
-            state.queue.remove(at);
-            let now = rfc3339(unix_now());
-            record.status = Status::Cancelled;
-            record.cancelled_at = Some(now.clone());
-            record.finished_at = Some(now.clone());
-            record.updated_at = now;
-            inner.registry.save(&record)?;
-            inner.changed.notify_all();
-        } else if let Some(flag) = state.cancels.get(id) {
+        if before == Status::Queued {
+            state.openers.remove(id);
+        }
+        if let Some(flag) = state.cancels.get(id) {
             flag.store(true, Ordering::SeqCst);
         }
-        Ok(Some(record))
+        // A prep run's pulls were asked too.
+        for (child, flag) in &state.cancels {
+            if inner.jobs.cancel_asked(child).unwrap_or(false) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+        inner.changed.notify_all();
+        drop(state);
+        inner.jobs.get(id)
+    }
+
+    /// Stops taking jobs and stops the ones running here: each is told
+    /// to stop, and ends as lost, so a start queues it again when it may
+    /// run once more. Waits up to `grace` for them.
+    pub fn shutdown(&self, grace: Duration) {
+        let inner = &self.inner;
+        let mut state = inner.lock();
+        state.stopping = true;
+        for flag in state.cancels.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        inner.queued.notify_all();
+        let until = Instant::now() + grace;
+        while !state.cancels.is_empty() && Instant::now() < until {
+            state = inner.changed.wait_timeout(state, Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
     }
 
     /// The directory a finished run's rows are in on this node's disk,
@@ -378,7 +464,7 @@ impl Runs {
     /// `tables`, in a project or in all of them: it no longer answers,
     /// and the next request runs. How many were marked.
     pub fn invalidate(&self, org_uid: &str, project_uid: Option<&str>, datasource_uid: &str, tables: &[String]) -> Result<usize> {
-        self.inner.registry.mark_dirty(org_uid, project_uid, datasource_uid, tables)
+        self.inner.jobs.mark_dirty(org_uid, project_uid, datasource_uid, tables)
     }
 
     /// Clears away what no longer answers, now rather than at the next
@@ -391,6 +477,17 @@ impl Runs {
     pub fn idle_connections(&self) -> usize {
         self.inner.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
+
+    /// How many connections are open: in use and not.
+    pub fn workers(&self) -> (usize, usize) {
+        let state = self.inner.lock();
+        (state.workers, state.cancels.len())
+    }
+
+    /// Bytes this node's results take on its disk.
+    pub fn disk_bytes(&self) -> u64 {
+        self.inner.on_disk().iter().map(|f| f.2).sum()
+    }
 }
 
 impl Inner {
@@ -398,61 +495,77 @@ impl Inner {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A worker: takes jobs until there has been none for a while.
+    fn spawn_worker(self: &Arc<Self>, state: &mut State) -> Result<()> {
+        if state.workers >= self.limits.concurrent.max(1) {
+            return Ok(());
+        }
+        state.workers += 1;
+        let worker = self.clone();
+        if let Err(e) = std::thread::Builder::new().name("zsql-run".into()).spawn(move || worker.work()) {
+            state.workers -= 1;
+            return Err(Error::Io("a thread for the run".into(), e));
+        }
+        Ok(())
+    }
+
+    /// A worker: claims jobs until there has been none for a while.
     fn work(self: Arc<Self>) {
+        let mut quiet = Instant::now();
         loop {
-            let job = {
-                let mut state = self.lock();
-                loop {
-                    if let Some(job) = state.queue.pop_front() {
-                        state.cancels.insert(job.record.id.clone(), job.cancel.clone());
-                        break job;
-                    }
-                    state.idle += 1;
-                    let (back, waited) = self.queued.wait_timeout(state, IDLE).unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state = back;
-                    state.idle -= 1;
-                    if waited.timed_out() && state.queue.is_empty() {
-                        state.workers -= 1;
-                        return;
-                    }
+            if self.lock().stopping {
+                self.lock().workers -= 1;
+                return;
+            }
+            let any = self.resolver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+            let claimed = match self.jobs.claim(&STATEMENTS, &self.limits.hostname, any) {
+                Ok(claimed) => claimed,
+                Err(e) => {
+                    tracing::warn!("the queue could not be read: {e}");
+                    None
                 }
             };
-            let id = job.record.id.clone();
+            let Some((id, attempt)) = claimed else {
+                let mut state = self.lock();
+                if quiet.elapsed() >= IDLE || state.stopping {
+                    state.workers -= 1;
+                    return;
+                }
+                state.idle += 1;
+                let (mut back, _) = self.queued.wait_timeout(state, LOOK_AGAIN).unwrap_or_else(std::sync::PoisonError::into_inner);
+                back.idle -= 1;
+                back.promised = back.promised.saturating_sub(1).min(back.idle);
+                continue;
+            };
+            quiet = Instant::now();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let opened = {
+                let mut state = self.lock();
+                state.cancels.insert(id.clone(), cancel.clone());
+                state.openers.remove(&id)
+            };
             // A panic in a transport ends its run, not the server's
             // ability to run: the record is closed and the seat freed.
-            let mut record = job.record.clone();
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(job)));
-            if let Ok(Ok(finished)) = &ran {
-                record = finished.clone();
-            } else {
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(&id, attempt, opened, &cancel)));
+            if !matches!(ran, Ok(Ok(()))) {
                 let why = match ran {
                     Ok(Err(e)) => format!("the run's record could not be kept: {e}"),
                     _ => "the run stopped on an internal error".to_string(),
                 };
                 tracing::error!(run = %id, "{why}");
-                let now = rfc3339(unix_now());
-                record.status = Status::Failed;
-                record.error = Some(why);
-                record.finished_at = Some(now.clone());
-                record.updated_at = now;
-                let _ = self.registry.save(&record);
+                if let Ok(Some(mut record)) = self.jobs.get(&id) {
+                    record.status = Status::Failed;
+                    record.reason = Some(reason::INTERNAL.into());
+                    record.error = Some(why);
+                    record.finished_at = Some(rfc3339(unix_now()));
+                    let _ = self.jobs.finish(&record, attempt);
+                }
             }
             let mut state = self.lock();
             state.cancels.remove(&id);
-            drop(state);
-            // Under no lock a waiter holds while it reads the record, the
-            // change is announced after the record says it.
-            let _held = self.lock();
+            // A seat is free, and the record says how the run ended.
+            self.queued.notify_all();
             self.changed.notify_all();
         }
-    }
-
-    /// The runs a thread of this process holds: waiting for a seat, or
-    /// in one.
-    fn held(&self) -> Vec<String> {
-        let state = self.lock();
-        state.queue.iter().map(|job| job.record.id.clone()).chain(state.cancels.keys().cloned()).collect()
     }
 
     /// A kept connection under `key`, the one most recently used.
@@ -503,6 +616,12 @@ impl Inner {
     fn readable(&self, record: &Record) -> bool {
         layout_file(&self.store.dir_of(&record.id)).exists()
             || (self.objects.is_some() && record.object_store_path.as_deref().is_some_and(|key| key.ends_with(ROWS_FILE)))
+    }
+
+    /// Whether a run's result will be readable from here once it ends:
+    /// this node runs it, or it goes to a store this node reads.
+    fn readable_later(&self, record: &Record) -> bool {
+        record.hostname == self.limits.hostname || self.objects.is_some()
     }
 
     fn rows(&self, record: &Record) -> Result<PathBuf> {
@@ -591,10 +710,8 @@ impl Inner {
             // Only what the store also holds is only a copy.
             // Nor is the result of a run that has not ended, whose record
             // does not yet say where it went.
-            let copied = self
-                .registry
-                .get(&id)?
-                .is_none_or(|r| r.status.is_final() && (r.object_store_path.is_some() || r.status != Status::Succeeded));
+            let copied =
+                self.jobs.get(&id)?.is_none_or(|r| r.status.is_final() && (r.object_store_path.is_some() || r.status != Status::Succeeded));
             if copied && std::fs::remove_dir_all(&dir).is_ok() {
                 over = over.saturating_sub(size.max(1));
             }
@@ -605,7 +722,7 @@ impl Inner {
     fn disk_full(&self) -> Error {
         Error::DiskFull(format!(
             "this server's disk is full of results: they may take {}% of it (ZSQL_LOCAL_CACHE_MAX_PERCENT) and every one still answers. \
-             Configure an object store with ZSQL_OBJECT_STORE, so results are kept there and this disk holds only copies",
+             Raise that share, give the data directory more disk, or keep results for less time (cache_ttl)",
             self.limits.local_max_percent
         ))
     }
@@ -621,69 +738,94 @@ impl Inner {
     }
 
     /// Clears away what no longer answers: an expired or dirty result
-    /// is deleted from the object store and from this disk. Each node
-    /// clears its own disk; whichever gets there first clears the store.
+    /// is deleted from the object store and from this disk, and jobs
+    /// past their keeping are forgotten.
     fn sweep(&self) -> Result<()> {
         if let Some(objects) = &self.objects {
-            for mut record in self.registry.stale_objects(500)? {
-                if let Some(key) = record.object_store_path.take() {
-                    objects.delete(&key)?;
-                    self.registry.save(&record)?;
+            for record in self.jobs.stale_objects(500)? {
+                if let Some(key) = &record.object_store_path {
+                    objects.delete(key)?;
+                    self.jobs.forget_object(&record.id)?;
                 }
             }
         }
-        let now = unix_now();
         let mut cleared = 0u64;
         for (id, dir, _, _) in self.on_disk() {
             // A run that has not ended is still writing its result, or
             // has just landed it and not yet said so: it is left alone.
-            let answers = self.registry.get(&id)?.is_some_and(|r| {
-                !r.status.is_final()
-                    || (r.status == Status::Succeeded
-                        && !r.dirty
-                        && r.expires_at.as_deref().and_then(crate::engine::parse_rfc3339).is_some_and(|until| until > now))
-            });
+            let answers = self.jobs.answers(&id)?;
             // Rows an earlier build kept in another format never answer.
             if (!answers || foreign(&dir)) && std::fs::remove_dir_all(&dir).is_ok() {
                 cleared += 1;
             }
         }
-        let forgotten = self.registry.prune()?;
+        let forgotten = self.jobs.prune(self.limits.retention)?;
         if cleared > 0 || forgotten > 0 {
-            tracing::info!(results = cleared, records = forgotten as u64, "results that no longer answer were cleared away");
+            tracing::info!(results = cleared, jobs = forgotten as u64, "results that no longer answer were cleared away");
         }
         Ok(())
     }
 
-    /// One run, start to finish. The record is saved at each change;
-    /// what comes back is how it ended.
-    fn run(&self, job: Job) -> Result<Record> {
-        let Job { mut record, pool_key, close_first, open, cache_ttl, cancel } = job;
-        let started = unix_now();
-        record.status = Status::Running;
-        record.started_at = Some(rfc3339(started));
-        record.updated_at = rfc3339(started);
-        self.registry.save(&record)?;
+    /// How to open a job's datasource: what its request left here, or
+    /// what the resolver makes of it.
+    fn opener(&self, record: &Record, opened: Option<Opened>) -> std::result::Result<Opened, String> {
+        if let Some(opened) = opened {
+            return Ok(opened);
+        }
+        let resolver = self.resolver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let Some(resolver) = resolver else {
+            return Err("nothing here can open its datasource again: its request was taken by a server that has since stopped".into());
+        };
+        let secret = match self.jobs.secret(&record.id).map_err(|e| e.to_string())? {
+            Some(Ok(plain)) => Some(plain),
+            Some(Err(why)) => return Err(why),
+            None => None,
+        };
+        resolver(record, secret)
+    }
+
+    /// One run, start to finish, under the attempt it was claimed as.
+    /// Its last word is kept only if the job is still that attempt's.
+    fn run(&self, id: &str, attempt: u32, opened: Option<Opened>, cancel: &AtomicBool) -> Result<()> {
+        let Some(mut record) = self.jobs.get(id)? else { return Ok(()) };
         {
             let _held = self.lock();
             self.changed.notify_all();
         }
         let t0 = Instant::now();
+        let deadline = self.jobs.deadline(id)?;
+        let left = || deadline.map(|d| Duration::from_millis((d - now_ms()).max(0) as u64));
+        // A cancel asked between the claim and now: nothing is sent.
+        if self.jobs.cancel_asked(id)? {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        let stopping = || cancel.load(Ordering::SeqCst);
         let outcome: Result<u64> = (|| {
+            if stopping() {
+                return Err(Error::Refused("cancelled before it was sent".into()));
+            }
+            if left().is_some_and(|l| l.is_zero()) {
+                return Err(Error::Refused("its deadline passed before a seat was free".into()));
+            }
+            let Opened { open, pool_key, close_first } = self.opener(&record, opened).map_err(Error::Refused)?;
             self.make_room()?;
             if let Some(prefix) = &close_first {
                 self.close_under(prefix);
             }
+            let budget = left().unwrap_or(Duration::from_secs(zsql_datasource::DEFAULT_TIMEOUT as u64)).max(Duration::from_millis(1));
             // A connection kept from an earlier run under the same key,
-            // or a new one.
-            let kept = pool_key.as_deref().and_then(|key| self.take(key));
+            // given this run's time, or a new one.
+            let kept = pool_key.as_deref().and_then(|key| self.take(key)).and_then(|mut src| src.set_timeout(budget).ok().map(|()| src));
             let (mut src, mut open) = match kept {
                 Some(src) => (src, Some(open)),
-                None => (open()?, None),
+                None => (open(budget)?, None),
             };
+            if stopping() {
+                return Err(Error::Refused("cancelled before it was sent".into()));
+            }
             let mut writing = self.store.begin(&record.id)?;
             let asked = Instant::now();
-            let mut streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel: &cancel });
+            let mut streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel, deadline });
             // A kept connection may have gone stale while it waited. A
             // read that failed on one before it handed anything over is
             // asked again on a new connection. Never a statement that
@@ -693,11 +835,11 @@ impl Inner {
             // is not run a second time.
             let nothing_yet = writing.result_schema().is_none() && writing.rows() == 0 && asked.elapsed() < STALE_WITHIN;
             if let (Err(_), Some(reopen), true, Kind::Semantic) = (&streamed, open.take(), nothing_yet, record.kind) {
-                if !cancel.load(Ordering::SeqCst) {
+                if !stopping() {
                     drop(src);
-                    src = reopen()?;
+                    src = reopen(left().unwrap_or(budget).max(Duration::from_millis(1)))?;
                     writing = self.store.begin(&record.id)?;
-                    streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel: &cancel });
+                    streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel, deadline });
                 }
             }
             // A connection whose statement ran clean is good for another.
@@ -713,8 +855,7 @@ impl Inner {
                     let rows = if writing.rows() == 0 { writing.affected().unwrap_or(0) } else { writing.rows() };
                     let dir = writing.finish().map_err(|e| self.or_disk_full(e))?;
                     // With a store configured the result is not one
-                    // until it is there: other nodes read it from there,
-                    // and whoever configured it meant it to be used.
+                    // until it is there: other nodes read it from there.
                     if let Some(objects) = &self.objects {
                         match objects.upload(&record.id, &dir) {
                             Ok(key) => record.object_store_path = Some(key),
@@ -735,22 +876,48 @@ impl Inner {
         })();
         let ended = unix_now();
         record.finished_at = Some(rfc3339(ended));
-        record.updated_at = rfc3339(ended);
+        record.status = Status::Failed;
+        let timed_out = deadline.is_some_and(|d| now_ms() >= d);
         match outcome {
             Ok(rows) => {
                 record.status = Status::Succeeded;
                 record.row_count = Some(rows);
-                record.expires_at = Some(match cache_ttl {
+                record.expires_at = Some(match self.cache_ttl_of(&record) {
                     CacheTtl::Never => crate::engine::NEVER_EXPIRES.to_string(),
                     CacheTtl::For(d) => rfc3339(ended.saturating_add(d.as_secs())),
                 });
             }
+            Err(_) if self.lock().stopping && cancel.load(Ordering::SeqCst) && !self.jobs.cancel_asked(id)? => {
+                // The server is stopping, nobody asked: a semantic run
+                // that may run once more waits for the next start.
+                if record.kind == Kind::Semantic && attempt < crate::jobs::MAX_ATTEMPTS && !timed_out && self.jobs.requeue(id, attempt)? {
+                    let _ = std::fs::remove_dir_all(self.store.dir_of(&record.id));
+                    tracing::info!(run = %record.id, "a run in progress was queued again for the next start");
+                    return Ok(());
+                }
+                record.reason = Some(reason::NODE_LOST.into());
+                record.error = Some("the server stopped while it ran".into());
+            }
             Err(_) if cancel.load(Ordering::SeqCst) => {
                 record.status = Status::Cancelled;
+                record.reason = Some(reason::CANCELLED.into());
                 record.cancelled_at = Some(rfc3339(ended));
             }
+            Err(e) if timed_out => {
+                record.reason = Some(reason::TIMEOUT.into());
+                record.error = Some(format!("{e} (its deadline counts time queued as well as time running)"));
+            }
             Err(e) => {
-                record.status = Status::Failed;
+                record.reason = Some(
+                    match &e {
+                        Error::Source(_) => reason::SOURCE_ERROR,
+                        Error::DiskFull(_) => reason::DISK_FULL,
+                        Error::Objects(_) | Error::Io(..) => reason::STORE_ERROR,
+                        Error::Refused(_) => reason::NODE_LOST,
+                        _ => reason::INTERNAL,
+                    }
+                    .into(),
+                );
                 record.error = Some(e.to_string());
             }
         }
@@ -758,16 +925,32 @@ impl Inner {
             run = %record.id,
             kind = record.kind.as_str(),
             status = record.status.as_str(),
+            reason = record.reason.as_deref().unwrap_or(""),
+            org = %record.org_uid,
+            project = %record.project_uid,
             datasource = %record.datasource_uid,
+            attempt,
             rows = record.row_count.unwrap_or(0),
+            queue_ms = record.started_at.as_deref().and_then(heard).zip(heard(&record.queued_at)).map(|(s, q)| s - q).unwrap_or(0),
             ms = t0.elapsed().as_millis() as u64,
             "a run ended"
         );
-        self.registry.save(&record)?;
-        if record.status == Status::Succeeded && record.cache_key.is_some() {
-            self.registry.supersede(&record)?;
+        if !self.jobs.finish(&record, attempt)? {
+            // Something else ended it first: what this run made is not
+            // the job's, and goes.
+            tracing::warn!(run = %record.id, attempt, "a run ended after its job had been ended otherwise; its result was discarded");
+            let _ = std::fs::remove_dir_all(self.store.dir_of(&record.id));
+            return Ok(());
         }
-        Ok(record)
+        if record.status == Status::Succeeded && record.cache_key.is_some() {
+            self.jobs.supersede(&record)?;
+        }
+        Ok(())
+    }
+
+    /// How long a job's result answers: what its request asked.
+    fn cache_ttl_of(&self, record: &Record) -> CacheTtl {
+        self.jobs.ttl(&record.id).ok().flatten().unwrap_or(crate::engine::DEFAULT_TTL)
     }
 }
 
@@ -778,16 +961,21 @@ struct Idle {
     since: Instant,
 }
 
-/// A sink that stops taking rows once its run is cancelled.
+/// A sink that stops taking rows once its run is cancelled or its
+/// deadline has passed.
 struct Stoppable<'a> {
     sink: &'a mut dyn Sink,
     cancel: &'a AtomicBool,
+    deadline: Option<i64>,
 }
 
 impl Stoppable<'_> {
     fn check(&self) -> zsql_datasource::Result<()> {
         if self.cancel.load(Ordering::SeqCst) {
             return Err(zsql_datasource::Error::Query("run".into(), "cancelled".into()));
+        }
+        if self.deadline.is_some_and(|d| now_ms() >= d) {
+            return Err(zsql_datasource::Error::Query("run".into(), "its deadline passed with rows still arriving".into()));
         }
         Ok(())
     }

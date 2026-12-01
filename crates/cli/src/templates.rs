@@ -66,6 +66,8 @@ pub const DATASOURCES_YML: &str = "\
 #   schema: public\n\
 #   sslmode: verify-full          # disable | prefer | require | verify-ca | verify-full, libpq's meanings; verify-full unless said\n\
 #   ca_file: ./ca.pem             # a PEM of certificates to trust besides the platform's, for a private CA\n\
+#   query_timeout: 900            # seconds a query may take on the server, time waiting in its queue included; 15 minutes unless said\n\
+#   max_concurrent_queries: 40    # how many of this datasource's queries the server runs at once; the rest wait their turn\n\
 #\n\
 # redshift:\n\
 #   name: Redshift\n\

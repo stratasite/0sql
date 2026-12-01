@@ -189,8 +189,9 @@ still take on, and `fields`, `tables` and `values` read the catalog.
 1. The run is recorded before anything else, as `queued`.
 2. A stored result that still answers is returned. An identical run
    already in flight is joined rather than started twice.
-3. Otherwise it takes one of `ZSQL_CONCURRENT_RUNS` seats, or waits in
-   a queue with an end.
+3. Otherwise it takes one of `ZSQL_CONCURRENT_RUNS` seats, and one of
+   its datasource's `max_concurrent_queries`, or waits; a restart keeps
+   what waits. Its `query_timeout` counts the wait.
 4. The statement runs on the datasource, under its `query_timeout`,
    with the credential the request sent or the one the datasource was
    deployed with. Rows go to disk a batch at a time, so a

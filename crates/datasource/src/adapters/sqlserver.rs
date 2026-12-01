@@ -196,6 +196,12 @@ impl SqlServer {
 }
 
 impl Source for SqlServer {
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        self.timeout = timeout;
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         let mut kept = Capped::new(&self.uid, max_rows);
         self.read(sql, &mut kept)?;

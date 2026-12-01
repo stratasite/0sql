@@ -270,6 +270,11 @@ fn ini_value(path: &std::path::Path, sections: &[&str], key: &str) -> Option<Str
 }
 
 impl Source for Athena {
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         self.conn.access.check(sql)?;
         let mut kept = Capped::new(&self.conn.uid, max_rows);

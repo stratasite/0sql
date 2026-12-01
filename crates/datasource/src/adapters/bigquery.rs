@@ -404,6 +404,11 @@ struct ApiError {
 }
 
 impl Source for BigQuery {
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         self.conn.access.check(sql)?;
         let mut kept = Capped::new(&self.conn.uid, max_rows);

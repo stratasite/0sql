@@ -89,6 +89,9 @@ pub struct Connection {
     /// Seconds. The same key the planner reads for its own purposes, used
     /// here as the statement timeout.
     pub query_timeout: Option<i64>,
+    /// How many of this datasource's statements a server runs at once;
+    /// the rest wait their turn. The server's default when not said.
+    pub max_concurrent_queries: Option<i64>,
     /// How much TLS to insist on. `verify-full` unless said otherwise.
     pub sslmode: SslMode,
     /// A PEM file of certificates to trust in addition to the platform's:
@@ -141,6 +144,12 @@ pub struct Connection {
     pub access: Access,
 }
 
+/// A timeout as `query_timeout` holds one: whole seconds, rounded up, at
+/// least one.
+pub fn timeout_secs(timeout: std::time::Duration) -> i64 {
+    (timeout.as_millis().div_ceil(1000) as i64).clamp(1, LONGEST_TIMEOUT)
+}
+
 impl Connection {
     /// Every datasource in a project's `datasources.yml`, in file order,
     /// each with what `.zsql` holds for it laid over its entry.
@@ -181,6 +190,7 @@ impl Connection {
             url: s("url").map(|u| u.trim_end_matches('/').to_string()),
             file: s("file").map(PathBuf::from),
             query_timeout: i("query_timeout"),
+            max_concurrent_queries: i("max_concurrent_queries"),
             sslmode: match s("sslmode").or_else(|| s("ssl_mode")) {
                 Some(m) => SslMode::parse(&m)?,
                 None => SslMode::default(),
@@ -282,7 +292,7 @@ pub const LONGEST_TIMEOUT: i64 = i32::MAX as i64 / 1000;
 
 /// Every key [`Connection::from_value`] reads, aliases included, for a
 /// caller that refuses a key it would otherwise read past.
-pub const CONNECTION_KEYS: [&str; 37] = [
+pub const CONNECTION_KEYS: [&str; 38] = [
     "adapter",
     "host",
     "port",
@@ -293,6 +303,7 @@ pub const CONNECTION_KEYS: [&str; 37] = [
     "url",
     "file",
     "query_timeout",
+    "max_concurrent_queries",
     "sslmode",
     "ssl_mode",
     "ca_file",
@@ -324,7 +335,7 @@ pub const CONNECTION_KEYS: [&str; 37] = [
 
 /// The settings that are numbers; every other one is text. `cache_ttl`
 /// is neither: a number of seconds, or text with a unit.
-pub const NUMBERS: [&str; 3] = ["port", "query_timeout", "query_wait_time"];
+pub const NUMBERS: [&str; 4] = ["port", "query_timeout", "query_wait_time", "max_concurrent_queries"];
 
 /// The settings with more than one spelling, the one read first first.
 pub const ALIASES: [&[&str]; 9] = [

@@ -121,6 +121,11 @@ impl DuckDb {
 }
 
 impl Source for DuckDb {
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.timeout = timeout;
+        Ok(())
+    }
+
     /// Every cell rendered to text by Arrow's own formatter, so a date,
     /// a decimal or a struct prints as DuckDB would print it.
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {

@@ -396,6 +396,7 @@ async fn datasets_can_be_turned_off() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: None,
+        max_concurrent_queries: 40,
         prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
@@ -422,6 +423,7 @@ async fn a_pull_past_the_row_cap_is_refused() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: None,
+        max_concurrent_queries: 40,
         prep: Some(Arc::new(zsql_prep::Prep::open(&data_dir, settings).unwrap())),
     });
     let s = Server { router: router(app.clone()), app, data_dir };

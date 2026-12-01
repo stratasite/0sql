@@ -49,7 +49,7 @@ fn app_over(data_dir: &std::path::Path) -> Shared {
 
 fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
     let dialects: &'static Dialects = Box::leak(Box::new(Dialects::builtin()));
-    Arc::new(App {
+    let app = Arc::new(App {
         dialects,
         data_dir: data_dir.to_path_buf(),
         models: RwLock::new(HashMap::new()),
@@ -58,8 +58,13 @@ fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(data_dir, limits).unwrap(),
         default_sql_limit: None,
+        max_concurrent_queries: limits.max_concurrent_queries,
         prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir)).unwrap())),
-    })
+    });
+    // As a server does once its models are loaded.
+    reload(&app).unwrap();
+    app.runs.resolve_with(crate::exec::resolver(&app)).unwrap();
+    app
 }
 
 pub(super) fn test_prep_settings(data_dir: &std::path::Path) -> zsql_prep::Settings {
@@ -1539,6 +1544,7 @@ async fn a_default_limit_and_a_datasource_that_keeps_nothing() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: Some(2),
+        max_concurrent_queries: 40,
         prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
@@ -1662,6 +1668,7 @@ async fn the_tools_that_run_are_offered_only_when_named() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: None,
+        max_concurrent_queries: 40,
         prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
@@ -2221,4 +2228,67 @@ async fn a_streamed_deploy_says_how_it_failed() {
     assert_eq!(lines[1]["error"]["class"], "DeployError");
     assert!(lines[1]["error"]["message"].as_str().unwrap().contains("project.yml"), "{lines:?}");
     assert!(s.listing().await.is_empty());
+}
+
+/// A datasource's `max_concurrent_queries` is its own, from
+/// datasources.yml: a request cannot send one, and past it a run waits.
+/// A stop leaves what waits queued; the next start runs it, opened with
+/// the connection its request sent, kept sealed in between and gone once
+/// the job has ended.
+#[tokio::test]
+async fn a_queued_run_waits_out_its_datasources_cap_and_a_restart() {
+    let s = server();
+    let mut files = fixture_files(CS, "cap");
+    files.iter_mut().find(|(p, _)| p == "datasources.yml").unwrap().1 =
+        "dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  query_timeout: 5\n  max_concurrent_queries: 1\n".into();
+    assert_eq!(s.deploy(CS, "main", archive_of(&files)).await.status, StatusCode::OK);
+    let file = sales("cap");
+    let busy = sales("cap-busy");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let exec = format!("/projects/{CS}/branches/main/sql-exec");
+
+    let sent = json!({ "expr": "category, revenue", "connection": { "file": file.to_str().unwrap(), "max_concurrent_queries": 9 } });
+    let refused = s.post(&run, sent).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert!(refused.error().contains("max_concurrent_queries cannot be sent"), "{}", refused.error());
+
+    // One statement takes the datasource's one seat, for longer than
+    // the test waits.
+    let long = json!({ "datasource": "dw", "sql": "SELECT sum(i) FROM range(100000000000) t(i)", "wait": 0,
+        "connection": { "file": busy.to_str().unwrap() } });
+    let holding = s.post(&exec, long).await;
+    assert_eq!(holding.status, StatusCode::ACCEPTED, "{}", holding.body);
+    let holding = holding.body["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while s.app.runs.get(&holding).unwrap().unwrap().status != zsql_exec::Status::Running {
+        assert!(std::time::Instant::now() < deadline, "the long statement never started");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let waiting = s.post(&run, json!({ "expr": "category, revenue", "wait": 0.5, "connection": { "file": file.to_str().unwrap() } })).await;
+    assert_eq!((waiting.status, &waiting.body["status"]), (StatusCode::ACCEPTED, &json!("queued")), "{}", waiting.body);
+    let id = waiting.body["id"].as_str().unwrap().to_string();
+    let raw = std::fs::read(s.data_dir.join(".cache/jobs.db")).unwrap();
+    assert!(!raw.windows(5).any(|w| w == b"sales"), "the connection it sent is sealed, not kept in the clear");
+
+    // The server stops: the statement it was running ends as lost, and
+    // the run that waited is still queued.
+    let runs = s.app.runs.clone();
+    tokio::task::spawn_blocking(move || runs.shutdown(std::time::Duration::from_millis(200))).await.unwrap();
+    assert_eq!(s.app.runs.get(&id).unwrap().unwrap().status, zsql_exec::Status::Queued);
+
+    // The next start runs it with the file its request named, which the
+    // deployed datasource does not have.
+    let again = app_over(&s.data_dir);
+    let restarted = Server { router: router(again.clone()), app: again, data_dir: s.data_dir.clone() };
+    let done = restarted.get(&format!("/results/{id}?wait=20")).await;
+    assert_eq!(
+        (done.status, &done.body["status"], &done.body["row_count"]),
+        (StatusCode::OK, &json!("succeeded"), &json!(3)),
+        "{}",
+        done.body
+    );
+    let lost = restarted.get(&format!("/results/{holding}")).await;
+    assert_eq!((&lost.body["status"], &lost.body["reason"]), (&json!("failed"), &json!("node_lost")), "{}", lost.body);
+    assert!(restarted.app.runs.jobs().secret(&id).unwrap().is_none(), "the sealed connection went with the job");
+    std::mem::forget(restarted);
 }

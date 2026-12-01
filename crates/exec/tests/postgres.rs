@@ -1,16 +1,12 @@
 //! The records of runs in a real Postgres: the table is checked for,
-//! a record goes in and comes back as it was, the constraints hold
-//! across two nodes, and a run nobody is running is ended.
+//! a record goes in and comes back as it was, and the constraints hold.
+//! Clustered mode, which would run on it, is not in this build; the
+//! registry is kept, and kept working, for when it is.
 //!
 //! One test, in order, because every step shares the one table. It
 //! needs the database the Sources step brings up.
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
-use zsql_exec::{
-    run_cache_key, Error, How, Kind, Limits, Postgres, PostgresSettings, Record, Registry, Runs, Status, Submit, DEFAULT_ORG, RESTARTED,
-};
+use zsql_exec::{run_cache_key, Error, Kind, Postgres, PostgresSettings, Record, Registry, Status, DEFAULT_ORG};
 
 fn settings() -> PostgresSettings {
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
@@ -21,14 +17,15 @@ fn settings() -> PostgresSettings {
     }
 }
 
-const LONG: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 4000000) SELECT x FROM c";
-
 fn record(id: &str, key: Option<&str>, status: Status, hostname: &str, at: &str) -> Record {
     Record {
         id: id.into(),
         kind: Kind::Semantic,
         status,
+        reason: None,
         error: None,
+        attempts: 0,
+        parent_id: None,
         row_count: None,
         cache_key: key.map(str::to_string),
         dirty: false,
@@ -49,6 +46,7 @@ fn record(id: &str, key: Option<&str>, status: Status, hostname: &str, at: &str)
         finished_at: None,
         updated_at: at.into(),
         cancelled_at: None,
+        deadline_at: None,
         expires_at: None,
     }
 }
@@ -160,86 +158,4 @@ fn the_records_of_runs_in_postgres() {
     db.save(&cleared).unwrap();
     assert!(db.stale_objects(10).unwrap().is_empty());
     assert_eq!(db.prune().unwrap(), 0, "the table is the application's to trim");
-
-    // Two nodes, one table, a disk each.
-    admin.batch_execute("DELETE FROM zsql_results").unwrap();
-    let root = std::env::temp_dir().join(format!("zsql-pg-runs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    let file = root.join("w.db");
-    rusqlite::Connection::open(&file).unwrap().execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1), (2), (3);").unwrap();
-    let node = |name: &str, beat: Duration| {
-        let registry: Arc<dyn Registry> = Arc::new(Postgres::open(&settings()).unwrap());
-        Runs::open(&root.join(name), registry, None, Limits { beat, ..Limits::of(name) }).unwrap()
-    };
-    let submit = |sql: &str| {
-        let file: PathBuf = file.clone();
-        Submit {
-            kind: Kind::Semantic,
-            org_uid: DEFAULT_ORG.into(),
-            project_uid: "shop".into(),
-            branch: "main".into(),
-            datasource_uid: "wh".into(),
-            sql: sql.into(),
-            spec: None,
-            expr: None,
-            row_limit: None,
-            tables: vec!["t".into()],
-            cache_key: Some(run_cache_key(DEFAULT_ORG, "shop", sql)),
-            cache_ttl: zsql_datasource::CacheTtl::For(Duration::from_secs(3600)),
-            fresh: false,
-            pool_key: None,
-            close_first: None,
-            open: Box::new(move || {
-                let conn =
-                    zsql_datasource::Connection { uid: "wh".into(), adapter: "sqlite".into(), file: Some(file), ..Default::default() };
-                zsql_datasource::open(&conn, zsql_datasource::Secrets::default())
-            }),
-        }
-    };
-    let (a, b) = (node("node-a", Duration::from_secs(10)), node("node-b", Duration::from_secs(10)));
-    let (running, how) = a.submit(submit(LONG)).unwrap();
-    assert_eq!(how, How::Started);
-    let (joined, how) = b.submit(submit(LONG)).unwrap();
-    assert_eq!((how, joined.id.as_str()), (How::Attached, running.id.as_str()), "another node joins the run in flight");
-    // The other node sees it end, by asking the table.
-    let done = b.wait(&running.id, Duration::from_secs(1)).unwrap().unwrap();
-    assert!(!done.status.is_final() || done.status == Status::Succeeded);
-    let done = a.wait(&running.id, Duration::from_secs(60)).unwrap().unwrap();
-    assert_eq!((done.status, done.hostname.as_str()), (Status::Succeeded, "node-a"), "{done:?}");
-    assert_eq!(b.get(&running.id).unwrap().unwrap().status, Status::Succeeded);
-    // Its rows are on the first node's disk. There it answers; on the
-    // other, which cannot read them, the statement runs.
-    assert_eq!(a.submit(submit(LONG)).unwrap().1, How::Hit);
-    let (elsewhere, how) = b.submit(submit("SELECT id FROM t")).unwrap();
-    assert_eq!(how, How::Started);
-    b.wait(&elsewhere.id, Duration::from_secs(20)).unwrap();
-    let (again, how) = a.submit(submit("SELECT id FROM t")).unwrap();
-    assert_eq!(how, How::Started, "found in the table, and its rows are not here");
-    a.wait(&again.id, Duration::from_secs(20)).unwrap();
-
-    // A node that comes back ends what it had in progress; and a run
-    // whose node never comes back is ended by one that is alive.
-    db.insert(&record("r-20261124-mine", None, Status::Running, "node-c", "2026-11-24T10:00:00Z")).unwrap();
-    db.insert(&record("r-20261124-orphan", None, Status::Running, "node-gone", "2026-11-24T10:00:00Z")).unwrap();
-    let c = node("node-c", Duration::from_millis(50));
-    let mine = c.get("r-20261124-mine").unwrap().unwrap();
-    assert_eq!((mine.status, mine.error.as_deref()), (Status::Failed, Some(RESTARTED)));
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let orphan = c.get("r-20261124-orphan").unwrap().unwrap();
-        if orphan.status == Status::Failed {
-            assert_eq!(orphan.error.as_deref(), Some(RESTARTED));
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "the orphan was never ended: {orphan:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // A run that is alive is not: its node marks it as it beats.
-    let (alive, _) = c.submit(submit(LONG)).unwrap();
-    std::thread::sleep(Duration::from_millis(600));
-    let still = c.get(&alive.id).unwrap().unwrap();
-    assert!(still.status != Status::Failed, "twelve beats on, a run its node is running is still its own: {still:?}");
-    c.cancel(&alive.id).unwrap();
-    let _ = std::fs::remove_dir_all(&root);
 }

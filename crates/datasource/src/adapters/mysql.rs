@@ -148,6 +148,14 @@ impl MySql {
 }
 
 impl Source for MySql {
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        use mysql_async::prelude::Queryable;
+        let set = format!("SET SESSION max_execution_time = {}", timeout.as_millis());
+        self.runtime.block_on(self.conn.query_drop(set)).map_err(|e| Error::Connect(self.uid.clone(), e.to_string()))?;
+        self.timeout = timeout;
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         let mut kept = Capped::new(&self.uid, max_rows);
         self.read(sql, &mut kept)?;

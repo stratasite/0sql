@@ -521,9 +521,30 @@ fn a_background_server_is_found_whatever_its_log_says() {
     }
 }
 
-/// A server told to keep its records in a database says what it still
-/// needs, or why it could not reach it, and does not come up keeping
-//// Clustered mode is not in this build: a server given its variables,
+/// The settings of the queue are checked before anything is served: a
+/// secret key that is not one, and a keeping time that is not a time.
+#[test]
+fn settings_of_the_queue_that_are_not_what_they_say_are_refused() {
+    let root = Scratch::new("queue-settings");
+    let serve = |env: &[(&str, &str)]| {
+        let mut cmd = zsql();
+        cmd.args(["serve", "--bind", "127.0.0.1:0", "--no-project", "--data-dir", root.path("data").to_str().unwrap()])
+            .env("ZSQL_HOME", root.path("home"));
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (code, err) = serve(&[("ZSQL_SECRET_KEY", "hunter2")]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("ZSQL_SECRET_KEY is 64 hex digits") && !err.contains("hunter2"), "{err}");
+    let (code, err) = serve(&[("ZSQL_JOB_RETENTION", "a while")]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("ZSQL_JOB_RETENTION") && err.contains("30d"), "{err}");
+}
+
+/// Clustered mode is not in this build: a server given its variables,
 /// any of them, refuses to start and names them, rather than come up
 /// as a single node someone believes is clustered.
 #[test]

@@ -6,11 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use zsql_exec::{run_cache_key, How, Kind, Limits, Local, Objects, Record, Registry, Runs, Status, Submit, DEFAULT_ORG};
+use zsql_exec::{run_cache_key, How, Jobs, Kind, Limits, Objects, Record, Runs, SecretKey, Status, Submit, DEFAULT_ORG};
 
 struct Cluster {
     root: PathBuf,
-    registry: Arc<dyn Registry>,
 }
 
 impl Cluster {
@@ -24,9 +23,7 @@ impl Cluster {
         for i in 0..2_000 {
             insert.execute((i, format!("row {i}"))).unwrap();
         }
-        // One set of records for every node, as a shared database is.
-        let registry: Arc<dyn Registry> = Arc::new(Local::open(&root.join("records")).unwrap());
-        Cluster { root, registry }
+        Cluster { root }
     }
 
     fn store(&self) -> Arc<Objects> {
@@ -34,7 +31,9 @@ impl Cluster {
     }
 
     fn node(&self, name: &str, objects: Option<Arc<Objects>>, limits: impl FnOnce(Limits) -> Limits) -> Runs {
-        Runs::open(&self.root.join(name), self.registry.clone(), objects, limits(Limits::of(name))).unwrap()
+        // One jobs file for every node, as a shared database would be.
+        let jobs = Arc::new(Jobs::open(&self.root.join("jobs.db"), SecretKey::parse(&"ab".repeat(32)).unwrap()).unwrap());
+        Runs::open(&self.root.join(name), jobs, objects, limits(Limits::of(name))).unwrap()
     }
 
     fn submit(&self, sql: &str, tables: &[&str], ttl: u64) -> Submit {
@@ -53,9 +52,15 @@ impl Cluster {
             cache_key: Some(run_cache_key(DEFAULT_ORG, "shop", sql)),
             cache_ttl: zsql_datasource::CacheTtl::For(Duration::from_secs(ttl)),
             fresh: false,
+            timeout: Duration::from_secs(600),
+            max_concurrent: None,
+            priority: 0,
+            parent_id: None,
+            secret: None,
+            request_id: None,
             pool_key: None,
             close_first: None,
-            open: Box::new(move || {
+            open: Box::new(move |_| {
                 let conn =
                     zsql_datasource::Connection { uid: "wh".into(), adapter: "sqlite".into(), file: Some(file), ..Default::default() };
                 zsql_datasource::open(&conn, zsql_datasource::Secrets::default())
@@ -187,10 +192,7 @@ fn a_full_disk_evicts_copies_when_there_is_a_store_and_refuses_when_there_is_not
     let refused = ran(&b, alone.submit("SELECT id FROM t WHERE id < 200", &["t"], 3600));
     assert_eq!(refused.status, Status::Failed);
     let why = refused.error.unwrap();
-    assert!(
-        why.contains("disk is full of results") && why.contains("ZSQL_OBJECT_STORE") && why.contains("ZSQL_LOCAL_CACHE_MAX_PERCENT"),
-        "{why}"
-    );
+    assert!(why.contains("disk is full of results") && why.contains("cache_ttl") && why.contains("ZSQL_LOCAL_CACHE_MAX_PERCENT"), "{why}");
     assert!(b.rows(&kept).is_ok(), "what was there still answers");
     // Once that one has had its time, there is room again.
     b.invalidate(DEFAULT_ORG, None, "wh", &["t".into()]).unwrap();

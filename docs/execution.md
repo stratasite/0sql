@@ -85,11 +85,17 @@ what that means. The rules are the same for both kinds of run.
 
 ## A run
 
-1. The record is written first (`queued`), before anything else.
-2. It takes one of `ZSQL_CONCURRENT_RUNS` seats, or waits. More than
-   `ZSQL_QUEUE_MAX` waiting is refused as busy.
-3. The statement runs for no longer than the datasource's
-   `query_timeout`, then is cancelled. The timeout covers the whole
+1. The job is written first (`queued`), before anything else, in the
+   server's jobs file (`.cache/jobs.db`, `docs/run-lifecycle.md`). The
+   queue is that table: nothing waits in memory.
+2. A worker claims it when one of `ZSQL_CONCURRENT_RUNS` seats is free
+   and its datasource has fewer than `max_concurrent_queries` (40 unless
+   `datasources.yml` or `ZSQL_MAX_CONCURRENT_QUERIES` says) running.
+   Nothing caps the queue: its deadline does.
+3. The deadline is `queued_at` plus the datasource's `query_timeout`:
+   time queued counts. A job still queued at its deadline ends
+   `failed`, reason `timeout`, without running; one claimed late is
+   given only what is left, as its warehouse timeout. The timeout covers the whole
    read, the fetch of its rows included, on every transport. That is
    not yet true of all of them: the paged REST adapters put only the
    statement under it, and MySQL has only the server's limit. Making
@@ -117,22 +123,21 @@ the default.
 
 ## The record
 
-One row per run, in Postgres when `ZSQL_DB` is set (with
-`ZSQL_DB_USER` and `ZSQL_DB_PASSWORD`) and kept locally otherwise. The
-application creates the table; the server never does. A reference DDL
-ships in this repository, and at startup the server checks the table
-and its columns and says what is missing.
-
-No ORM: `tokio-postgres`, already in the build, with `deadpool-postgres`
-for the pool, every statement in one module, behind a `Registry` trait
-with a Postgres and a local implementation.
+One job per run, in the server's own SQLite file, `.cache/jobs.db`,
+which the server makes and migrates; the lifecycle every kind of job
+shares is in `jobs`, what only a statement has in `results`
+(`docs/run-lifecycle.md`). The record a request is answered with joins
+the two. The Postgres table below, `ZSQL_DB` and its `Registry` are
+clustered mode's, which this build does not offer.
 
 | column | |
 |---|---|
 | `id` | unique, made by the server |
 | `type` | `semantic`, `sql` |
 | `status` | `queued`, `running`, `succeeded`, `failed`, `cancelled` |
-| `error` | |
+| `reason` | why it ended so: `source_error`, `timeout`, `node_lost`, `store_error`, `disk_full`, `internal`, `cancelled` |
+| `error` | the same, in prose |
+| `attempts` | how many times a worker took it: 1, or 2 after a restart |
 | `row_count` | rows returned; rows affected for a write |
 | `cache_key` | empty for `sql` |
 | `dirty` | set by invalidation |
@@ -144,15 +149,17 @@ with a Postgres and a local implementation.
 | `row_limit` | the row limit in the SQL (`limit` is a reserved word) |
 | `hostname` | the node running it |
 | `object_store_path` | empty when the result is local only |
-| `created_at`, `queued_at`, `started_at`, `finished_at`, `updated_at`, `cancelled_at`, `expires_at` | |
+| `created_at`, `queued_at`, `started_at`, `finished_at`, `updated_at`, `cancelled_at`, `deadline_at`, `expires_at` | |
 
 A credential is never in it.
 
-**A run nobody is running.** A node refreshes `updated_at` on its runs
-every 10 s. A run that is `queued` or `running` and has not been
-refreshed for 60 s is marked `failed` by whichever node's cleanup sees
-it, with the message that the server restarted and killed in-progress
-queries. A restart keeps every record and reruns nothing.
+**A run nobody is running.** What was queued when the server stopped
+is still queued when it starts. What was running is queued again once
+if it is semantic, inside its deadline and on its first attempt;
+anything else ends `failed`, reason `node_lost`. A stop (SIGTERM) does
+the same for what it was running, a few seconds after it stops taking
+requests. A worker's last word counts only under the attempt it took
+the job as, so a job ended otherwise stays as that left it.
 
 ## The cache
 

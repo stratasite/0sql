@@ -78,13 +78,24 @@ impl ServeArgs {
                 *slot = number(&v, name)?;
             }
         }
-        // The statements the server runs: how many at once, how many
-        // may wait, and the row limit a request with none is given.
+        // The statements the server runs: how many at once, how many of
+        // one datasource's, how long a job is kept once it has ended, and
+        // the row limit a request with none is given. Nothing caps the
+        // queue: a job's deadline, its time queued included, does.
         if let Some(v) = var("ZSQL_CONCURRENT_RUNS") {
             cfg.runs.concurrent = number(&v, "ZSQL_CONCURRENT_RUNS")?;
         }
-        if let Some(v) = var("ZSQL_QUEUE_MAX") {
-            cfg.runs.queue_max = number(&v, "ZSQL_QUEUE_MAX")?;
+        if let Some(v) = var("ZSQL_MAX_CONCURRENT_QUERIES") {
+            cfg.runs.max_concurrent_queries = number(&v, "ZSQL_MAX_CONCURRENT_QUERIES")?.clamp(1, u32::MAX as usize) as u32;
+        }
+        if let Some(v) = var("ZSQL_JOB_RETENTION") {
+            cfg.runs.retention = span(&v, "ZSQL_JOB_RETENTION")?;
+        }
+        // The key a request's own credential is sealed with while its job
+        // waits; without it, a key file in the data directory.
+        if let Some(v) = var("ZSQL_SECRET_KEY") {
+            zsql_exec::SecretKey::parse(&v).map_err(anyhow::Error::msg)?;
+            cfg.runs.secret_key = Some(v);
         }
         if let Some(v) = var("ZSQL_DEFAULT_SQL_LIMIT") {
             cfg.runs.default_sql_limit = Some(number(&v, "ZSQL_DEFAULT_SQL_LIMIT")? as u64).filter(|n| *n > 0);
@@ -216,6 +227,25 @@ fn clustered_variable(name: &str) -> bool {
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// A length of time as a variable spells it: seconds, or a number with
+/// `s`, `m`, `h` or `d`.
+fn span(v: &str, name: &str) -> Result<Duration> {
+    let v = v.trim();
+    let (digits, unit) = match v.char_indices().last() {
+        Some((at, c)) if c.is_ascii_alphabetic() => (&v[..at], c.to_ascii_lowercase()),
+        _ => (v, 's'),
+    };
+    let n: u64 = digits.trim().parse().with_context(|| format!("{name}: {v:?} is not a length of time, as 3600, 30m, 12h or 30d"))?;
+    let secs = match unit {
+        's' => n,
+        'm' => n * 60,
+        'h' => n * 3600,
+        'd' => n * 86_400,
+        _ => bail!("{name}: {v:?} is not a length of time, as 3600, 30m, 12h or 30d"),
+    };
+    Ok(Duration::from_secs(secs))
 }
 
 fn number(v: &str, name: &str) -> Result<usize> {

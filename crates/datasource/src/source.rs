@@ -63,6 +63,15 @@ pub trait Source: Send {
         Ok(())
     }
 
+    /// Gives the next statement on this connection `timeout` in place of
+    /// the datasource's `query_timeout`: what a run that waited in a queue
+    /// has left of its deadline. A connection kept for reuse is handed on
+    /// with the time its next run has, not the time its first one had.
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        let _ = timeout;
+        Ok(())
+    }
+
     /// The adapter's name, for an error that says where it happened.
     fn adapter(&self) -> &str;
 

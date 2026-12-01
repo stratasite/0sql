@@ -21,6 +21,7 @@
 
 mod engine;
 mod error;
+mod jobs;
 pub mod json;
 mod lines;
 mod manifest;
@@ -34,12 +35,14 @@ mod store;
 pub use engine::parse_rfc3339;
 pub use engine::{cache_key, sha256, CacheStatus, Connector, Engine, Limit, Outcome, RunRequest, DEFAULT_CAP, DEFAULT_TTL, NEVER_EXPIRES};
 pub use error::{Error, Result};
+pub use jobs::{now_ms, JobFilter, JobRow, Jobs, SecretKey, MAX_ATTEMPTS};
 pub use lines::rows_file;
 pub use lines::{layout_file, Layout, Lines, Member, LAYOUT_FILE, MEMBER_ROWS, ROWS_FILE};
 pub use manifest::{Column, Lineage, Manifest, Timings, MANIFEST_FORMAT, ROWS_FORMAT};
 pub use objects::{Objects, PREFIX};
 pub use postgres::{Postgres, Settings as PostgresSettings, TABLE};
+pub use record::reason;
 pub use record::{run_cache_key, Kind, Record, Status, DEFAULT_ORG};
-pub use registry::{Local, Registry, RESTARTED};
-pub use runs::{How, Limits, Opener, Runs, Submit};
+pub use registry::Registry;
+pub use runs::{How, Limits, Opened, Opener, Resolver, Runs, Submit, RESTARTED};
 pub use store::{page, Store, Stored, Writing};

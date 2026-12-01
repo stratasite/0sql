@@ -138,6 +138,9 @@ pub(crate) struct App {
     /// The row limit a run is given when its request has none. `None`
     /// leaves it without one: a bound is the caller's to set.
     default_sql_limit: Option<u64>,
+    /// How many of one datasource's statements run at once when it does
+    /// not say.
+    max_concurrent_queries: u32,
     /// Data prep, unless it is turned off.
     prep: Option<Arc<zsql_prep::Prep>>,
 }
@@ -209,18 +212,15 @@ pub(crate) type Shared = Arc<App>;
 /// org may well be called `cache`; an org never starts with a dot.
 pub(crate) const CACHE_DIR: &str = ".cache";
 
-/// The runs of a server whose data is under `data_dir`, with their
-/// records in the database it was given or on this node's disk.
+/// The runs of a server whose data is under `data_dir`, their jobs in
+/// `jobs.db` beside their results.
 pub(crate) fn open_runs(data_dir: &std::path::Path, limits: &RunLimits) -> anyhow::Result<zsql_exec::Runs> {
     let cache = data_dir.join(CACHE_DIR);
-    let registry: Arc<dyn zsql_exec::Registry> = match &limits.db {
-        Some(db) => {
-            let registry = zsql_exec::Postgres::open(db)?;
-            tracing::info!("the records of runs are kept in the {} table of ZSQL_DB", zsql_exec::TABLE);
-            Arc::new(registry)
-        }
-        None => Arc::new(zsql_exec::Local::open(&cache.join("records"))?),
+    let key = match &limits.secret_key {
+        Some(text) => zsql_exec::SecretKey::parse(text).map_err(anyhow::Error::msg)?,
+        None => zsql_exec::SecretKey::in_file(&cache.join("secret.key"))?,
     };
+    let jobs = Arc::new(zsql_exec::Jobs::open(&cache.join("jobs.db"), key)?);
     let objects = match &limits.object_store {
         Some((url, options)) => {
             let objects = zsql_exec::Objects::open(url, options)?;
@@ -231,14 +231,14 @@ pub(crate) fn open_runs(data_dir: &std::path::Path, limits: &RunLimits) -> anyho
     };
     let limits = zsql_exec::Limits {
         concurrent: limits.concurrent,
-        queue_max: limits.queue_max,
+        retention: limits.retention,
         local_max_percent: limits.local_cache_max_percent,
         sweep: limits.cache_sweep,
         pool_max: limits.pool_max,
         pool_idle: limits.pool_idle,
         ..zsql_exec::Limits::of(&hostname())
     };
-    Ok(zsql_exec::Runs::open(&cache.join("results"), registry, objects, limits)?)
+    Ok(zsql_exec::Runs::open(&cache.join("results"), jobs, objects, limits)?)
 }
 
 /// This machine's name, as it calls itself.

@@ -392,6 +392,15 @@ impl WithAdbc {
 }
 
 impl Source for WithAdbc {
+    fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
+        self.rest.set_timeout(timeout)?;
+        self.timeout = timeout;
+        if let State::Open(adbc) = &mut self.state {
+            adbc.timeout = timeout;
+        }
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         self.rest.query(sql, max_rows)
     }

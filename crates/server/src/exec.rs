@@ -168,13 +168,71 @@ pub(crate) fn plan_spec(
     Ok((p.datasource, p.sql))
 }
 
+/// How a job of `kind` opens `datasource`, with what its request sent
+/// over what was deployed: the connection it will open, and the opener,
+/// which sets the statement's timeout to what is left of the job's
+/// deadline when it is called. What a request does once, and what a
+/// restart does again for a job queued before it.
+fn opened(
+    app: &Shared,
+    (org, uid, branch): (&str, &str, &str),
+    kind: Kind,
+    datasource: &str,
+    sent: &Map<String, Value>,
+) -> Result<(zsql_datasource::Connection, zsql_exec::Opened), ApiError> {
+    let (mut conn, secrets) = connection_of(app, (org, uid, branch), datasource, None, sent, None)?;
+    let (pool_key, close_first) = match kind {
+        // What a statement may do is the database's to say, through the
+        // credential it is run with: nothing here checks it.
+        Kind::Semantic => {
+            conn.access = zsql_datasource::Access::Unchecked;
+            (Some(pool_key(org, uid, &conn, &secrets)), None)
+        }
+        // DuckDB cannot be open for reading and for writing at once in
+        // one process, and a writable connection has its file to itself.
+        // So the connections kept for reading are closed first, and this
+        // one is not kept: the next run opens for reading again.
+        Kind::Sql => {
+            conn.access = zsql_datasource::Access::Writable;
+            let in_process = conn.adapter == "duckdb";
+            ((!in_process).then(|| pool_key(org, uid, &conn, &secrets)), in_process.then(|| pool_scope(org, uid, &conn.uid)))
+        }
+    };
+    let opening = conn.clone();
+    let open: zsql_exec::Opener = Box::new(move |budget| {
+        let mut conn = opening;
+        conn.query_timeout = Some(zsql_datasource::timeout_secs(budget));
+        zsql_datasource::open(&conn, secrets)
+    });
+    Ok((conn, zsql_exec::Opened { open, pool_key, close_first }))
+}
+
+/// What opens the datasource of a job queued before a restart: the
+/// model as it is deployed now, with the connection its request sent,
+/// kept sealed until then.
+pub(crate) fn resolver(app: &Shared) -> zsql_exec::Resolver {
+    let app = std::sync::Arc::downgrade(app);
+    std::sync::Arc::new(move |record: &Record, sent: Option<Vec<u8>>| {
+        let app = app.upgrade().ok_or("the server is stopping")?;
+        let sent: Map<String, Value> = match sent {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("its request's connection could not be read: {e}"))?,
+            None => Map::new(),
+        };
+        let scope = (record.org_uid.as_str(), record.project_uid.as_str(), record.branch.as_str());
+        opened(&app, scope, record.kind, &record.datasource_uid, &sent).map(|(_, opened)| opened).map_err(|e| e.2)
+    })
+}
+
+/// The connection a request sent, to keep sealed with its job: `None`
+/// when it sent none and the deployed one is what opens it.
+fn kept(sent: &Map<String, Value>) -> Option<Vec<u8>> {
+    (!sent.is_empty()).then(|| serde_json::to_vec(sent).unwrap_or_default())
+}
+
 fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> Result<(Record, How, Duration), ApiError> {
     let Planned { model, spec, sql, datasource, row_limit } = plan(app, (org, uid, branch), &req)?;
 
-    let (mut conn, secrets) = connection_of(app, (org, uid, branch), &datasource, None, &req.connection, None)?;
-    // What a statement may do is the database's to say, through the
-    // credential it is run with: nothing here checks it.
-    conn.access = zsql_datasource::Access::Unchecked;
+    let (conn, opened) = opened(app, (org, uid, branch), Kind::Semantic, &datasource, &req.connection)?;
     let wait = wait_of(req.wait, conn.wait())?;
     // The request's TTL over the datasource's. One that keeps nothing
     // is neither looked up nor found.
@@ -198,12 +256,24 @@ fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> 
             cache_key,
             cache_ttl: ttl,
             fresh: req.fresh,
-            pool_key: Some(pool_key(org, uid, &conn, &secrets)),
-            close_first: None,
-            open: Box::new(move || zsql_datasource::open(&conn, secrets)),
+            timeout: conn.timeout(),
+            max_concurrent: Some(cap_of(app, &conn)),
+            priority: 0,
+            parent_id: None,
+            secret: kept(&req.connection),
+            request_id: None,
+            pool_key: opened.pool_key,
+            close_first: opened.close_first,
+            open: opened.open,
         })
         .map_err(internal)?;
     Ok((record, how, wait))
+}
+
+/// How many of a datasource's statements run at once: its own
+/// `max_concurrent_queries`, or the server's default.
+fn cap_of(app: &Shared, conn: &zsql_datasource::Connection) -> u32 {
+    conn.max_concurrent_queries.filter(|n| *n > 0).map_or(app.max_concurrent_queries, |n| n.min(u32::MAX as i64) as u32)
 }
 
 /// What a connection may be reused under: everything about where it
@@ -253,14 +323,8 @@ fn submit_sql(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlExecRequ
     if !zsql_datasource::single_statement(&req.sql) {
         return Err(invalid("sql is one statement: send each of several in a request of its own"));
     }
-    let (mut conn, secrets) = connection_of(app, (org, uid, branch), req.datasource.trim(), None, &req.connection, None)?;
-    conn.access = zsql_datasource::Access::Writable;
+    let (conn, opened) = opened(app, (org, uid, branch), Kind::Sql, req.datasource.trim(), &req.connection)?;
     let wait = wait_of(req.wait, conn.wait())?;
-    // DuckDB cannot be open for reading and for writing at once in one
-    // process, and a writable connection has its file to itself. So the
-    // connections kept for reading are closed first, and this one is
-    // not kept: the next run opens for reading again.
-    let in_process = conn.adapter == "duckdb";
     let (record, _) = app
         .runs
         .submit(Submit {
@@ -277,9 +341,15 @@ fn submit_sql(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlExecRequ
             cache_key: None,
             cache_ttl: zsql_exec::DEFAULT_TTL,
             fresh: true,
-            pool_key: (!in_process).then(|| pool_key(org, uid, &conn, &secrets)),
-            close_first: in_process.then(|| pool_scope(org, uid, &conn.uid)),
-            open: Box::new(move || zsql_datasource::open(&conn, secrets)),
+            timeout: conn.timeout(),
+            max_concurrent: Some(cap_of(app, &conn)),
+            priority: 0,
+            parent_id: None,
+            secret: kept(&req.connection),
+            request_id: None,
+            pool_key: opened.pool_key,
+            close_first: opened.close_first,
+            open: opened.open,
         })
         .map_err(internal)?;
     Ok((record, wait))

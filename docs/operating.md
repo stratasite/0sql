@@ -500,7 +500,8 @@ Everything the server keeps lives in one data directory: `--data-dir`,
 | `<org>/<project>/<branch>/secrets.json` | the secrets the branch's datasources were deployed with, in the clear, readable by the server's user alone; absent when there are none |
 | `lock` | held by the running server; its pid, address and public URL, which `zsql server status` reads |
 | `.cache/results/` | the rows of each run the server made: gzipped JSON lines (`rows.jsonl.gz`) and their layout (`rows.json`) each |
-| `.cache/records/` | the record of each run, when the records are not in a database |
+| `.cache/jobs.db` | every job (runs of statements, with what each returned) in SQLite, made and migrated by the server; `docs/run-lifecycle.md` |
+| `.cache/secret.key` | the key a request's own credential is sealed with while its job waits, made at first start when `ZSQL_SECRET_KEY` is unset; readable by the server's user alone |
 | `<org>/<project>/.datasets/` | the project's sources and their snapshots, datasets and their output versions, and the records of runs (`docs/ingestion.md`). Never taken for a branch; removed with the project |
 | `.cache/prep/` | where a data prep engine spills what does not fit in its memory |
 | `.cache/blends/` | the answers of blends, kept by the model's SQL, each dataset's id and version, and the joins; a dataset's delete removes the ones that read it |
@@ -529,7 +530,9 @@ same thing. The ones an operator sets:
 | `ZSQL_POOL_MAX` | warehouse connections kept open for reuse, across every datasource; 200. A connection is reused only by a run with the same datasource, settings and credential |
 | `ZSQL_POOL_IDLE_SECS` | how long a connection nothing uses is kept; 60 |
 | `ZSQL_CONCURRENT_RUNS` | how many statements run at once; 100 |
-| `ZSQL_QUEUE_MAX` | how many runs may wait for a seat before the next is refused as busy; 5,000 |
+| `ZSQL_MAX_CONCURRENT_QUERIES` | how many of one datasource's statements run at once when its `max_concurrent_queries` does not say; 40 |
+| `ZSQL_JOB_RETENTION` | how long a job is kept once it has ended, unless its result still answers: seconds, or `30m`, `12h`, `30d`; 30 days |
+| `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | the row limit a run is given when its request has none; unset, which is no limit |
 | `ZSQL_DATASETS` | `off` turns datasets (data prep, `docs/ingestion.md`) off; on by default |
 | `ZSQL_DATASET_MAX_ROWS`, `ZSQL_DATASET_MAX_BYTES` | the most rows and bytes a snapshot or a dataset's output holds, bytes counted as the zstd Parquet file kept; a million and 256 MB |

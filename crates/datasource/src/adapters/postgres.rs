@@ -167,6 +167,13 @@ impl Postgres {
 }
 
 impl Source for Postgres {
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        let set = format!("SET statement_timeout TO {}", timeout.as_millis());
+        self.runtime.block_on(self.client.simple_query(&set)).map_err(|e| Error::Connect(self.uid.clone(), crate::chain(&e)))?;
+        self.timeout = timeout;
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         let mut kept = Capped::new(&self.uid, max_rows);
         self.read(sql, &mut kept)?;
