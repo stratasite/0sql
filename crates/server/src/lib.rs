@@ -241,23 +241,9 @@ pub(crate) fn open_runs(data_dir: &std::path::Path, limits: &RunLimits) -> anyho
         sweep: limits.cache_sweep,
         pool_max: limits.pool_max,
         pool_idle: limits.pool_idle,
-        ..zsql_exec::Limits::of(&hostname())
+        ..zsql_exec::Limits::of(&zsql_exec::hostname())
     };
     Ok(zsql_exec::Runs::open(&cache.join("results"), jobs, objects, limits)?)
-}
-
-/// This machine's name, as it calls itself.
-fn hostname() -> String {
-    let mut buffer = [0u8; 256];
-    // SAFETY: the buffer is ours and its length is what is passed; the
-    // name is read back only up to the first NUL.
-    let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
-    let name: String = if named { buffer.iter().take_while(|b| **b != 0).map(|b| *b as char).collect() } else { String::new() };
-    if name.is_empty() {
-        "localhost".to_string()
-    } else {
-        name
-    }
 }
 
 /// Runs work that would hold a runtime thread for seconds on a blocking

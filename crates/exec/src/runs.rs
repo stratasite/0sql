@@ -175,7 +175,8 @@ struct State {
 /// own, so a request never waits on the file. Past the bound a row is
 /// dropped and counted, never waited for.
 struct RequestLog {
-    tx: std::sync::mpsc::SyncSender<crate::jobs::RequestRow>,
+    store: Arc<crate::requests::Requests>,
+    tx: std::sync::mpsc::SyncSender<crate::requests::RequestRow>,
     dropped: AtomicU64,
 }
 
@@ -247,8 +248,9 @@ impl Runs {
                 "statements in progress when the server stopped were queued again, or ended when they may not run again"
             );
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<crate::jobs::RequestRow>(REQUESTS_WAITING);
-        let writer = jobs.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<crate::requests::RequestRow>(REQUESTS_WAITING);
+        let requests = Arc::new(crate::requests::Requests::open(&jobs.path().with_file_name("requests.db"))?);
+        let writer = requests.clone();
         std::thread::Builder::new()
             .name("zsql-requests".into())
             .spawn(move || {
@@ -257,7 +259,7 @@ impl Runs {
                     std::thread::sleep(Duration::from_millis(250));
                     let mut batch = vec![first];
                     batch.extend(rx.try_iter().take(REQUESTS_WAITING));
-                    if let Err(e) = writer.log_requests(&batch) {
+                    if let Err(e) = writer.log(&batch) {
                         tracing::warn!(rows = batch.len() as u64, "requests could not be logged: {e}");
                     }
                 }
@@ -265,7 +267,7 @@ impl Runs {
             .map_err(|e| Error::Io("a thread for the request log".into(), e))?;
         let inner = Arc::new(Inner {
             jobs,
-            requests: RequestLog { tx, dropped: AtomicU64::new(0) },
+            requests: RequestLog { store: requests, tx, dropped: AtomicU64::new(0) },
             store,
             objects,
             pool: Mutex::default(),
@@ -567,10 +569,15 @@ impl Runs {
 
     /// Logs a request, without waiting: dropped and counted when the log
     /// is too far behind.
-    pub fn log_request(&self, row: crate::jobs::RequestRow) {
+    pub fn log_request(&self, row: crate::requests::RequestRow) {
         if self.inner.requests.tx.try_send(row).is_err() {
             self.inner.requests.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// The request log.
+    pub fn requests(&self) -> &Arc<crate::requests::Requests> {
+        &self.inner.requests.store
     }
 
     /// Request rows dropped since the server started.
@@ -916,7 +923,7 @@ impl Inner {
         }
         self.used.store(self.on_disk().iter().map(|f| f.2).sum(), Ordering::Relaxed);
         let forgotten = self.jobs.prune(self.limits.retention)?;
-        self.jobs.prune_requests(self.limits.retention)?;
+        self.requests.store.prune(self.limits.retention)?;
         if cleared > 0 || forgotten > 0 {
             tracing::info!(results = cleared, jobs = forgotten as u64, "results that no longer answer were cleared away");
         }

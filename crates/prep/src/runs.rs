@@ -749,6 +749,29 @@ impl Prep {
         self.start(&scope, job, attempt, keys).map(Some)
     }
 
+    /// Ends a job its worker could not carry out, under the attempt it
+    /// was taken as, and says why in its record: what every way a take-up
+    /// can fail comes to, so none is left running.
+    pub fn end_job(&self, job: &str, attempt: u32, reason: &str, why: &str) {
+        match self.jobs.end(job, attempt, zsql_exec::Status::Failed, Some(reason), Some(why)) {
+            Ok(true) => {
+                if let Ok(Some(row)) = self.jobs.prep(job) {
+                    let mut r = self.record_in(&row);
+                    r.state = RunState::Failed;
+                    r.reason = Some(reason.to_string());
+                    r.error = Some(why.to_string());
+                    r.summary = format!("Failed: {why}");
+                    r.ended = Some(time::now());
+                    self.save(job, &r);
+                }
+                tracing::warn!("prep job {job} was ended: {why}");
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("prep job {job} could not be ended: {e}"),
+        }
+        lock(&self.taken).remove(job);
+    }
+
     /// What a run was asked as, for a worker taking up its job.
     pub fn asked(&self, job: &str) -> Result<Option<(Scope, Asked)>> {
         let Some(row) = self.jobs.prep(job).map_err(|e| Error::Internal(format!("jobs: {e}")))? else { return Ok(None) };
@@ -860,6 +883,7 @@ impl Prep {
             (false, false) => format!("Pulling {}.", record::listed(&pulling)),
         };
         self.save(job, &r);
+        lock(&self.taken).insert(job.to_string());
         Ok(Ticket {
             scope: scope.clone(),
             id: row.run_id,
@@ -944,6 +968,7 @@ impl Prep {
                 r.summary = "Queued again, to resume where it stopped when the server starts.".into();
                 self.save(&ticket.job, &r);
                 self.release(&ticket.dir);
+                lock(&self.taken).remove(&ticket.job);
                 return Some(r);
             }
             r.state = RunState::Failed;
@@ -1029,6 +1054,8 @@ impl Prep {
                 if let Err(e) = self.jobs.set_prep_record(job, &text) {
                     tracing::warn!("run {} could not be recorded: {e}", r.id);
                 }
+                // Its record is whole now: a waiter reads it again.
+                self.jobs.signal(job);
             }
             Err(e) => tracing::warn!("run {} could not be recorded: {e}", r.id),
         }
@@ -1044,10 +1071,13 @@ impl Prep {
             RunState::Cancelled => zsql_exec::Status::Cancelled,
             _ => zsql_exec::Status::Failed,
         };
+        // The record first, whole, then the job: a waiter woken by the job
+        // ending reads the record as it ended.
+        self.save(&ticket.job, &r);
         let ended =
             self.jobs.end(&ticket.job, ticket.attempt, status, r.reason.as_deref(), r.error.as_deref().or(Some(r.summary.as_str())));
         match ended {
-            Ok(true) => self.save(&ticket.job, &r),
+            Ok(true) => {}
             // Ended otherwise first (cancelled, or past its deadline): the
             // job says how, and the record follows it.
             Ok(false) => {
@@ -1070,6 +1100,7 @@ impl Prep {
         }
         self.last_run(&ticket.dir, &r);
         self.release(&ticket.dir);
+        lock(&self.taken).remove(&ticket.job);
         tracing::info!("run {} of {} in {}/{}: {:?}", r.id, r.dataset, ticket.scope.org, ticket.scope.project, r.state);
         r
     }

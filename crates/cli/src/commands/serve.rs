@@ -153,6 +153,9 @@ impl ServeArgs {
             if let Some(v) = var("ZSQL_PREP_TIMEOUT") {
                 d.run_timeout = span(&v, "ZSQL_PREP_TIMEOUT")?;
             }
+            if let Some(v) = var("ZSQL_PREP_AT_ONCE") {
+                d.at_once = number(&v, "ZSQL_PREP_AT_ONCE")?.max(1);
+            }
         }
         let tools = var("ZSQL_MCP_TOOLS").map(|v| v.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect());
         cfg.mcp = McpSettings::new(file("ZSQL_MCP_PROMPTS")?.as_deref(), file("ZSQL_MCP_SPEC_SCHEMA")?.as_deref(), tools)

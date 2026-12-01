@@ -2360,6 +2360,7 @@ async fn the_jobs_and_the_request_log_through_their_routes() {
     assert!(failed["error"].as_str().is_some_and(|e| !e.is_empty()), "{failed}");
     let body = failed["body"].as_str().unwrap();
     assert!(body.contains("no_such_field") && !body.contains("s3cret") && !body.contains("connection"), "{body}");
+    assert!(s.data_dir.join(".cache/requests.db").exists(), "the log is a file of its own");
     assert!(rows.iter().filter(|r| r["http_status"] == 200).all(|r| r.get("body").is_none()), "a success keeps no body");
     let by_job = s.get(&format!("/requests?job_id={}", first.body["id"].as_str().unwrap())).await;
     assert_eq!(by_job.body["requests"].as_array().unwrap().len(), 2, "the run and the hit it answered: {}", by_job.body);
@@ -2375,9 +2376,28 @@ async fn the_jobs_and_the_request_log_through_their_routes() {
     assert_eq!(s.get("/orgs/acme/jobs").await.body["jobs"], json!([]));
     assert_eq!(s.get(&format!("/orgs/acme/jobs/{}", first.body["id"].as_str().unwrap())).await.status, StatusCode::NOT_FOUND);
 
+    // A long refused request is kept only in part; a time that is not one
+    // is refused, not a crash.
+    let long = s.post(&run, ask(&format!("no_such_field_{}", "x".repeat(10_000)))).await;
+    assert!(long.status.is_client_error());
+    assert_eq!(s.get("/jobs?since=7%C3%A9").await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.get("/jobs?since=99999999999999d").await.status, StatusCode::BAD_REQUEST);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let r = s.get("/requests?limit=100").await;
+        let kept: Vec<&str> = r.body["requests"].as_array().unwrap().iter().filter_map(|r| r["body"].as_str()).collect();
+        if let Some(cut) = kept.iter().find(|b| b.len() > 4000) {
+            assert!(cut.ends_with("…(cut)") && cut.len() < 4200, "{cut}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the long request was never logged: {}", r.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
     let status = s.get("/status").await;
     assert_eq!(status.status, StatusCode::OK, "{}", status.body);
     assert!(status.body["result_bytes"].as_u64().unwrap() > 0 && status.body["requests_dropped"] == 0, "{}", status.body);
+    assert_eq!(status.body["prep"]["at_once"], 4, "{}", status.body);
 }
 
 /// Two hundred requests waiting on one run read its record when it

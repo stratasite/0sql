@@ -1846,6 +1846,30 @@ mod recovery_tests {
         assert!(!prep.session_file(&job).exists(), "its session goes with the success");
     }
 
+    /// A run recorded running here that nothing here carries out is
+    /// ended by the reaper, with its record saying so; one being carried
+    /// out is left alone.
+    #[test]
+    fn a_prep_job_left_running_with_nothing_carrying_it_out_is_ended() {
+        let (_dir, prep) = prep();
+        let ann = scope();
+        let (s, d) = upload(&prep, &ann, BUDGET);
+        let g = steps_graph(&s.id, json!([]));
+        let Now::Started(t) =
+            begin_now(&prep, &ann, RunRequest { id: "left".into(), dataset: d.id.clone(), graph: g }, &Keys::new(ANN)).unwrap()
+        else {
+            panic!()
+        };
+        prep.reap(std::time::Duration::ZERO);
+        assert_eq!(prep.run(&ann, "left").unwrap().state, RunState::Running, "carried out here");
+        // Its take-up is lost without a word.
+        crate::lock(&prep.taken).remove(&t.job);
+        prep.reap(std::time::Duration::ZERO);
+        let r = prep.run(&ann, "left").unwrap();
+        assert_eq!((r.state, r.reason.as_deref()), (RunState::Failed, Some("internal")), "{}", r.summary);
+        assert!(r.summary.contains("nothing on this server"), "{}", r.summary);
+    }
+
     /// A cancel stops a run before its next node, and a queued one before
     /// it starts.
     #[test]

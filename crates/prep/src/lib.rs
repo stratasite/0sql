@@ -119,6 +119,8 @@ pub struct Settings {
     pub engine: EngineLimits,
     /// How long a run may take, its time queued and its pulls included.
     pub run_timeout: std::time::Duration,
+    /// How many runs are carried out at once.
+    pub at_once: usize,
 }
 
 impl Settings {
@@ -129,6 +131,7 @@ impl Settings {
             max_bytes: 256 << 20,
             engine: EngineLimits { memory: "1GB".into(), threads: 2, spill: data_dir.join(".cache").join("prep"), job: engine::JOB_LIMIT },
             run_timeout: std::time::Duration::from_secs(3600),
+            at_once: 4,
         }
     }
 }
@@ -221,6 +224,9 @@ pub struct Prep {
     pub(crate) jobs: std::sync::Arc<zsql_exec::Jobs>,
     /// This server's name, kept with each job it records.
     pub(crate) hostname: String,
+    /// The prep jobs taken up here and not yet ended or queued again:
+    /// what the reaper compares with what is recorded running.
+    pub(crate) taken: Mutex<HashSet<String>>,
 }
 
 /// How long a run waits for another job on a source it pulled to end.
@@ -273,7 +279,8 @@ impl Prep {
             suspended: Mutex::new(HashSet::new()),
             recovered: Mutex::new(recovery::Recovered::default()),
             jobs,
-            hostname: hostname(),
+            hostname: zsql_exec::hostname(),
+            taken: Mutex::new(HashSet::new()),
         };
         let recovered = prep.recover();
         if recovered.swept > 0 || !recovered.interrupted.is_empty() {
@@ -365,6 +372,37 @@ impl Prep {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         tracing::info!("data prep stopped: {} job(s) and {} run(s) interrupted", busy.len(), runs.len());
+    }
+
+    /// This server's name, as its jobs are recorded under.
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    /// Prep runs being carried out here now.
+    pub fn running_here(&self) -> usize {
+        lock(&self.taken).len()
+    }
+
+    /// Bytes the kept sessions of runs take on disk.
+    pub fn session_bytes(&self) -> u64 {
+        std::fs::read_dir(self.engine.spill_root().join("runs"))
+            .map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+            .unwrap_or(0)
+    }
+
+    /// Ends prep jobs recorded running on this server that nothing here
+    /// carries out (left by a take-up that could not end them), once they
+    /// have been running `left_after`: they would hold their dataset.
+    pub fn reap(&self, left_after: std::time::Duration) {
+        let Ok(running) = self.jobs.running(&["prep"], &self.hostname) else { return };
+        let before = zsql_exec::now_ms() - left_after.as_millis() as i64;
+        for (job, attempt, started) in running {
+            if started > before || lock(&self.taken).contains(&job) {
+                continue;
+            }
+            self.end_job(&job, attempt, zsql_exec::reason::INTERNAL, "nothing on this server was carrying it out any more");
+        }
     }
 
     /// The jobs its runs are kept in.
@@ -745,7 +783,7 @@ impl Prep {
 
     /// Sessions of runs that will not resume: kept a day after a failure,
     /// for a resend, and gone after that or once the run is over.
-    pub(crate) fn sweep_sessions(&self) {
+    pub fn sweep_sessions(&self) {
         let dir = self.engine.spill_root().join("runs");
         let Ok(entries) = std::fs::read_dir(&dir) else { return };
         for e in entries.flatten() {
@@ -778,11 +816,6 @@ impl Prep {
             let _ = store::write_json(&path, &d);
         }
     }
-}
-
-/// This machine's name, as it calls itself.
-fn hostname() -> String {
-    std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "localhost".into())
 }
 
 /// The graph of a dataset that is a source as it is.

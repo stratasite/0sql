@@ -562,21 +562,36 @@ pub(crate) async fn run(
     };
     // Answered when it is over, or as it stands when the wait is up; it
     // goes on either way, and GET /runs/{id} says how it ended.
+    // Read again when its job moves, and once a second besides.
     let until = std::time::Instant::now() + wait;
+    let watch = app.runs.jobs().watch(&job);
     loop {
+        let changed = watch.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let (prep, scope, asked) = (prep.clone(), scope.clone(), id.clone());
         let r = blocking(move || Ok(prep.run(&scope, &asked)?)).await?;
-        if r.state.is_final() || std::time::Instant::now() >= until {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if r.state.is_final() || left.is_zero() {
             let mut response = answered(&r);
             response.extensions_mut().insert(crate::jobs::Outcome { outcome: "queued", job: Some(job) });
             return Ok(response);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::select! {
+            () = &mut changed => {}
+            () = tokio::time::sleep(left.min(Duration::from_secs(1))) => {}
+        }
     }
 }
 
-/// How many prep runs a server carries out at once.
-const PREP_AT_ONCE: usize = 4;
+/// How often the worker looks for prep jobs left running with nothing
+/// carrying them out, and sweeps the sessions of runs that will not
+/// resume.
+const PREP_REAP_EVERY: Duration = Duration::from_secs(30);
+const PREP_SWEEP_EVERY: Duration = Duration::from_secs(600);
+/// How long a prep job may be recorded running here with nothing here
+/// carrying it out before it is ended.
+const PREP_LEFT_AFTER: Duration = Duration::from_secs(60);
 
 /// Starts the worker that takes queued prep runs up in their turn, one
 /// run of a dataset at a time: what the run route queues, and what a
@@ -585,15 +600,31 @@ pub(crate) fn start_worker(app: &Shared) {
     let (Some(prep), Ok(handle)) = (app.prep.clone(), tokio::runtime::Handle::try_current()) else { return };
     let app = Arc::downgrade(app);
     handle.spawn(async move {
-        let seats = Arc::new(tokio::sync::Semaphore::new(PREP_AT_ONCE));
+        let seats = Arc::new(tokio::sync::Semaphore::new(prep.settings().at_once.max(1)));
+        let (mut reaped, mut swept) = (std::time::Instant::now(), std::time::Instant::now());
         loop {
             if prep.is_stopping() {
                 return;
             }
+            if reaped.elapsed() >= PREP_REAP_EVERY || swept.elapsed() >= PREP_SWEEP_EVERY {
+                let sweep = swept.elapsed() >= PREP_SWEEP_EVERY;
+                let p = prep.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    p.reap(PREP_LEFT_AFTER);
+                    if sweep {
+                        p.sweep_sessions();
+                    }
+                })
+                .await;
+                reaped = std::time::Instant::now();
+                if sweep {
+                    swept = std::time::Instant::now();
+                }
+            }
             let Ok(seat) = seats.clone().acquire_owned().await else { return };
             let Some(app) = app.upgrade() else { return };
-            let jobs = app.runs.jobs().clone();
-            let claimed = tokio::task::spawn_blocking(move || jobs.claim(&["prep"], "prep", true)).await;
+            let (jobs, host) = (app.runs.jobs().clone(), prep.hostname().to_string());
+            let claimed = tokio::task::spawn_blocking(move || jobs.claim(&["prep"], &host, true)).await;
             match claimed {
                 Ok(Ok(Some((job, attempt)))) => {
                     let prep = prep.clone();
@@ -619,14 +650,12 @@ pub(crate) fn start_worker(app: &Shared) {
 /// A claimed prep run, taken up: what it was asked as, what its query
 /// sources plan to now, then carried to its end.
 async fn take_up(app: Shared, prep: Arc<Prep>, job: String, attempt: u32) {
-    let fail = |prep: Arc<Prep>, job: String, why: String| async move {
-        tracing::warn!("prep job {job} could not be taken up: {why}");
-        let jobs = prep.jobs();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = jobs.end(&job, attempt, zsql_exec::Status::Failed, Some(zsql_exec::reason::NODE_LOST), Some(&why));
-        })
-        .await;
+    // Every way a take-up fails ends the job and says why: none is left
+    // running to hold its dataset.
+    let fail = |prep: Arc<Prep>, job: String, reason: &'static str, why: String| async move {
+        let _ = tokio::task::spawn_blocking(move || prep.end_job(&job, attempt, reason, &format!("it could not be taken up: {why}"))).await;
     };
+    use zsql_exec::reason::{INTERNAL, INVALID, NODE_LOST};
     let asked = {
         let (prep, job) = (prep.clone(), job.clone());
         tokio::task::spawn_blocking(move || prep.asked(&job)).await
@@ -634,26 +663,31 @@ async fn take_up(app: Shared, prep: Arc<Prep>, job: String, attempt: u32) {
     let (scope, asked) = match asked {
         Ok(Ok(Some(found))) => found,
         Ok(Ok(None)) => return,
-        Ok(Err(e)) => return fail(prep, job, e.to_string()).await,
-        Err(e) => return fail(prep, job, e.to_string()).await,
+        Ok(Err(e)) => return fail(prep, job, INTERNAL, e.to_string()).await,
+        Err(e) => return fail(prep, job, INTERNAL, e.to_string()).await,
     };
     let context: Option<SecurityContext> = serde_json::from_value(asked.carried["context"].clone()).ok().flatten();
     let connection: Map<String, Value> = match app.runs.jobs().secret(&job) {
         Ok(Some(Ok(bytes))) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Ok(Some(Err(why))) => return fail(prep, job, why).await,
+        Ok(Some(Err(why))) => return fail(prep, job, NODE_LOST, why).await,
         Ok(None) => Map::new(),
-        Err(e) => return fail(prep, job, e.to_string()).await,
+        Err(e) => return fail(prep, job, INTERNAL, e.to_string()).await,
     };
     let keys = match keys(&app, &prep, &scope, &asked.graph, &context).await {
         Ok(keys) => keys,
-        Err(e) => return fail(prep, job, e.2).await,
+        Err(e) => return fail(prep, job, INVALID, e.2).await,
     };
     let started = {
         let (prep, scope, job) = (prep.clone(), scope.clone(), job.clone());
         tokio::task::spawn_blocking(move || prep.start(&scope, &job, attempt, &keys)).await
     };
-    // A start that failed has ended the run, and says why in its record.
-    let Ok(Ok(ticket)) = started else { return };
+    // A start that failed in its checks has ended the run and said why;
+    // any other failure is ended here (a no-op when it already was).
+    let ticket = match started {
+        Ok(Ok(ticket)) => ticket,
+        Ok(Err(e)) => return fail(prep, job, INTERNAL, e.to_string()).await,
+        Err(e) => return fail(prep, job, INTERNAL, e.to_string()).await,
+    };
     carry_out(app, prep, ticket, context, connection).await;
 }
 

@@ -265,6 +265,20 @@ pub fn cache_key(datasource_uid: &str, adapter: &str, identity: Option<&str>, sq
     sha256(&format!("{datasource_uid}\n{adapter}\n{}\n{sql}\n{}", identity.unwrap_or(""), context_digest.unwrap_or("")))
 }
 
+/// This machine's name, as it calls itself.
+pub fn hostname() -> String {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is ours and its length is what is passed; the
+    // name is read back only up to the first NUL.
+    let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
+    let name: String = if named { buffer.iter().take_while(|b| **b != 0).map(|b| *b as char).collect() } else { String::new() };
+    if name.is_empty() {
+        "localhost".to_string()
+    } else {
+        name
+    }
+}
+
 /// The SHA-256 of a text, in hex: for a key made of things that should
 /// not be kept as they are.
 pub fn sha256(text: &str) -> String {

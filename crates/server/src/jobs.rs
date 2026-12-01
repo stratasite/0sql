@@ -46,16 +46,18 @@ fn when(text: Option<&str>, name: &str) -> Result<Option<i64>, ApiError> {
     if let Some(secs) = zsql_exec::parse_rfc3339(text) {
         return Ok(Some(secs as i64 * 1000));
     }
-    let (digits, unit) = text.split_at(text.len() - 1);
-    let n: i64 = digits.parse().map_err(|_| invalid(format!("{name} is an RFC 3339 time or a span back from now: 30m, 24h, 7d")))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
-        _ => return Err(invalid(format!("{name} is an RFC 3339 time or a span back from now: 30m, 24h, 7d"))),
+    let refused = || invalid(format!("{name} is an RFC 3339 time or a span back from now: 30m, 24h, 7d"));
+    let Some((at, unit)) = text.char_indices().last() else { return Err(refused()) };
+    let n: i64 = text[..at].parse().map_err(|_| refused())?;
+    let per = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
+        _ => return Err(refused()),
     };
-    Ok(Some(zsql_exec::now_ms() - secs * 1000))
+    let ms = n.checked_mul(per).and_then(|s| s.checked_mul(1000)).ok_or_else(refused)?;
+    Ok(Some(zsql_exec::now_ms().saturating_sub(ms)))
 }
 
 fn page(limit: Option<usize>) -> Result<usize, ApiError> {
@@ -132,10 +134,10 @@ pub(crate) struct SummaryQuery {
 pub(crate) async fn summary(State(app): State<Shared>, Org(org): Org, Search(q): Search<SummaryQuery>) -> Result<Json<Value>, ApiError> {
     let since = when(Some(q.since.as_deref().unwrap_or("24h")), "since")?.unwrap_or(0);
     let filter = JobFilter { project_uid: q.project.clone(), datasource_uid: q.datasource, since: Some(since), ..JobFilter::default() };
-    let jobs = app.runs.jobs().clone();
+    let (jobs, requests) = (app.runs.jobs().clone(), app.runs.requests().clone());
     blocking(move || {
         let mut out = jobs.summary(&org, &filter).map_err(internal)?;
-        let outcomes = jobs.outcomes(&org, q.project.as_deref(), since).map_err(internal)?;
+        let outcomes = requests.outcomes(&org, q.project.as_deref(), since).map_err(internal)?;
         let n = |k: &str| outcomes.get(k).and_then(Value::as_i64).unwrap_or(0);
         let looked = n("hit") + n("attached") + n("started");
         out["requests"] = json!({
@@ -232,8 +234,8 @@ pub(crate) async fn requests(State(app): State<Shared>, Org(org): Org, Search(q)
         until: when(q.until.as_deref(), "until")?,
     };
     let limit = page(q.limit)?;
-    let jobs = app.runs.jobs().clone();
-    let rows = blocking(move || jobs.requests(&org, &filter, q.cursor, limit).map_err(internal)).await?;
+    let requests = app.runs.requests().clone();
+    let rows = blocking(move || requests.list(&org, &filter, q.cursor, limit).map_err(internal)).await?;
     let next = (rows.len() == limit).then(|| rows.last().and_then(|r| r.seq)).flatten();
     Ok(Json(json!({ "requests": rows, "next_cursor": next })))
 }
@@ -243,9 +245,15 @@ pub(crate) async fn requests(State(app): State<Shared>, Org(org): Org, Search(q)
 /// results take, what is queued and running, and request rows dropped.
 pub(crate) async fn status(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
     let runs = app.runs.clone();
+    let app = app.clone();
     blocking(move || {
         let (workers, running) = runs.workers();
+        let prep = app
+            .prep
+            .as_ref()
+            .map(|p| json!({ "at_once": p.settings().at_once, "running_here": p.running_here(), "session_bytes": p.session_bytes() }));
         Ok(Json(json!({
+            "prep": prep,
             "version": env!("CARGO_PKG_VERSION"),
             "workers": workers,
             "running_here": running,
@@ -265,6 +273,9 @@ pub(crate) struct Outcome {
     pub(crate) outcome: &'static str,
     pub(crate) job: Option<String>,
 }
+
+/// The most of a failed request's body the log keeps.
+const BODY_KEPT: usize = 4096;
 
 /// The id a request is logged under, returned in this header.
 pub(crate) const REQUEST_ID: &str = "zsql-request-id";
@@ -307,7 +318,9 @@ pub(crate) async fn logged(State(app): State<Shared>, req: axum::extract::Reques
     }
     let received = Instant::now();
     let at = zsql_exec::now_ms();
-    let id = format!("q-{}", &zsql_exec::sha256(&format!("{at}\n{}\n{:p}", req.uri(), &received))[..20]);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("q-{}", &zsql_exec::sha256(&format!("{at}\n{n}\n{}", std::process::id()))[..20]);
     // The body is small JSON on every route logged here; it is kept only
     // if the request fails, and for MCP read for the tool it calls.
     let (parts, body) = req.into_parts();
@@ -351,6 +364,9 @@ pub(crate) async fn logged(State(app): State<Shared>, req: axum::extract::Reques
         ),
     };
     let failed = status.is_client_error() || status.is_server_error();
+    // What was asked is kept only where it says why it failed: refused as
+    // invalid, or not planned.
+    let kept = matches!(status.as_u16(), 400 | 422);
     let error = if failed {
         let (parts, body) = response.into_parts();
         let text = axum::body::to_bytes(body, 1 << 20).await.unwrap_or_default();
@@ -364,6 +380,19 @@ pub(crate) async fn logged(State(app): State<Shared>, req: axum::extract::Reques
     if let Ok(v) = axum::http::HeaderValue::from_str(&id) {
         response.headers_mut().insert(REQUEST_ID, v);
     }
+    let total_ms = received.elapsed().as_millis() as i64;
+    tracing::info!(
+        target: "zsql::request",
+        request = %id,
+        org = %org,
+        project = project.as_deref().unwrap_or(""),
+        kind = %kind,
+        outcome,
+        job = job.as_deref().unwrap_or(""),
+        status = status.as_u16(),
+        ms = total_ms as u64,
+        "request"
+    );
     app.runs.log_request(RequestRow {
         seq: None,
         id,
@@ -374,10 +403,10 @@ pub(crate) async fn logged(State(app): State<Shared>, req: axum::extract::Reques
         kind,
         outcome: outcome.to_string(),
         job_id: job,
-        total_ms: received.elapsed().as_millis() as i64,
+        total_ms,
         http_status: status.as_u16(),
         error,
-        body: failed.then(|| redacted(&bytes)),
+        body: kept.then(|| redacted(&bytes)),
     });
     response
 }
@@ -395,11 +424,20 @@ fn redacted(bytes: &[u8]) -> String {
             _ => {}
         }
     }
-    match serde_json::from_slice::<Value>(bytes) {
+    let mut text = match serde_json::from_slice::<Value>(bytes) {
         Ok(mut v) => {
             strip(&mut v);
             v.to_string()
         }
         Err(_) => "(not JSON; not kept)".into(),
+    };
+    if text.len() > BODY_KEPT {
+        let mut end = BODY_KEPT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("…(cut)");
     }
+    text
 }
