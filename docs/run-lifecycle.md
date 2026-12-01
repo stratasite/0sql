@@ -1,7 +1,8 @@
 # The run lifecycle
 
-Status: **plan, not built.** Agreed with the owner 2026-12-01 on branch
-`run-lifecycle`. It replaces `docs/run-queue.md` for a single server; the
+Status: **built** on branch `run-lifecycle` (2026-12-01), phase by phase;
+"As built" below says where it differs from the plan. Agreed with the
+owner 2026-12-01. It replaces `docs/run-queue.md` for a single server; the
 clustered parts of that plan move to "Later" below.
 
 What this is: one lifecycle for every piece of work the server does on a
@@ -291,6 +292,40 @@ Each ships on its own, on this branch or its successors.
 
 Goldens are never edited; any change to a published record shape is checked
 against them first.
+
+## As built
+
+Every phase above is in, each a commit of its own, with its tests. Where
+the build differs from the plan:
+
+- **The Postgres registry keeps its old contract.** `zsql_exec::Postgres`
+  and its `Registry` trait are as they were, with their own test; the run
+  engine no longer runs on them. Clustered mode puts the same tables and
+  moves into Postgres; the old two-node test went with the engine it
+  tested. The object store still works under the engine, unconfigured.
+- **The queue limit went with the queue** (phase 2, not phase 0):
+  `ZSQL_QUEUE_MAX` is no longer read.
+- **Claims.** A server with nothing to open another's job (no resolver)
+  claims only the jobs it took the request for; the server always has
+  one, from its models and the sealed connection.
+- **A stop** queues again a semantic run it was running, as a restart
+  would, rather than ending it lost; a `sql` run is lost.
+- **Cancel in the warehouse** is DuckDB's and SQLite's interrupt and
+  Postgres's cancel request. Every other transport stops when its next
+  rows arrive, or at its timeout, which is what is left of the deadline.
+- **Prep.** A run's record and request are in `prep_runs`; `held` is
+  `failed/held`. A dataset busy with a run queues the next. Pulls resume
+  from their snapshots; nodes resume from a DuckDB session kept in a
+  file, when the run reads the same plans and snapshots. A resend counts
+  its attempts afresh and gets a new deadline. Prep runs are taken up by
+  a worker in the server, four at a time.
+- **The request log** keeps `total_ms`, not `plan_ms` and `wait_ms`, and
+  links a request to its job by `job_id`; `jobs.request_id` is unused.
+  Request outcomes: `hit`, `attached`, `started`, `queued`, `answered`,
+  `planned`, `refused_busy`, `refused_invalid`, `plan_failed`, `error`.
+- **Waiting** is on a notifier per job, read once a second besides; the
+  disk check is a running count, set again whenever the results are
+  walked.
 
 ## Later
 
