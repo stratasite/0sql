@@ -52,6 +52,9 @@ pub struct Limits {
     pub pool_max: usize,
     /// How long a connection nothing uses is kept.
     pub pool_idle: Duration,
+    /// How long a job may be recorded running on this node with nothing
+    /// here running it before the beat ends it.
+    pub left_after: Duration,
 }
 
 impl Limits {
@@ -67,6 +70,7 @@ impl Limits {
             local_max_bytes: None,
             pool_max: 200,
             pool_idle: Duration::from_secs(60),
+            left_after: Duration::from_secs(60),
         }
     }
 }
@@ -122,8 +126,6 @@ pub struct Submit {
     /// The credential the request sent, kept sealed while the job
     /// lives so it can still run after a restart.
     pub secret: Option<Vec<u8>>,
-    /// The request that asked.
-    pub request_id: Option<String>,
     /// Connections kept under a key that starts with this are closed
     /// before this run opens its own: for an engine that cannot be
     /// open two ways at once in one process.
@@ -162,6 +164,8 @@ struct State {
     openers: HashMap<String, Opened>,
     /// Idle workers woken for a job and not yet up.
     promised: usize,
+    /// When each job running here must be over: what the beat holds it to.
+    deadlines: HashMap<String, i64>,
     /// Set once the server is stopping: nothing more is claimed.
     stopping: bool,
 }
@@ -194,8 +198,6 @@ struct Inner {
     queued: Condvar,
     /// A record changed status.
     changed: Condvar,
-    /// What each job's async waiters wait on, while anyone waits.
-    watchers: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Notify>>>,
     /// Bytes this node's results take on its disk, as last walked and
     /// added to since: what [`Inner::make_room`] checks before a run,
     /// without walking every result each time.
@@ -272,7 +274,6 @@ impl Runs {
             state: Mutex::default(),
             queued: Condvar::new(),
             changed: Condvar::new(),
-            watchers: Mutex::default(),
             used: AtomicU64::new(0),
         });
         inner.used.store(inner.on_disk().iter().map(|f| f.2).sum(), Ordering::Relaxed);
@@ -282,15 +283,27 @@ impl Runs {
         let alive = Arc::downgrade(&inner);
         let beat = inner.limits.beat.max(Duration::from_millis(10));
         let mut swept = Instant::now();
+        let mut reaped = Instant::now();
         let sweeping = Arc::new(AtomicBool::new(false));
         std::thread::Builder::new()
             .name("zsql-beat".into())
             .spawn(move || loop {
                 std::thread::sleep(beat);
                 let Some(inner) = alive.upgrade() else { return };
+                inner.hold_to_deadlines();
+                if reaped.elapsed() >= inner.limits.left_after / 2 {
+                    reaped = Instant::now();
+                    inner.reap();
+                }
                 match inner.jobs.expire() {
                     Ok(ended) if !ended.is_empty() => {
                         tracing::warn!(runs = ended.len() as u64, "queued runs whose deadline passed were ended");
+                        {
+                            let mut state = inner.lock();
+                            for id in &ended {
+                                state.openers.remove(id);
+                            }
+                        }
                         for id in &ended {
                             inner.signal(id);
                         }
@@ -409,7 +422,6 @@ impl Runs {
                     dataset: None,
                     ttl: Some(cache),
                     sealed,
-                    request_id: submit.request_id.as_deref(),
                 },
             )?;
             Ok((record.clone(), How::Started))
@@ -462,10 +474,14 @@ impl Runs {
     /// `cancelled` once it has.
     pub fn cancel(&self, id: &str) -> Result<Option<Record>> {
         let inner = &self.inner;
-        let Some(before) = inner.jobs.cancel(id)? else { return Ok(None) };
+        let Some((before, children)) = inner.jobs.cancel_with(id)? else { return Ok(None) };
         let mut state = inner.lock();
         if before == Status::Queued {
             state.openers.remove(id);
+        }
+        // A pull cancelled while queued never runs: its opener goes.
+        for child in &children {
+            state.openers.remove(child);
         }
         // This job, and a prep run's pulls, which were asked too.
         let mut stop = Vec::new();
@@ -537,6 +553,12 @@ impl Runs {
         self.inner.pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
+    /// Openers kept for jobs not yet taken.
+    #[doc(hidden)]
+    pub fn openers(&self) -> usize {
+        self.inner.lock().openers.len()
+    }
+
     /// How many connections are open: in use and not.
     pub fn workers(&self) -> (usize, usize) {
         let state = self.inner.lock();
@@ -561,17 +583,9 @@ impl Runs {
         self.inner.used.load(Ordering::Relaxed)
     }
 
-    /// What wakes an async waiter on job `id` when its status changes: a
-    /// waiter reads the record when told, and not between.
+    /// What wakes an async waiter on job `id` when its status changes.
     pub fn watch(&self, id: &str) -> Arc<tokio::sync::Notify> {
-        let mut watchers = self.inner.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(n) = watchers.get(id).and_then(std::sync::Weak::upgrade) {
-            return n;
-        }
-        watchers.retain(|_, w| w.strong_count() > 0);
-        let n = Arc::new(tokio::sync::Notify::new());
-        watchers.insert(id.to_string(), Arc::downgrade(&n));
-        n
+        self.inner.jobs.watch(id)
     }
 }
 
@@ -582,9 +596,45 @@ impl Inner {
 
     /// Tells the async waiters on job `id` that it changed.
     fn signal(&self, id: &str) {
-        let watchers = self.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(n) = watchers.get(id).and_then(std::sync::Weak::upgrade) {
-            n.notify_waiters();
+        self.jobs.signal(id);
+    }
+
+    /// Holds each job running here to its deadline: one past it is told to
+    /// stop, its warehouse with it where the transport can be, whatever
+    /// its transport's own timeout did. The run then ends `failed/timeout`.
+    fn hold_to_deadlines(&self) {
+        let now = now_ms();
+        let stop: Vec<Arc<zsql_datasource::Canceller>> = {
+            let state = self.lock();
+            state
+                .deadlines
+                .iter()
+                .filter(|(_, d)| now >= **d)
+                .filter_map(|(id, _)| {
+                    let flag = state.cancels.get(id)?;
+                    (!flag.swap(true, Ordering::SeqCst)).then(|| state.cancellers.get(id).cloned()).flatten()
+                })
+                .collect()
+        };
+        for c in stop {
+            c();
+        }
+    }
+
+    /// Ends jobs recorded running on this node that no worker here holds:
+    /// left by a run whose last word could not be written. They would
+    /// otherwise hold a seat of their datasource until the next start.
+    fn reap(&self) {
+        let Ok(running) = self.jobs.running(&STATEMENTS, &self.limits.hostname) else { return };
+        let left_before = now_ms() - self.limits.left_after.as_millis() as i64;
+        for (id, attempt, started) in running {
+            if started > left_before || self.lock().cancels.contains_key(&id) {
+                continue;
+            }
+            let why = "nothing on this server was running it any more: its last word could not be kept";
+            if let Ok(true) = self.jobs.end(&id, attempt, Status::Failed, Some(reason::INTERNAL), Some(why)) {
+                tracing::warn!(run = %id, "a run left running with nothing running it was ended");
+            }
         }
     }
 
@@ -656,6 +706,7 @@ impl Inner {
             let mut state = self.lock();
             state.cancels.remove(&id);
             state.cancellers.remove(&id);
+            state.deadlines.remove(&id);
             // A seat is free, and the record says how the run ended.
             self.queued.notify_all();
             self.changed.notify_all();
@@ -901,12 +952,16 @@ impl Inner {
         self.signal(id);
         let t0 = Instant::now();
         let deadline = self.jobs.deadline(id)?;
+        if let Some(d) = deadline {
+            self.lock().deadlines.insert(id.to_string(), d);
+        }
         let left = || deadline.map(|d| Duration::from_millis((d - now_ms()).max(0) as u64));
         // A cancel asked between the claim and now: nothing is sent.
         if self.jobs.cancel_asked(id)? {
             cancel.store(true, Ordering::SeqCst);
         }
         let stopping = || cancel.load(Ordering::SeqCst);
+        let mut bytes = 0u64;
         let outcome: Result<u64> = (|| {
             if stopping() {
                 return Err(Error::Refused("cancelled before it was sent".into()));
@@ -953,8 +1008,9 @@ impl Inner {
                 }
             }
             self.lock().cancellers.remove(id);
-            // A connection whose statement ran clean is good for another.
-            if let (Ok(()), Some(key)) = (&streamed, &pool_key) {
+            // A connection whose statement ran clean is good for another;
+            // not one a cancel was sent on, which may land on the next.
+            if let (Ok(()), Some(key), false) = (&streamed, &pool_key, cancel.load(Ordering::SeqCst)) {
                 self.keep(key, src);
             }
             match (streamed, writing.failure()) {
@@ -965,7 +1021,8 @@ impl Inner {
                     // the rows it changed, when its transport said.
                     let rows = if writing.rows() == 0 { writing.affected().unwrap_or(0) } else { writing.rows() };
                     let dir = writing.finish().map_err(|e| self.or_disk_full(e))?;
-                    self.used.fetch_add(dir_bytes(&dir), Ordering::Relaxed);
+                    bytes = dir_bytes(&dir);
+                    self.used.fetch_add(bytes, Ordering::Relaxed);
                     // With a store configured the result is not one
                     // until it is there: other nodes read it from there.
                     if let Some(objects) = &self.objects {
@@ -986,6 +1043,12 @@ impl Inner {
                 }
             }
         })();
+        // Told to stop, by a cancel or its deadline, it does not succeed
+        // late: rows that came after are not its answer.
+        let outcome = match outcome {
+            Ok(_) if cancel.load(Ordering::SeqCst) => Err(Error::Refused("stopped as its rows came in".into())),
+            other => other,
+        };
         let ended = unix_now();
         record.finished_at = Some(rfc3339(ended));
         record.status = Status::Failed;
@@ -1010,7 +1073,9 @@ impl Inner {
                 record.reason = Some(reason::NODE_LOST.into());
                 record.error = Some("the server stopped while it ran".into());
             }
-            Err(_) if cancel.load(Ordering::SeqCst) => {
+            // A cancel somebody asked for is a cancel, even past the
+            // deadline; one the beat raised at the deadline is a timeout.
+            Err(_) if cancel.load(Ordering::SeqCst) && self.jobs.cancel_asked(id).unwrap_or(false) => {
                 record.status = Status::Cancelled;
                 record.reason = Some(reason::CANCELLED.into());
                 record.cancelled_at = Some(rfc3339(ended));
@@ -1018,6 +1083,11 @@ impl Inner {
             Err(e) if timed_out => {
                 record.reason = Some(reason::TIMEOUT.into());
                 record.error = Some(format!("{e} (its deadline counts time queued as well as time running)"));
+            }
+            Err(_) if cancel.load(Ordering::SeqCst) => {
+                record.status = Status::Cancelled;
+                record.reason = Some(reason::CANCELLED.into());
+                record.cancelled_at = Some(rfc3339(ended));
             }
             Err(e) => {
                 record.reason = Some(
@@ -1047,7 +1117,7 @@ impl Inner {
             ms = t0.elapsed().as_millis() as u64,
             "a run ended"
         );
-        if !self.jobs.finish(&record, attempt)? {
+        if !self.jobs.finish_with(&record, attempt, (record.status == Status::Succeeded).then_some(bytes))? {
             // Something else ended it first: what this run made is not
             // the job's, and goes.
             tracing::warn!(run = %record.id, attempt, "a run ended after its job had been ended otherwise; its result was discarded");

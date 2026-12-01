@@ -57,7 +57,6 @@ impl Cluster {
             priority: 0,
             parent_id: None,
             secret: None,
-            request_id: None,
             pool_key: None,
             close_first: None,
             open: Box::new(move |_| {

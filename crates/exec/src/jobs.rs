@@ -59,8 +59,7 @@ const MIGRATIONS: &[&str] = &[
         finished_at INTEGER,
         deadline_at INTEGER,
         cancelled_at INTEGER,
-        updated_at INTEGER NOT NULL,
-        request_id TEXT
+        updated_at INTEGER NOT NULL
     );
     CREATE INDEX jobs_claim ON jobs (priority, seq) WHERE status = 'queued';
     CREATE INDEX jobs_running ON jobs (org_uid, project_uid, datasource_uid) WHERE status = 'running';
@@ -80,7 +79,8 @@ const MIGRATIONS: &[&str] = &[
         row_limit INTEGER,
         row_count INTEGER,
         object_store_path TEXT,
-        ttl INTEGER
+        ttl INTEGER,
+        result_bytes INTEGER
     );
     CREATE INDEX results_key ON results (cache_key) WHERE cache_key IS NOT NULL;
     CREATE TABLE job_secrets (
@@ -251,7 +251,6 @@ pub(crate) struct NewJob<'a> {
     /// How long its result answers.
     pub ttl: Option<zsql_datasource::CacheTtl>,
     pub sealed: Option<Vec<u8>>,
-    pub request_id: Option<&'a str>,
 }
 
 /// A data prep run to record as queued.
@@ -356,6 +355,8 @@ pub struct JobRow {
     /// Milliseconds from started to finished.
     pub run_ms: Option<i64>,
     pub row_count: Option<u64>,
+    /// Bytes its result takes on this server's disk.
+    pub result_bytes: Option<u64>,
     /// Whether a cancel would do anything: it is queued, or running and
     /// not yet asked to stop.
     pub cancellable: bool,
@@ -381,6 +382,11 @@ pub struct JobFilter {
 pub struct Jobs {
     path: PathBuf,
     conn: Mutex<Connection>,
+    /// A connection of its own for what only reads: a page of jobs or a
+    /// summary never waits behind a claim, nor a claim behind it.
+    reader: Mutex<Connection>,
+    /// What each job's async waiters wait on, while anyone waits.
+    watchers: Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Notify>>>,
     key: SecretKey,
     /// Records read by id, counted: what a test of waiting measures.
     reads: std::sync::atomic::AtomicU64,
@@ -455,7 +461,7 @@ pub(crate) fn status_of(s: &str) -> Option<Status> {
 }
 
 const ROW_COLUMNS: &str = "j.seq, j.id, j.type, j.status, j.reason, j.error, j.attempts, j.parent_id, j.org_uid, j.project_uid, j.branch, \
-     j.datasource_uid, j.dataset, j.queued_at, j.started_at, j.finished_at, j.deadline_at, j.cancelled_at, r.row_count";
+     j.datasource_uid, j.dataset, j.queued_at, j.started_at, j.finished_at, j.deadline_at, j.cancelled_at, r.row_count, r.result_bytes";
 
 fn row_of(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<JobRow> {
     let status: String = row.get(3)?;
@@ -490,6 +496,7 @@ fn row_of(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<JobRow> {
         deadline_at: row.get::<_, Option<i64>>(16)?.map(said),
         cancelled_at: cancelled.map(said),
         row_count: row.get::<_, Option<i64>>(18)?.map(|n| n as u64),
+        result_bytes: row.get::<_, Option<i64>>(19)?.map(|n| n as u64),
     })
 }
 
@@ -502,19 +509,31 @@ impl Jobs {
         let conn = Connection::open(path).map_err(db)?;
         conn.busy_timeout(Duration::from_secs(10)).map_err(db)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;").map_err(db)?;
-        let jobs = Jobs { path: path.to_path_buf(), conn: Mutex::new(conn), key, reads: std::sync::atomic::AtomicU64::new(0) };
-        jobs.migrate()?;
-        Ok(jobs)
+        // Migrated before the reader opens, so it reads the tables made.
+        let migrating = Mutex::new(conn);
+        Jobs::migrate_on(&migrating, path)?;
+        let reader =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .map_err(db)?;
+        reader.busy_timeout(Duration::from_secs(10)).map_err(db)?;
+        Ok(Jobs {
+            path: path.to_path_buf(),
+            conn: migrating,
+            reader: Mutex::new(reader),
+            watchers: Mutex::default(),
+            key,
+            reads: std::sync::atomic::AtomicU64::new(0),
+        })
     }
 
     /// The migrations not yet applied, each in a transaction of its own.
-    fn migrate(&self) -> Result<()> {
-        let mut conn = self.lock();
+    fn migrate_on(conn: &Mutex<Connection>, path: &Path) -> Result<()> {
+        let mut conn = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let applied: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db)?;
         if applied as usize > MIGRATIONS.len() {
             return Err(Error::Registry(format!(
                 "{} was made by a newer build (schema {applied}; this build knows {}): run that build, or move the file aside to start empty",
-                self.path.display(),
+                path.display(),
                 MIGRATIONS.len()
             )));
         }
@@ -529,6 +548,31 @@ impl Jobs {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn read(&self) -> MutexGuard<'_, Connection> {
+        self.reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What wakes an async waiter on job `id` when its status changes: a
+    /// waiter reads the job when told, and not between.
+    pub fn watch(&self, id: &str) -> std::sync::Arc<tokio::sync::Notify> {
+        let mut watchers = self.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = watchers.get(id).and_then(std::sync::Weak::upgrade) {
+            return n;
+        }
+        watchers.retain(|_, w| w.strong_count() > 0);
+        let n = std::sync::Arc::new(tokio::sync::Notify::new());
+        watchers.insert(id.to_string(), std::sync::Arc::downgrade(&n));
+        n
+    }
+
+    /// Tells the async waiters on job `id` that it changed.
+    pub fn signal(&self, id: &str) {
+        let watchers = self.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = watchers.get(id).and_then(std::sync::Weak::upgrade) {
+            n.notify_waiters();
+        }
     }
 
     /// `f` in one write transaction, taken at once: what it reads is
@@ -557,8 +601,8 @@ impl Jobs {
         let queued = new.queued_ms;
         tx.execute(
             "INSERT INTO jobs (id, type, status, attempts, priority, parent_id, org_uid, project_uid, branch, datasource_uid, dataset, \
-             cap, hostname, queued_at, deadline_at, updated_at, request_id) \
-             VALUES (?1, ?2, 'queued', 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?12, ?14)",
+             cap, hostname, queued_at, deadline_at, updated_at) \
+             VALUES (?1, ?2, 'queued', 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?12)",
             params![
                 r.id,
                 r.kind.as_str(),
@@ -573,7 +617,6 @@ impl Jobs {
                 r.hostname,
                 queued,
                 new.deadline_ms,
-                new.request_id,
             ],
         )
         .map_err(|e| match e {
@@ -612,7 +655,7 @@ impl Jobs {
     /// The record of a statement's job.
     pub fn get(&self, id: &str) -> Result<Option<Record>> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Jobs::record_in(&self.lock(), id)
+        Jobs::record_in(&self.read(), id)
     }
 
     /// How many records have been read by id.
@@ -636,7 +679,7 @@ impl Jobs {
     }
 
     pub fn cached(&self, cache_key: &str) -> Result<Option<Record>> {
-        Ok(Jobs::cached_in(&self.lock(), cache_key)?.into_iter().next())
+        Ok(Jobs::cached_in(&self.read(), cache_key)?.into_iter().next())
     }
 
     /// A run of `cache_key` that has not ended and whose result will
@@ -656,20 +699,20 @@ impl Jobs {
     }
 
     pub fn in_flight(&self, cache_key: &str) -> Result<Option<Record>> {
-        Jobs::in_flight_in(&self.lock(), cache_key)
+        Jobs::in_flight_in(&self.read(), cache_key)
     }
 
     /// When a job must be over, to the millisecond.
     pub fn deadline(&self, id: &str) -> Result<Option<i64>> {
         let at: Option<Option<i64>> =
-            self.lock().query_row("SELECT deadline_at FROM jobs WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
+            self.read().query_row("SELECT deadline_at FROM jobs WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
         Ok(at.flatten())
     }
 
     /// How long a statement's result answers, as its request asked.
     pub fn ttl(&self, id: &str) -> Result<Option<zsql_datasource::CacheTtl>> {
         let secs: Option<Option<i64>> =
-            self.lock().query_row("SELECT ttl FROM results WHERE job_id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
+            self.read().query_row("SELECT ttl FROM results WHERE job_id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
         Ok(secs.flatten().map(|s| {
             if s < 0 {
                 zsql_datasource::CacheTtl::Never
@@ -682,7 +725,7 @@ impl Jobs {
     /// The sealed credential a job's request sent, opened.
     pub fn secret(&self, id: &str) -> Result<Option<std::result::Result<Vec<u8>, String>>> {
         let sealed: Option<Vec<u8>> =
-            self.lock().query_row("SELECT sealed FROM job_secrets WHERE job_id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
+            self.read().query_row("SELECT sealed FROM job_secrets WHERE job_id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
         Ok(sealed.map(|s| {
             self.key
                 .open(id, &s)
@@ -737,6 +780,11 @@ impl Jobs {
             .map_err(db)?;
             Ok(Some((id, attempts + 1)))
         })
+        .inspect(|claimed| {
+            if let Some((id, _)) = claimed {
+                self.signal(id);
+            }
+        })
     }
 
     /// Ends every queued job whose deadline has passed, as
@@ -764,11 +812,17 @@ impl Jobs {
             }
             Ok(ids)
         })
+        .inspect(|ids| ids.iter().for_each(|id| self.signal(id)))
     }
 
     /// A worker's last word on a statement's job: counts only while the
     /// job is `running` under `attempt`. Whether it did.
     pub fn finish(&self, record: &Record, attempt: u32) -> Result<bool> {
+        self.finish_with(record, attempt, None)
+    }
+
+    /// [`finish`](Self::finish), with the bytes its result takes on disk.
+    pub fn finish_with(&self, record: &Record, attempt: u32, result_bytes: Option<u64>) -> Result<bool> {
         let ended = record.finished_at.as_deref().and_then(heard).unwrap_or_else(now_ms);
         self.write(|tx| {
             let n = tx
@@ -791,13 +845,14 @@ impl Jobs {
             }
             let expires = record.expires_at.as_deref().map(|e| if e == NEVER_EXPIRES { never_ms() } else { heard(e).unwrap_or(ended) });
             tx.execute(
-                "UPDATE results SET row_count = ?2, expires_at = ?3, object_store_path = ?4 WHERE job_id = ?1",
-                params![record.id, record.row_count.map(|n| n as i64), expires, record.object_store_path],
+                "UPDATE results SET row_count = ?2, expires_at = ?3, object_store_path = ?4, result_bytes = ?5 WHERE job_id = ?1",
+                params![record.id, record.row_count.map(|n| n as i64), expires, record.object_store_path, result_bytes.map(|n| n as i64)],
             )
             .map_err(db)?;
             tx.execute("DELETE FROM job_secrets WHERE job_id = ?1", [&record.id]).map_err(db)?;
             Ok(true)
         })
+        .inspect(|_| self.signal(&record.id))
     }
 
     /// Puts a running job back in the queue, from the worker that holds
@@ -813,6 +868,7 @@ impl Jobs {
                 params![id, attempt, now],
             )
             .map_err(db)?;
+        self.signal(id);
         Ok(n == 1)
     }
 
@@ -821,8 +877,13 @@ impl Jobs {
     /// prep run's pulls are asked too. The job's status before, or
     /// `None` when there is no such job.
     pub fn cancel(&self, id: &str) -> Result<Option<Status>> {
+        Ok(self.cancel_with(id)?.map(|(status, _)| status))
+    }
+
+    /// [`cancel`](Self::cancel), and the ids of the pulls it asked too.
+    pub fn cancel_with(&self, id: &str) -> Result<Option<(Status, Vec<String>)>> {
         let now = now_ms();
-        self.write(|tx| {
+        let out = self.write(|tx| {
             let status: Option<String> =
                 tx.query_row("SELECT status FROM jobs WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
             let Some(status) = status.as_deref().and_then(status_of) else { return Ok(None) };
@@ -832,11 +893,31 @@ impl Jobs {
                 let rows = st.query_map([id], |r| r.get::<_, String>(0)).map_err(db)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
             };
-            for child in children {
-                Jobs::cancel_in(tx, &child, now)?;
+            for child in &children {
+                Jobs::cancel_in(tx, child, now)?;
             }
-            Ok(Some(status))
-        })
+            Ok(Some((status, children)))
+        })?;
+        if let Some((_, children)) = &out {
+            self.signal(id);
+            children.iter().for_each(|c| self.signal(c));
+        }
+        Ok(out)
+    }
+
+    /// The jobs of `types` running now, with the attempt each runs under
+    /// and when it started: what a reaper compares with what it holds.
+    pub fn running(&self, types: &[&str], hostname: &str) -> Result<Vec<(String, u32, i64)>> {
+        let types = types.iter().map(|t| format!("'{}'", t.replace('\'', ""))).collect::<Vec<_>>().join(", ");
+        let conn = self.read();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT id, attempts, coalesce(started_at, queued_at) FROM jobs WHERE status = 'running' AND type IN ({types}) AND hostname = ?1"
+            ))
+            .map_err(db)?;
+        let rows =
+            st.query_map([hostname], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u32, r.get::<_, i64>(2)?))).map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
     }
 
     fn cancel_in(tx: &rusqlite::Transaction<'_>, id: &str, now: i64) -> Result<()> {
@@ -859,7 +940,7 @@ impl Jobs {
     /// Whether a job has been asked to stop.
     pub fn cancel_asked(&self, id: &str) -> Result<bool> {
         let at: Option<Option<i64>> =
-            self.lock().query_row("SELECT cancelled_at FROM jobs WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
+            self.read().query_row("SELECT cancelled_at FROM jobs WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(db)?;
         Ok(at.flatten().is_some())
     }
 
@@ -947,7 +1028,7 @@ impl Jobs {
 
     /// Results that no longer answer and are still in the object store.
     pub fn stale_objects(&self, limit: usize) -> Result<Vec<Record>> {
-        let conn = self.lock();
+        let conn = self.read();
         let mut st = conn
             .prepare(&format!(
                 "SELECT {RECORD_COLUMNS} FROM jobs j JOIN results r ON r.job_id = j.id WHERE j.status = 'succeeded' \
@@ -1032,7 +1113,7 @@ impl Jobs {
 
     /// A prep run by the id its application gave it, in a project.
     pub fn prep_by_run(&self, org_uid: &str, project_uid: &str, run_id: &str) -> Result<Option<PrepRow>> {
-        self.lock()
+        self.read()
             .query_row(
                 &format!(
                     "SELECT {} FROM jobs j JOIN prep_runs p ON p.job_id = j.id WHERE j.org_uid = ?1 AND j.project_uid = ?2 AND p.run_id = ?3 \
@@ -1048,7 +1129,7 @@ impl Jobs {
 
     /// A prep run by its job's id.
     pub fn prep(&self, job_id: &str) -> Result<Option<PrepRow>> {
-        self.lock()
+        self.read()
             .query_row(
                 &format!("SELECT {} FROM jobs j JOIN prep_runs p ON p.job_id = j.id WHERE j.id = ?1", Jobs::PREP_COLUMNS),
                 [job_id],
@@ -1122,7 +1203,7 @@ impl Jobs {
 
     /// The steps a prep run has done, in the order it did them.
     pub fn steps(&self, job_id: &str) -> Result<Vec<(String, String)>> {
-        let conn = self.lock();
+        let conn = self.read();
         let mut st =
             conn.prepare("SELECT step, coalesce(detail, '') FROM prep_steps WHERE job_id = ?1 ORDER BY finished_at, rowid").map_err(db)?;
         let rows = st.query_map([job_id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db)?;
@@ -1153,6 +1234,7 @@ impl Jobs {
             }
             Ok(n == 1)
         })
+        .inspect(|_| self.signal(id))
     }
 
     /// A failed or cancelled prep run sent again under its run id: queued
@@ -1328,7 +1410,7 @@ impl Jobs {
     /// (a `seq`) when one is given.
     pub fn list(&self, org_uid: &str, filter: &JobFilter, cursor: Option<i64>, limit: usize) -> Result<Vec<JobRow>> {
         let now = now_ms();
-        let conn = self.lock();
+        let conn = self.read();
         let mut st = conn
             .prepare_cached(&format!(
                 "SELECT {ROW_COLUMNS} FROM jobs j LEFT JOIN results r ON r.job_id = j.id WHERE j.org_uid = ?1 \
@@ -1364,7 +1446,7 @@ impl Jobs {
     /// One job of any kind, as a list shows it.
     pub fn row(&self, id: &str) -> Result<Option<JobRow>> {
         let now = now_ms();
-        self.lock()
+        self.read()
             .query_row(&format!("SELECT {ROW_COLUMNS} FROM jobs j LEFT JOIN results r ON r.job_id = j.id WHERE j.id = ?1"), [id], |r| {
                 row_of(r, now)
             })
@@ -1379,7 +1461,7 @@ impl Jobs {
     pub fn summary(&self, org_uid: &str, filter: &JobFilter) -> Result<serde_json::Value> {
         use serde_json::{json, Map, Value};
         let since = filter.since.unwrap_or(0);
-        let conn = self.lock();
+        let conn = self.read();
         let scope = "j.org_uid = ?1 AND (?2 IS NULL OR j.project_uid = ?2) AND (?3 IS NULL OR j.datasource_uid = ?3)";
         let mut out = Map::new();
         for kind in ["semantic", "sql", "prep"] {
@@ -1436,7 +1518,7 @@ impl Jobs {
 
     /// Queued and running jobs across every org, by type.
     pub fn totals(&self) -> Result<serde_json::Value> {
-        let conn = self.lock();
+        let conn = self.read();
         let mut st = conn
             .prepare("SELECT type, status, count(*) FROM jobs WHERE status IN ('queued', 'running') GROUP BY type, status")
             .map_err(db)?;
@@ -1514,7 +1596,6 @@ mod tests {
                     dataset: None,
                     ttl: None,
                     sealed: None,
-                    request_id: None,
                 },
             )
         })
@@ -1534,7 +1615,6 @@ mod tests {
                     dataset: None,
                     ttl: None,
                     sealed: None,
-                    request_id: None,
                 },
             )
         })
@@ -1555,17 +1635,7 @@ mod tests {
         assert!(matches!(
             jobs.write(|tx| Jobs::insert(
                 tx,
-                &NewJob {
-                    record: &r,
-                    queued_ms: 0,
-                    deadline_ms: None,
-                    cap: None,
-                    priority: 0,
-                    dataset: None,
-                    ttl: None,
-                    sealed: None,
-                    request_id: None
-                }
+                &NewJob { record: &r, queued_ms: 0, deadline_ms: None, cap: None, priority: 0, dataset: None, ttl: None, sealed: None }
             )),
             Err(Error::Duplicate(_))
         ));

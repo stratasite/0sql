@@ -73,7 +73,6 @@ impl Scratch {
             priority: 0,
             parent_id: None,
             secret: None,
-            request_id: None,
             pool_key: None,
             close_first: None,
             open: open_sqlite(file),
@@ -632,4 +631,76 @@ fn rows_an_earlier_build_kept_are_no_result() {
     runs.sweep().unwrap();
     assert!(!dir.exists(), "the earlier build's rows were cleared away");
     assert!(runs.rows(&runs.get(&again.id).unwrap().unwrap()).is_ok(), "and this build's are left");
+}
+
+/// A source that takes its time and pays no heed to a timeout.
+struct Deaf(Duration);
+
+impl zsql_datasource::Source for Deaf {
+    fn query(&mut self, _sql: &str, _max_rows: usize) -> zsql_datasource::Result<zsql_datasource::Rows> {
+        std::thread::sleep(self.0);
+        Ok(zsql_datasource::Rows { columns: vec!["n".into()], rows: vec![vec![Some("1".into())]] })
+    }
+
+    fn adapter(&self) -> &str {
+        "deaf"
+    }
+}
+
+/// A run past its deadline ends there, as a timeout, even on a transport
+/// that does not keep the timeout it was given: what it returns after is
+/// not its answer.
+#[test]
+fn a_running_job_is_held_to_its_deadline_whatever_its_transport_does() {
+    let scratch = Scratch::new("deaf");
+    let runs = scratch.runs_with(Limits { concurrent: 2, beat: Duration::from_millis(50), ..Limits::of("node-a") });
+    let (r, _) = runs
+        .submit(Submit {
+            timeout: Duration::from_millis(300),
+            open: Box::new(|_| Ok(Box::new(Deaf(Duration::from_millis(1500))) as Box<dyn zsql_datasource::Source>)),
+            ..scratch.submit("SELECT 1")
+        })
+        .unwrap();
+    let done = runs.wait(&r.id, Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!((done.status, done.reason.as_deref()), (Status::Failed, Some(reason::TIMEOUT)), "{done:?}");
+    assert!(done.expires_at.is_none() && runs.rows(&done).is_err(), "nothing kept");
+}
+
+/// A job that ends while queued, by its deadline or a cancel, lets go of
+/// what would have opened its datasource.
+#[test]
+fn a_job_that_ends_queued_lets_go_of_its_opener() {
+    let scratch = Scratch::new("openers");
+    let runs = scratch.runs_with(Limits { concurrent: 1, beat: Duration::from_millis(50), ..Limits::of("node-a") });
+    let (long, _) = runs.submit(scratch.submit(LONG)).unwrap();
+    until(&runs, &long.id, Status::Running);
+    let (short, _) = runs.submit(Submit { timeout: Duration::from_millis(200), ..scratch.submit("SELECT 2") }).unwrap();
+    let (waiting, _) = runs.submit(scratch.submit("SELECT 3")).unwrap();
+    assert_eq!(runs.openers(), 2);
+    assert_eq!(runs.wait(&short.id, Duration::from_secs(10)).unwrap().unwrap().reason.as_deref(), Some(reason::TIMEOUT));
+    runs.cancel(&waiting.id).unwrap();
+    assert_eq!(runs.openers(), 0, "neither keeps a credential in memory");
+    runs.cancel(&long.id).unwrap();
+}
+
+/// A job recorded running here that no worker here runs (its last word
+/// lost) is ended by the beat, and its datasource's seat freed.
+#[test]
+fn a_job_left_running_with_nothing_running_it_is_ended() {
+    let scratch = Scratch::new("reap");
+    let runs = scratch.runs_with(Limits {
+        concurrent: 1,
+        beat: Duration::from_millis(20),
+        left_after: Duration::from_millis(200),
+        ..Limits::of("node-a")
+    });
+    let (long, _) = runs.submit(scratch.submit(LONG)).unwrap();
+    until(&runs, &long.id, Status::Running);
+    let (orphan, _) = runs.submit(scratch.submit("SELECT 4")).unwrap();
+    // Taken from under the worker, as a run whose worker is gone.
+    assert_eq!(runs.jobs().claim(&["semantic"], "node-a", true).unwrap().map(|(id, _)| id), Some(orphan.id.clone()));
+    let ended = runs.wait(&orphan.id, Duration::from_secs(10)).unwrap().unwrap();
+    assert_eq!((ended.status, ended.reason.as_deref()), (Status::Failed, Some(reason::INTERNAL)), "{ended:?}");
+    assert_eq!(runs.get(&long.id).unwrap().unwrap().status, Status::Running, "a job a worker holds is left alone");
+    runs.cancel(&long.id).unwrap();
 }
