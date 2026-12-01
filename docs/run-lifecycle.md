@@ -310,9 +310,15 @@ the build differs from the plan:
   one, from its models and the sealed connection.
 - **A stop** queues again a semantic run it was running, as a restart
   would, rather than ending it lost; a `sql` run is lost.
-- **Cancel in the warehouse** is DuckDB's and SQLite's interrupt and
-  Postgres's cancel request. Every other transport stops when its next
-  rows arrive, or at its timeout, which is what is left of the deadline.
+- **Cancel in the warehouse**, by transport: DuckDB's and SQLite's
+  interrupt; Postgres's cancel request (bounded to ten seconds); MySQL's
+  `KILL QUERY` from a connection of its own; SQL Server by dropping the
+  connection, which ends the batch; ClickHouse's `KILL QUERY` and Druid's
+  `DELETE` by the statement's query id; Snowflake, Databricks, BigQuery,
+  Athena, Trino and ADBC through the cancel each already sent at its
+  timeout, from the loop that waits. A cancel is sent on a thread of its
+  own. Live tests cover Postgres, MySQL, SQL Server, ClickHouse and Trino;
+  the cloud warehouses' paths are the ones their timeouts already used.
 - **Prep.** A run's record and request are in `prep_runs`; `held` is
   `failed/held`. A dataset busy with a run queues the next. Pulls resume
   from their snapshots; nodes resume from a DuckDB session kept in a
@@ -347,9 +353,6 @@ the build differs from the plan:
 
 ## Later
 
-- **Cancel on the other transports** (Snowflake, BigQuery, Databricks,
-  Trino, Athena, ClickHouse, MySQL, SQL Server, Druid, ADBC), and a
-  bound on how long a cancel request may take.
 - A read pool and leaner queries for a large backlog (the claim counts
   running jobs per queued row; the summary scans).
 - **`zsql jobs`** in the CLI (list, show, cancel).
