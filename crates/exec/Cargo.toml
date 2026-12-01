@@ -26,7 +26,7 @@ arrow-schema = { version = "60", features = ["serde"] }
 arrow-cast = "60"
 # The records of runs in Postgres: the client the datasource crate
 # already has, a pool for it, and a runtime thread to drive them.
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 tokio-postgres = "0.7"
 deadpool-postgres = "0.14"
 # Where a result is kept for every node to read: S3, GCS, Azure, or a

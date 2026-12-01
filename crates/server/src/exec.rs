@@ -413,16 +413,28 @@ pub(crate) fn submit_spec(
 }
 
 /// The record once the run is over, or as it stands when `wait` is up.
-/// Asked again at a widening interval, on no thread of its own.
+/// Read again when the run says it changed, and once a second besides,
+/// on no thread of its own: a thousand waiters on one run read it when
+/// it moves, not a thousand times a tick.
 pub(crate) async fn settled(app: &Shared, record: Record, wait: Duration) -> Result<Record, ApiError> {
     let deadline = Instant::now() + wait;
     let mut record = record;
-    let mut pause = Duration::from_millis(5);
+    let watch = app.runs.watch(&record.id);
     while !record.status.is_final() && Instant::now() < deadline {
-        tokio::time::sleep(pause.min(deadline.saturating_duration_since(Instant::now()))).await;
-        pause = (pause * 2).min(Duration::from_millis(200));
+        // Listening before the read, so a change between the two wakes it.
+        let changed = watch.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let (runs, id) = (app.runs.clone(), record.id.clone());
         record = blocking(move || runs.get(&id).map_err(internal)).await?.ok_or_else(|| gone(&record.id))?;
+        if record.status.is_final() {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            () = &mut changed => {}
+            () = tokio::time::sleep(left.min(Duration::from_secs(1))) => {}
+        }
     }
     Ok(record)
 }

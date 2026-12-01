@@ -2379,3 +2379,37 @@ async fn the_jobs_and_the_request_log_through_their_routes() {
     assert_eq!(status.status, StatusCode::OK, "{}", status.body);
     assert!(status.body["result_bytes"].as_u64().unwrap() > 0 && status.body["requests_dropped"] == 0, "{}", status.body);
 }
+
+/// Two hundred requests waiting on one run read its record when it
+/// moves and once a second besides, not on a tick of their own each.
+#[tokio::test]
+async fn many_waiters_on_one_run_read_it_a_bounded_number_of_times() {
+    let s = server();
+    let mut files = fixture_files(CS, "waiters");
+    files.iter_mut().find(|(p, _)| p == "datasources.yml").unwrap().1 =
+        "dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  query_timeout: 4\n".into();
+    assert_eq!(s.deploy(CS, "main", archive_of(&files)).await.status, StatusCode::OK);
+    let busy = sales("waiters");
+    let long = json!({ "datasource": "dw", "sql": "SELECT sum(i) FROM range(100000000000) t(i)", "wait": 0,
+        "connection": { "file": busy.to_str().unwrap() } });
+    let holding = s.post(&format!("/projects/{CS}/branches/main/sql-exec"), long).await;
+    let id = holding.body["id"].as_str().unwrap().to_string();
+    let before = s.app.runs.jobs().reads();
+    let waiting: Vec<_> = (0..200)
+        .map(|_| {
+            let (router, path) = (s.router.clone(), format!("/results/{id}?wait=2"));
+            tokio::spawn(async move {
+                let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+                router.oneshot(req).await.unwrap().status()
+            })
+        })
+        .collect();
+    for w in waiting {
+        assert!(w.await.unwrap().is_success());
+    }
+    let reads = s.app.runs.jobs().reads() - before;
+    // Each waiter reads once as it starts and about once a second it
+    // waits; a poll every 5 to 200 ms would have read some fifteen times.
+    assert!(reads < 200 * 5, "{reads} reads for 200 waiters of two seconds");
+    s.app.runs.cancel(&id).unwrap();
+}

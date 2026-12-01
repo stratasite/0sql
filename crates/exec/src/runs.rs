@@ -194,6 +194,12 @@ struct Inner {
     queued: Condvar,
     /// A record changed status.
     changed: Condvar,
+    /// What each job's async waiters wait on, while anyone waits.
+    watchers: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Notify>>>,
+    /// Bytes this node's results take on its disk, as last walked and
+    /// added to since: what [`Inner::make_room`] checks before a run,
+    /// without walking every result each time.
+    used: AtomicU64,
 }
 
 /// The runs of one server.
@@ -266,7 +272,10 @@ impl Runs {
             state: Mutex::default(),
             queued: Condvar::new(),
             changed: Condvar::new(),
+            watchers: Mutex::default(),
+            used: AtomicU64::new(0),
         });
+        inner.used.store(inner.on_disk().iter().map(|f| f.2).sum(), Ordering::Relaxed);
         // The beat: queued jobs past their deadline are ended, idle
         // connections closed, and now and then what no longer answers
         // is cleared away. It stops with the runs.
@@ -282,6 +291,9 @@ impl Runs {
                 match inner.jobs.expire() {
                     Ok(ended) if !ended.is_empty() => {
                         tracing::warn!(runs = ended.len() as u64, "queued runs whose deadline passed were ended");
+                        for id in &ended {
+                            inner.signal(id);
+                        }
                         let _held = inner.lock();
                         inner.changed.notify_all();
                     }
@@ -464,7 +476,12 @@ impl Runs {
             }
         }
         inner.changed.notify_all();
+        let asked: Vec<String> = state.cancels.keys().cloned().collect();
         drop(state);
+        inner.signal(id);
+        for job in asked {
+            inner.signal(&job);
+        }
         // Sent to the warehouse outside the lock: it may take a moment.
         for c in stop {
             c();
@@ -539,15 +556,36 @@ impl Runs {
         self.inner.requests.dropped.load(Ordering::Relaxed)
     }
 
-    /// Bytes this node's results take on its disk.
+    /// Bytes this node's results take on its disk, as counted.
     pub fn disk_bytes(&self) -> u64 {
-        self.inner.on_disk().iter().map(|f| f.2).sum()
+        self.inner.used.load(Ordering::Relaxed)
+    }
+
+    /// What wakes an async waiter on job `id` when its status changes: a
+    /// waiter reads the record when told, and not between.
+    pub fn watch(&self, id: &str) -> Arc<tokio::sync::Notify> {
+        let mut watchers = self.inner.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = watchers.get(id).and_then(std::sync::Weak::upgrade) {
+            return n;
+        }
+        watchers.retain(|_, w| w.strong_count() > 0);
+        let n = Arc::new(tokio::sync::Notify::new());
+        watchers.insert(id.to_string(), Arc::downgrade(&n));
+        n
     }
 }
 
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Tells the async waiters on job `id` that it changed.
+    fn signal(&self, id: &str) {
+        let watchers = self.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = watchers.get(id).and_then(std::sync::Weak::upgrade) {
+            n.notify_waiters();
+        }
     }
 
     fn spawn_worker(self: &Arc<Self>, state: &mut State) -> Result<()> {
@@ -621,6 +659,8 @@ impl Inner {
             // A seat is free, and the record says how the run ended.
             self.queued.notify_all();
             self.changed.notify_all();
+            drop(state);
+            self.signal(&id);
         }
     }
 
@@ -701,6 +741,7 @@ impl Inner {
             };
             self.make_room()?;
             objects.download(key, &dir)?;
+            self.used.fetch_add(dir_bytes(&dir), Ordering::Relaxed);
         }
         // Read now: the last to be read is the last to be evicted.
         if let Ok(file) = std::fs::File::open(&path) {
@@ -745,13 +786,19 @@ impl Inner {
         let share = disk_bytes(self.store.root()).map(|total| total / 100 * u64::from(self.limits.local_max_percent.min(100)));
         let Some(allowed) = self.limits.local_max_bytes.or(share) else { return Ok(()) };
         let used = |found: &[(String, PathBuf, u64, std::time::SystemTime)]| found.iter().map(|f| f.2).sum::<u64>();
+        // The count first: the walk only when it says the share is full.
+        if self.used.load(Ordering::Relaxed) < allowed {
+            return Ok(());
+        }
         let mut found = self.on_disk();
+        self.used.store(used(&found), Ordering::Relaxed);
         if used(&found) < allowed {
             return Ok(());
         }
         if self.objects.is_none() {
             self.sweep()?;
             found = self.on_disk();
+            self.used.store(used(&found), Ordering::Relaxed);
             if used(&found) < allowed {
                 return Ok(());
             }
@@ -770,6 +817,7 @@ impl Inner {
                 self.jobs.get(&id)?.is_none_or(|r| r.status.is_final() && (r.object_store_path.is_some() || r.status != Status::Succeeded));
             if copied && std::fs::remove_dir_all(&dir).is_ok() {
                 over = over.saturating_sub(size.max(1));
+                let _ = self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |u| Some(u.saturating_sub(size)));
             }
         }
         Ok(())
@@ -815,6 +863,7 @@ impl Inner {
                 cleared += 1;
             }
         }
+        self.used.store(self.on_disk().iter().map(|f| f.2).sum(), Ordering::Relaxed);
         let forgotten = self.jobs.prune(self.limits.retention)?;
         self.jobs.prune_requests(self.limits.retention)?;
         if cleared > 0 || forgotten > 0 {
@@ -849,6 +898,7 @@ impl Inner {
             let _held = self.lock();
             self.changed.notify_all();
         }
+        self.signal(id);
         let t0 = Instant::now();
         let deadline = self.jobs.deadline(id)?;
         let left = || deadline.map(|d| Duration::from_millis((d - now_ms()).max(0) as u64));
@@ -915,6 +965,7 @@ impl Inner {
                     // the rows it changed, when its transport said.
                     let rows = if writing.rows() == 0 { writing.affected().unwrap_or(0) } else { writing.rows() };
                     let dir = writing.finish().map_err(|e| self.or_disk_full(e))?;
+                    self.used.fetch_add(dir_bytes(&dir), Ordering::Relaxed);
                     // With a store configured the result is not one
                     // until it is there: other nodes read it from there.
                     if let Some(objects) = &self.objects {
@@ -1076,6 +1127,13 @@ fn new_id(hostname: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let digest = crate::engine::sha256(&format!("{hostname}\n{}\n{nanos}\n{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     format!("r-{}-{}", rfc3339(unix_now())[..10].replace('-', ""), &digest[..20])
+}
+
+/// The bytes of the files in a result's directory.
+fn dir_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|files| files.flatten().filter_map(|f| f.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
+        .unwrap_or(0)
 }
 
 /// The size of the filesystem a directory is on, in bytes.

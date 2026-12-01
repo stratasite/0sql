@@ -382,6 +382,8 @@ pub struct Jobs {
     path: PathBuf,
     conn: Mutex<Connection>,
     key: SecretKey,
+    /// Records read by id, counted: what a test of waiting measures.
+    reads: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Jobs {
@@ -500,7 +502,7 @@ impl Jobs {
         let conn = Connection::open(path).map_err(db)?;
         conn.busy_timeout(Duration::from_secs(10)).map_err(db)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;").map_err(db)?;
-        let jobs = Jobs { path: path.to_path_buf(), conn: Mutex::new(conn), key };
+        let jobs = Jobs { path: path.to_path_buf(), conn: Mutex::new(conn), key, reads: std::sync::atomic::AtomicU64::new(0) };
         jobs.migrate()?;
         Ok(jobs)
     }
@@ -609,7 +611,14 @@ impl Jobs {
 
     /// The record of a statement's job.
     pub fn get(&self, id: &str) -> Result<Option<Record>> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Jobs::record_in(&self.lock(), id)
+    }
+
+    /// How many records have been read by id.
+    #[doc(hidden)]
+    pub fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Results that answer `cache_key` now, newest first: succeeded, not
