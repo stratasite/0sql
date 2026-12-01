@@ -494,6 +494,42 @@ fn a_sqlite_catalog_has_its_tables_views_and_columns_in_order() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A cancel reaches a statement Postgres is running: the server's own
+/// cancel stops a sleep long before it ends, and a pooled connection
+/// takes a timeout of its own for its next statement.
+#[test]
+#[ignore]
+fn a_real_postgres_statement_is_cancelled_and_timed_by_the_server() {
+    let conn = Connection {
+        uid: "test".into(),
+        adapter: "postgres".into(),
+        host: std::env::var("ZSQL_TEST_PG_HOST").ok().or(Some("localhost".into())),
+        port: std::env::var("ZSQL_TEST_PG_PORT").ok().and_then(|p| p.parse().ok()).or(Some(5466)),
+        database: std::env::var("ZSQL_TEST_PG_DB").ok().or(Some("postgres".into())),
+        username: std::env::var("ZSQL_TEST_PG_USER").ok().or(Some("postgres".into())),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let password = std::env::var("ZSQL_TEST_PG_PASSWORD").expect("ZSQL_TEST_PG_PASSWORD");
+    let mut src = open(&conn, Secrets::password(Some(Secret(password)))).expect("connects");
+    let cancel = src.canceller().expect("Postgres can cancel");
+    let t0 = std::time::Instant::now();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        cancel();
+    });
+    let Err(err) = src.query("SELECT pg_sleep(30)", 1) else { panic!("it was not cancelled") };
+    let err = err.to_string();
+    stopper.join().unwrap();
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{:?}: {err}", t0.elapsed());
+    assert!(err.contains("cancel"), "{err}");
+    // The same connection, given a second, is stopped by the server at it.
+    src.set_timeout(std::time::Duration::from_secs(1)).unwrap();
+    let Err(err) = src.query("SELECT pg_sleep(5)", 1) else { panic!("it did not time out") };
+    let err = err.to_string();
+    assert!(err.contains("within 1s") || err.contains("timeout"), "{err}");
+}
+
 /// The Postgres catalog, scoped to `pg_catalog` because that schema is
 /// in every server and needs no fixture written: its tables have a row
 /// estimate, typed columns in order, and the odd comment.

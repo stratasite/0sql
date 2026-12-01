@@ -35,6 +35,9 @@ const UNBOUNDED: usize = usize::MAX - 1;
 
 /// One read-only statement in, rows out. Implemented once per transport,
 /// which is three implementations for thirteen adapters.
+/// Stops a running statement, from any thread. Called at most once.
+pub type Canceller = Box<dyn Fn() + Send + Sync>;
+
 pub trait Source: Send {
     /// Runs `sql` and returns at most `max_rows` rows, refusing rather
     /// than truncating past it so a caller never averages a partial
@@ -61,6 +64,14 @@ pub trait Source: Send {
             sink.batch(batch)?;
         }
         Ok(())
+    }
+
+    /// What stops the statement this connection is running, from another
+    /// thread: the warehouse's own cancel, where this transport can send
+    /// one. `None` and a cancel is seen only when the next rows arrive,
+    /// or at the statement's timeout.
+    fn canceller(&self) -> Option<Canceller> {
+        None
     }
 
     /// Gives the next statement on this connection `timeout` in place of

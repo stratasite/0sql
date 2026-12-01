@@ -294,6 +294,23 @@ fn seats_and_cancelling() {
     runs.cancel(&next.id).unwrap();
 }
 
+/// A statement that hands over nothing until it is done is stopped in
+/// the warehouse by a cancel, and does not run to its end.
+#[test]
+fn a_cancel_reaches_a_statement_that_has_returned_nothing_yet() {
+    let scratch = Scratch::new("interrupt");
+    let runs = scratch.runs(2);
+    let quiet = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000000) SELECT count(*) FROM c";
+    let (r, _) = runs.submit(Submit { cache_key: None, ..scratch.submit(quiet) }).unwrap();
+    until(&runs, &r.id, Status::Running);
+    std::thread::sleep(Duration::from_millis(200));
+    let asked = std::time::Instant::now();
+    runs.cancel(&r.id).unwrap();
+    let stopped = runs.wait(&r.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!(stopped.status, Status::Cancelled, "{stopped:?}");
+    assert!(asked.elapsed() < Duration::from_secs(3), "the warehouse was told at once: {:?}", asked.elapsed());
+}
+
 /// A run's deadline counts its time queued: one that waits past it
 /// ends there without running, and one that starts late is given only
 /// what is left.

@@ -18,6 +18,8 @@ pub struct Postgres {
     timeout: std::time::Duration,
     warnings: Vec<String>,
     access: Access,
+    /// The TLS a cancel request is sent with, as the connection was made.
+    tls: tokio_postgres_rustls::MakeRustlsConnect,
 }
 
 /// How a Postgres connection is made from what a datasource says: the
@@ -77,7 +79,8 @@ impl Postgres {
             .build()
             .map_err(|e| Error::Connect(conn.uid.clone(), e.to_string()))?;
 
-        let (client, connection) = runtime.block_on(config.connect(tls)).map_err(|e| Error::Connect(conn.uid.clone(), crate::chain(&e)))?;
+        let (client, connection) =
+            runtime.block_on(config.connect(tls.clone())).map_err(|e| Error::Connect(conn.uid.clone(), crate::chain(&e)))?;
         // The connection drives the socket and must be polled for the
         // client to work; it ends when the client is dropped.
         runtime.spawn(async move {
@@ -92,6 +95,7 @@ impl Postgres {
             timeout: conn.timeout(),
             warnings: vec![],
             access: conn.access,
+            tls,
         };
         if redshift {
             let mut session = format!("SET statement_timeout TO {}", conn.timeout().as_millis());
@@ -167,6 +171,22 @@ impl Postgres {
 }
 
 impl Source for Postgres {
+    /// The server's own cancel: a request on a connection of its own
+    /// that stops the statement this one is running.
+    fn canceller(&self) -> Option<crate::Canceller> {
+        let (token, tls) = (self.client.cancel_token(), self.tls.clone());
+        Some(Box::new(move || {
+            let (token, tls) = (token.clone(), tls.clone());
+            // A thread of its own: the caller may be on a runtime.
+            let _ = std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    let _ = rt.block_on(token.cancel_query(tls));
+                }
+            })
+            .join();
+        }))
+    }
+
     fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         let set = format!("SET statement_timeout TO {}", timeout.as_millis());
         self.runtime.block_on(self.client.simple_query(&set)).map_err(|e| Error::Connect(self.uid.clone(), crate::chain(&e)))?;

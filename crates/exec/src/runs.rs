@@ -154,6 +154,9 @@ struct State {
     workers: usize,
     /// The flag of each run that is running here, for a cancel to raise.
     cancels: HashMap<String, Arc<AtomicBool>>,
+    /// What stops each statement running here in its warehouse, where
+    /// its transport has a way.
+    cancellers: HashMap<String, Arc<zsql_datasource::Canceller>>,
     /// How to open the datasource of each job this process took the
     /// request for and has not yet run.
     openers: HashMap<String, Opened>,
@@ -422,17 +425,20 @@ impl Runs {
         if before == Status::Queued {
             state.openers.remove(id);
         }
-        if let Some(flag) = state.cancels.get(id) {
-            flag.store(true, Ordering::SeqCst);
-        }
-        // A prep run's pulls were asked too.
-        for (child, flag) in &state.cancels {
-            if inner.jobs.cancel_asked(child).unwrap_or(false) {
+        // This job, and a prep run's pulls, which were asked too.
+        let mut stop = Vec::new();
+        for (job, flag) in &state.cancels {
+            if job == id || inner.jobs.cancel_asked(job).unwrap_or(false) {
                 flag.store(true, Ordering::SeqCst);
+                stop.extend(state.cancellers.get(job).cloned());
             }
         }
         inner.changed.notify_all();
         drop(state);
+        // Sent to the warehouse outside the lock: it may take a moment.
+        for c in stop {
+            c();
+        }
         inner.jobs.get(id)
     }
 
@@ -446,7 +452,13 @@ impl Runs {
         for flag in state.cancels.values() {
             flag.store(true, Ordering::SeqCst);
         }
+        let stop: Vec<_> = state.cancellers.values().cloned().collect();
         inner.queued.notify_all();
+        drop(state);
+        for c in stop {
+            c();
+        }
+        let mut state = inner.lock();
         let until = Instant::now() + grace;
         while !state.cancels.is_empty() && Instant::now() < until {
             state = inner.changed.wait_timeout(state, Duration::from_millis(50)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
@@ -562,6 +574,7 @@ impl Inner {
             }
             let mut state = self.lock();
             state.cancels.remove(&id);
+            state.cancellers.remove(&id);
             // A seat is free, and the record says how the run ended.
             self.queued.notify_all();
             self.changed.notify_all();
@@ -820,7 +833,9 @@ impl Inner {
                 Some(src) => (src, Some(open)),
                 None => (open(budget)?, None),
             };
+            self.cancellable(id, src.as_ref(), cancel);
             if stopping() {
+                self.lock().cancellers.remove(id);
                 return Err(Error::Refused("cancelled before it was sent".into()));
             }
             let mut writing = self.store.begin(&record.id)?;
@@ -838,10 +853,12 @@ impl Inner {
                 if !stopping() {
                     drop(src);
                     src = reopen(left().unwrap_or(budget).max(Duration::from_millis(1)))?;
+                    self.cancellable(id, src.as_ref(), cancel);
                     writing = self.store.begin(&record.id)?;
                     streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel, deadline });
                 }
             }
+            self.lock().cancellers.remove(id);
             // A connection whose statement ran clean is good for another.
             if let (Ok(()), Some(key)) = (&streamed, &pool_key) {
                 self.keep(key, src);
@@ -946,6 +963,17 @@ impl Inner {
             self.jobs.supersede(&record)?;
         }
         Ok(())
+    }
+
+    /// Keeps what stops the statement `src` is about to run, for a cancel
+    /// or a stop to send; sent at once if one came first.
+    fn cancellable(&self, id: &str, src: &dyn Source, cancel: &AtomicBool) {
+        let Some(c) = src.canceller() else { return };
+        let c = Arc::new(c);
+        self.lock().cancellers.insert(id.to_string(), c.clone());
+        if cancel.load(Ordering::SeqCst) {
+            c();
+        }
     }
 
     /// How long a job's result answers: what its request asked.

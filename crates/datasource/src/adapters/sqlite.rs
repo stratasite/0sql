@@ -79,6 +79,11 @@ impl Sqlite {
 }
 
 impl Source for Sqlite {
+    fn canceller(&self) -> Option<crate::Canceller> {
+        let handle = self.db.get_interrupt_handle();
+        Some(Box::new(move || handle.interrupt()))
+    }
+
     fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         self.db.busy_timeout(timeout).map_err(|e| Error::Connect(self.uid.clone(), e.to_string()))?;
         self.timeout = timeout;
