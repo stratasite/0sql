@@ -502,7 +502,7 @@ impl Runs {
         }
         // Sent to the warehouse outside the lock: it may take a moment.
         for c in stop {
-            c();
+            send(c);
         }
         inner.jobs.get(id)
     }
@@ -521,7 +521,7 @@ impl Runs {
         inner.queued.notify_all();
         drop(state);
         for c in stop {
-            c();
+            send(c);
         }
         let mut state = inner.lock();
         let until = Instant::now() + grace;
@@ -624,7 +624,7 @@ impl Inner {
                 .collect()
         };
         for c in stop {
-            c();
+            send(c);
         }
     }
 
@@ -1144,7 +1144,7 @@ impl Inner {
         let c = Arc::new(c);
         self.lock().cancellers.insert(id.to_string(), c.clone());
         if cancel.load(Ordering::SeqCst) {
-            c();
+            send(c);
         }
     }
 
@@ -1204,6 +1204,12 @@ fn new_id(hostname: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let digest = crate::engine::sha256(&format!("{hostname}\n{}\n{nanos}\n{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     format!("r-{}-{}", rfc3339(unix_now())[..10].replace('-', ""), &digest[..20])
+}
+
+/// Sends a cancel on a thread of its own: a warehouse slow to answer
+/// one, or not there, holds up neither the request that asked nor a stop.
+fn send(c: Arc<zsql_datasource::Canceller>) {
+    let _ = std::thread::Builder::new().name("zsql-cancel".into()).spawn(move || c());
 }
 
 /// The bytes of the files in a result's directory.

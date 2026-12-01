@@ -35,8 +35,45 @@ const UNBOUNDED: usize = usize::MAX - 1;
 
 /// One read-only statement in, rows out. Implemented once per transport,
 /// which is three implementations for thirteen adapters.
-/// Stops a running statement, from any thread. Called at most once.
+/// Stops a running statement, from any thread. Calling it again does
+/// nothing more.
 pub type Canceller = Box<dyn Fn() + Send + Sync>;
+
+/// A cancel asked of a connection, for a transport that waits on its
+/// warehouse in a loop: the loop looks at it as it looks at its deadline,
+/// and sends the warehouse's own cancel. Once raised it stays raised: a
+/// connection a cancel was asked of is not used again.
+#[derive(Clone, Default)]
+pub(crate) struct Stop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Stop {
+    pub(crate) fn asked(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// What raises it, from any thread.
+    pub(crate) fn canceller(&self) -> Canceller {
+        let flag = self.0.clone();
+        Box::new(move || flag.store(true, std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Sleeps `d`, waking early when a cancel is asked.
+    pub(crate) fn sleep(&self, d: std::time::Duration) {
+        let until = std::time::Instant::now() + d;
+        while !self.asked() {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+        }
+    }
+
+    /// The error of a statement stopped by a cancel.
+    pub(crate) fn error(uid: &str) -> Error {
+        Error::Query(uid.to_string(), "cancelled".into())
+    }
+}
 
 pub trait Source: Send {
     /// Runs `sql` and returns at most `max_rows` rows, refusing rather

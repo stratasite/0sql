@@ -28,6 +28,8 @@ const JWT_RENEW_AFTER: Duration = Duration::from_secs(50 * 60);
 const USER_AGENT: &str = concat!("zsql/", env!("CARGO_PKG_VERSION"));
 
 pub struct Snowflake {
+    /// A cancel asked of this connection, which its wait looks at.
+    stop: crate::source::Stop,
     agent: ureq::Agent,
     base: String,
     conn: Connection,
@@ -96,6 +98,7 @@ impl Snowflake {
         }
         let note = http::plain(conn, &base, "snowflake")?;
         Ok(Snowflake {
+            stop: Default::default(),
             agent: http::agent(conn)?,
             base: base.trim_end_matches('/').to_string(),
             conn: conn.clone(),
@@ -207,6 +210,10 @@ impl Snowflake {
         let deadline = Instant::now() + self.conn.timeout();
         let mut wait = Duration::from_millis(250);
         loop {
+            if self.stop.asked() {
+                let _ = self.request(http::Method::Post, &format!("{url}/cancel"), None);
+                return Err(crate::source::Stop::error(&self.conn.uid));
+            }
             if Instant::now() >= deadline {
                 let _ = self.request(http::Method::Post, &format!("{url}/cancel"), None);
                 return Err(Error::Query(
@@ -214,7 +221,7 @@ impl Snowflake {
                     format!("still running after {}s; cancelled (query_timeout)", self.conn.timeout().as_secs()),
                 ));
             }
-            std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
+            self.stop.sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
             wait = (wait * 2).min(Duration::from_secs(5));
             let (status, text) = self.request(http::Method::Get, &url, None)?;
             match status {
@@ -346,6 +353,10 @@ struct RowType {
 }
 
 impl Source for Snowflake {
+    fn canceller(&self) -> Option<crate::Canceller> {
+        Some(self.stop.canceller())
+    }
+
     fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
         Ok(())

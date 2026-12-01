@@ -10,6 +10,8 @@ use base64::Engine;
 use serde_json::Value;
 
 pub struct Trino {
+    /// A cancel asked of this connection, which its wait looks at.
+    stop: crate::source::Stop,
     agent: ureq::Agent,
     base: String,
     user: String,
@@ -26,6 +28,7 @@ impl Trino {
     pub fn open(conn: &Connection, secret: Option<Secret>, token: Option<Secret>) -> Result<Trino> {
         let (base, note) = http::base_url(conn, 8080, "trino")?;
         Ok(Trino {
+            stop: Default::default(),
             agent: http::agent(conn)?,
             base,
             user: conn.username.clone().unwrap_or_else(|| "zsql".into()),
@@ -108,6 +111,10 @@ impl Trino {
                 }
             }
             let Some(next) = v.get("nextUri").and_then(Value::as_str).map(str::to_string) else { break };
+            if self.stop.asked() {
+                let _ = self.headers(self.agent.delete(&next)).call();
+                return Err(crate::source::Stop::error(&self.conn.uid));
+            }
             if deadline.passed() {
                 let _ = self.headers(self.agent.delete(&next)).call();
                 return Err(deadline.arriving());
@@ -130,6 +137,10 @@ impl Trino {
 }
 
 impl Source for Trino {
+    fn canceller(&self) -> Option<crate::Canceller> {
+        Some(self.stop.canceller())
+    }
+
     fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
         Ok(())

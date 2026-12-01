@@ -25,6 +25,8 @@ const SCOPE: &str = "https://www.googleapis.com/auth/bigquery.readonly";
 const USER_AGENT: &str = concat!("zsql/", env!("CARGO_PKG_VERSION"));
 
 pub struct BigQuery {
+    /// A cancel asked of this connection, which its wait looks at.
+    stop: crate::source::Stop,
     agent: ureq::Agent,
     base: String,
     conn: Connection,
@@ -102,6 +104,7 @@ impl BigQuery {
         let base = conn.url.clone().unwrap_or_else(|| DEFAULT_BASE.into());
         let note = http::plain(conn, &base, "bigquery")?;
         Ok(BigQuery {
+            stop: Default::default(),
             agent: http::agent(conn)?,
             base: base.trim_end_matches('/').to_string(),
             conn: conn.clone(),
@@ -211,7 +214,7 @@ impl BigQuery {
         let arriving = Deadline::of(&self.conn);
         let deadline = Instant::now() + self.conn.timeout();
         while !answer.job_complete {
-            if Instant::now() >= deadline {
+            if Instant::now() >= deadline || self.stop.asked() {
                 let cancel = format!(
                     "{}/bigquery/v2/projects/{}/jobs/{}/cancel{}",
                     self.base,
@@ -220,6 +223,9 @@ impl BigQuery {
                     job.location.as_deref().map(|l| format!("?location={}", http::urlencode(l))).unwrap_or_default()
                 );
                 let _ = self.request(http::Method::Post, &cancel, Some("{}".into()));
+                if self.stop.asked() {
+                    return Err(crate::source::Stop::error(&self.conn.uid));
+                }
                 return Err(Error::Query(
                     self.conn.uid.clone(),
                     format!("still running after {}s; cancelled (query_timeout)", self.conn.timeout().as_secs()),
@@ -404,6 +410,10 @@ struct ApiError {
 }
 
 impl Source for BigQuery {
+    fn canceller(&self) -> Option<crate::Canceller> {
+        Some(self.stop.canceller())
+    }
+
     fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
         Ok(())

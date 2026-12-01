@@ -180,7 +180,8 @@ impl Source for Postgres {
             // A thread of its own: the caller may be on a runtime.
             let _ = std::thread::spawn(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    let _ = rt.block_on(token.cancel_query(tls));
+                    // Bounded: a server that cannot be reached is not waited on.
+                    let _ = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), token.cancel_query(tls)).await });
                 }
             })
             .join();

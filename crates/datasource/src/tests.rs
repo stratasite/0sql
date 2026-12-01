@@ -3019,3 +3019,91 @@ fn a_credential_is_at_hand_only_when_the_adapter_takes_it() {
     assert_eq!(credentials_at_hand(&named, &Secrets::default()), Some(false));
     assert_eq!((credentials_at_hand(&named, &password), credentials_at_hand(&named, &token)), (Some(true), Some(true)));
 }
+
+/// A statement long enough to be cancelled, and the cancel asked from
+/// another thread soon after it starts: it ends within seconds, saying
+/// so, rather than running to its end.
+fn cancelled_in_time(src: &mut dyn Source, sql: &str) {
+    let cancel = src.canceller().expect("this transport can cancel");
+    let t0 = std::time::Instant::now();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        cancel();
+    });
+    let outcome = src.query(sql, 10);
+    stopper.join().unwrap();
+    let Err(err) = outcome else { panic!("{sql} was not cancelled") };
+    assert!(t0.elapsed() < std::time::Duration::from_secs(15), "{:?}: {err}", t0.elapsed());
+    assert!(err.to_string().to_lowercase().contains("cancel"), "{err}");
+}
+
+#[test]
+#[ignore]
+fn a_real_mysql_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "my".into(),
+        adapter: "mysql".into(),
+        host: std::env::var("ZSQL_TEST_MYSQL_HOST").ok().or(Some("localhost".into())),
+        port: std::env::var("ZSQL_TEST_MYSQL_PORT").ok().and_then(|p| p.parse().ok()),
+        database: std::env::var("ZSQL_TEST_MYSQL_DB").ok().or(Some("zsql".into())),
+        username: std::env::var("ZSQL_TEST_MYSQL_USER").ok().or(Some("root".into())),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let password = std::env::var("ZSQL_TEST_MYSQL_PASSWORD").expect("ZSQL_TEST_MYSQL_PASSWORD");
+    let mut src = open(&conn, Secrets::password(Some(Secret(password)))).expect("connects");
+    cancelled_in_time(src.as_mut(), "SELECT SLEEP(30)");
+}
+
+#[test]
+#[ignore]
+fn a_real_sqlserver_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "ms".into(),
+        adapter: "sqlserver".into(),
+        host: std::env::var("ZSQL_TEST_MSSQL_HOST").ok().or(Some("localhost".into())),
+        port: std::env::var("ZSQL_TEST_MSSQL_PORT").ok().and_then(|p| p.parse().ok()),
+        database: std::env::var("ZSQL_TEST_MSSQL_DB").ok().or(Some("master".into())),
+        username: std::env::var("ZSQL_TEST_MSSQL_USER").ok().or(Some("sa".into())),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let password = std::env::var("ZSQL_TEST_MSSQL_PASSWORD").expect("ZSQL_TEST_MSSQL_PASSWORD");
+    let mut src = open(&conn, Secrets::password(Some(Secret(password)))).expect("connects");
+    cancelled_in_time(src.as_mut(), "SELECT COUNT_BIG(*) FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c");
+    // The connection a cancel was asked of is not used again; a new one answers.
+    let mut again = open(&conn, Secrets::password(Some(Secret(std::env::var("ZSQL_TEST_MSSQL_PASSWORD").unwrap())))).unwrap();
+    assert!(again.query("SELECT 1", 1).is_ok());
+}
+
+#[test]
+#[ignore]
+fn a_real_clickhouse_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "ch".into(),
+        adapter: "clickhouse".into(),
+        url: Some(std::env::var("ZSQL_TEST_CLICKHOUSE_URL").expect("ZSQL_TEST_CLICKHOUSE_URL")),
+        username: std::env::var("ZSQL_TEST_CLICKHOUSE_USER").ok(),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let secret = std::env::var("ZSQL_TEST_CLICKHOUSE_PASSWORD").ok().map(Secret);
+    let mut src = open(&conn, Secrets::password(secret)).expect("opens");
+    cancelled_in_time(src.as_mut(), "SELECT sum(number) FROM numbers(100000000000)");
+}
+
+#[test]
+#[ignore]
+fn a_real_trino_statement_is_cancelled() {
+    let conn = Connection {
+        uid: "tr".into(),
+        adapter: "trino".into(),
+        url: Some(std::env::var("ZSQL_TEST_TRINO_URL").expect("ZSQL_TEST_TRINO_URL")),
+        database: std::env::var("ZSQL_TEST_TRINO_DB").ok().or(Some("tpch".into())),
+        username: Some("zsql".into()),
+        sslmode: SslMode::Disable,
+        ..Default::default()
+    };
+    let mut src = open(&conn, Secrets::default()).expect("opens");
+    cancelled_in_time(src.as_mut(), "SELECT sum(l_quantity) FROM tpch.sf1000.lineitem");
+}

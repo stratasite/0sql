@@ -24,6 +24,11 @@ pub struct MySql {
     again: (Connection, Option<Secret>),
     abandoned: bool,
     access: Access,
+    /// A cancel asked of this connection, and how to reach the statement
+    /// it runs from another: the server's options and this connection's
+    /// id, for a `KILL QUERY` on a connection of its own.
+    stop: crate::source::Stop,
+    killable: std::sync::Arc<std::sync::Mutex<Option<(mysql_async::Opts, u32)>>>,
 }
 
 impl MySql {
@@ -84,6 +89,8 @@ impl MySql {
             .block_on(c.query_drop(format!("SET SESSION max_execution_time = {}", conn.timeout().as_millis())))
             .map_err(|e| Error::Connect(conn.uid.clone(), e.to_string()))?;
         Ok(MySql {
+            stop: Default::default(),
+            killable: Default::default(),
             runtime,
             conn: c,
             uid: conn.uid.clone(),
@@ -103,8 +110,12 @@ impl MySql {
         if self.abandoned {
             // Whole, runtime and all: a connection's sockets belong to
             // the runtime it was opened on.
+            let (stop, killable) = (self.stop.clone(), self.killable.clone());
             *self = MySql::open(&self.again.0, self.again.1.clone())?;
+            (self.stop, self.killable) = (stop, killable);
         }
+        *self.killable.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((self.conn.opts().clone(), self.conn.id()));
+        let stop = self.stop.clone();
         let uid = self.uid.clone();
         let fail = |e: mysql_async::Error| Error::Query(uid.clone(), crate::chain(&e));
         let (conn, timeout) = (&mut self.conn, self.timeout);
@@ -136,10 +147,19 @@ impl MySql {
         };
         // The server times the statement; this times the whole read,
         // the rows' arrival included.
-        let outcome = self.runtime.block_on(async { tokio::time::timeout(timeout, read).await });
+        let outcome = self.runtime.block_on(async {
+            match futures_util::future::select(Box::pin(tokio::time::timeout(timeout, read)), Box::pin(asked(stop))).await {
+                futures_util::future::Either::Left((done, _)) => Some(done),
+                futures_util::future::Either::Right(_) => None,
+            }
+        });
         match outcome {
-            Ok(done) => done,
-            Err(_) => {
+            None => {
+                self.abandoned = true;
+                Err(crate::source::Stop::error(&self.uid))
+            }
+            Some(Ok(done)) => done,
+            Some(Err(_)) => {
                 self.abandoned = true;
                 Err(Error::Query(self.uid.clone(), format!("no answer within {}s; stopped (query_timeout)", timeout.as_secs())))
             }
@@ -148,6 +168,25 @@ impl MySql {
 }
 
 impl Source for MySql {
+    /// The server's own `KILL QUERY`, from a connection of its own; and
+    /// the read here stops waiting.
+    fn canceller(&self) -> Option<crate::Canceller> {
+        let (stop, killable) = (self.stop.canceller(), self.killable.clone());
+        Some(Box::new(move || {
+            stop();
+            let Some((opts, id)) = killable.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { return };
+            let _ = std::thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                rt.block_on(async {
+                    if let Ok(Ok(mut c)) = tokio::time::timeout(std::time::Duration::from_secs(10), mysql_async::Conn::new(opts)).await {
+                        let _ = c.query_drop(format!("KILL QUERY {id}")).await;
+                        let _ = c.disconnect().await;
+                    }
+                });
+            });
+        }))
+    }
+
     fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
         use mysql_async::prelude::Queryable;
         let set = format!("SET SESSION max_execution_time = {}", timeout.as_millis());
@@ -196,5 +235,13 @@ fn cell(v: mysql_async::Value, date_only: bool) -> Option<String> {
             format!("{y:04}-{m:02}-{d:02} {h:02}:{i:02}:{s:02}")
         }),
         Time(neg, days, h, i, s, _) => Some(format!("{}{:02}:{i:02}:{s:02}", if neg { "-" } else { "" }, u32::from(h) + days * 24)),
+    }
+}
+
+/// Resolves once a cancel is asked: raced against a read, so a read
+/// waiting on its server stops waiting.
+async fn asked(stop: crate::source::Stop) {
+    while !stop.asked() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }

@@ -93,6 +93,8 @@ pub struct Adbc {
     timeout: Duration,
     scale_is_nominal: bool,
     access: Access,
+    /// A cancel asked of this connection, which a statement's wait looks at.
+    pub(crate) stop: crate::source::Stop,
 }
 
 impl Adbc {
@@ -108,6 +110,7 @@ impl Adbc {
             timeout,
             scale_is_nominal: plan.scale_is_nominal,
             access: plan.access,
+            stop: Default::default(),
         })
     }
 
@@ -163,7 +166,14 @@ impl Adbc {
         let deadline = std::time::Instant::now() + self.timeout;
         let mut schema: Option<SchemaRef> = None;
         loop {
-            match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            // Woken a few times a second, to see whether a cancel was asked.
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if self.stop.asked() => {
+                    let _ = cancel.try_cancel();
+                    return Err(crate::source::Stop::error(&uid));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !left.is_zero() => continue,
                 Ok(Message::Done(outcome)) => return outcome,
                 Ok(Message::Schema(arrived)) => {
                     // A warehouse whose scale is nominal has its decimal
@@ -305,6 +315,8 @@ const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// A warehouse with two ways in: its REST transport for text, and its
 /// ADBC driver for a typed result when one is installed.
 pub struct WithAdbc {
+    /// A cancel asked of this connection: its driver's statement looks at it.
+    stop: crate::source::Stop,
     rest: Box<dyn Source>,
     plan: Plan,
     uid: String,
@@ -333,14 +345,23 @@ enum State {
 
 impl WithAdbc {
     pub fn new(rest: Box<dyn Source>, plan: Plan, conn: &Connection) -> WithAdbc {
-        WithAdbc { rest, plan, uid: conn.uid.clone(), timeout: conn.timeout(), state: State::Unopened, gave_up: None }
+        WithAdbc {
+            stop: Default::default(),
+            rest,
+            plan,
+            uid: conn.uid.clone(),
+            timeout: conn.timeout(),
+            state: State::Unopened,
+            gave_up: None,
+        }
     }
 
     fn driver(&mut self) -> Result<Option<&mut Adbc>> {
         if matches!(self.state, State::Unopened) {
             self.state = match if enabled() { load(self.plan.driver)? } else { None } {
                 Some(driver) => {
-                    let open = Adbc::open(driver, &self.plan, &self.uid, self.timeout)?;
+                    let mut open = Adbc::open(driver, &self.plan, &self.uid, self.timeout)?;
+                    open.stop = self.stop.clone();
                     tracing::debug!(datasource = %self.uid, driver = self.plan.driver, "the ADBC driver was loaded; typed results come through it");
                     State::Open(Box::new(open))
                 }
@@ -392,6 +413,18 @@ impl WithAdbc {
 }
 
 impl Source for WithAdbc {
+    /// The driver's statement is stopped through the driver; a read over
+    /// REST, through the REST transport's own cancel.
+    fn canceller(&self) -> Option<crate::Canceller> {
+        let (mine, rest) = (self.stop.canceller(), self.rest.canceller());
+        Some(Box::new(move || {
+            mine();
+            if let Some(rest) = &rest {
+                rest();
+            }
+        }))
+    }
+
     fn set_timeout(&mut self, timeout: Duration) -> Result<()> {
         self.rest.set_timeout(timeout)?;
         self.timeout = timeout;
