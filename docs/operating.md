@@ -282,8 +282,10 @@ connect or answer is `502 DatasourceError` with what it said.
 The server runs what it plans. `POST .../run` plans a request and runs
 the statement on its datasource; `POST .../sql-exec` runs one
 statement the caller wrote; `GET /results/{id}` reads a result again
-and `DELETE /results/{id}` cancels a run. `docs/execution.md` is the
-design.
+and `POST /jobs/{id}/cancel` cancels a run. `GET /jobs` pages through
+every job of the org, `GET /jobs/summary` counts them, and `GET
+/requests` is the request log (`docs/run-lifecycle.md`). `GET /status`
+is the server's own state. `docs/execution.md` is the design.
 
 **Whose credential.** The one the request sends, in `connection`, and
 otherwise the one the datasource was deployed with. The service in

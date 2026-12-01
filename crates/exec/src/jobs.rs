@@ -104,6 +104,25 @@ const MIGRATIONS: &[&str] = &[
         detail TEXT,
         PRIMARY KEY (job_id, step)
     );",
+    // 3: every request, including those that made no job.
+    "CREATE TABLE requests (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        org_uid TEXT NOT NULL,
+        project_uid TEXT,
+        branch TEXT,
+        kind TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        job_id TEXT,
+        total_ms INTEGER NOT NULL,
+        http_status INTEGER NOT NULL,
+        error TEXT,
+        body TEXT
+    );
+    CREATE INDEX requests_paging ON requests (org_uid, seq);
+    CREATE INDEX requests_job ON requests (job_id) WHERE job_id IS NOT NULL;
+    CREATE INDEX requests_received ON requests (received_at);",
 ];
 
 /// The job types a statement is.
@@ -273,6 +292,41 @@ pub struct PrepRow {
     pub request_hash: String,
     pub inputs_hash: Option<String>,
     pub record: String,
+}
+
+/// One request, as the request log keeps it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct RequestRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub id: String,
+    pub received_at: String,
+    pub org_uid: String,
+    pub project_uid: Option<String>,
+    pub branch: Option<String>,
+    /// `run`, `sql_exec`, `prep_run`, `plan`, `blend`, `mcp:<tool>`.
+    pub kind: String,
+    /// `hit`, `attached`, `started`, `queued`, `answered`, `planned`,
+    /// `refused_busy`, `refused_invalid`, `plan_failed`, `error`.
+    pub outcome: String,
+    pub job_id: Option<String>,
+    pub total_ms: i64,
+    pub http_status: u16,
+    pub error: Option<String>,
+    /// What was asked, kept only for a request that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+/// What a list of requests is narrowed to.
+#[derive(Debug, Clone, Default)]
+pub struct RequestFilter {
+    pub kind: Option<String>,
+    pub outcome: Option<String>,
+    pub project_uid: Option<String>,
+    pub job_id: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
 }
 
 /// One row of `jobs`, for a list: what every kind of job has.
@@ -1158,6 +1212,105 @@ impl Jobs {
             )
             .map_err(db)
         })
+    }
+
+    // --- the request log --------------------------------------------
+
+    /// Requests, kept together in one transaction.
+    pub fn log_requests(&self, rows: &[RequestRow]) -> Result<()> {
+        self.write(|tx| {
+            let mut st = tx
+                .prepare_cached(
+                    "INSERT INTO requests (id, received_at, org_uid, project_uid, branch, kind, outcome, job_id, total_ms, http_status, error, body) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )
+                .map_err(db)?;
+            for r in rows {
+                st.execute(params![
+                    r.id,
+                    heard(&r.received_at).unwrap_or_else(now_ms),
+                    r.org_uid,
+                    r.project_uid,
+                    r.branch,
+                    r.kind,
+                    r.outcome,
+                    r.job_id,
+                    r.total_ms,
+                    r.http_status,
+                    r.error,
+                    r.body
+                ])
+                .map_err(db)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// One page of requests in `org_uid`, newest first.
+    pub fn requests(&self, org_uid: &str, filter: &RequestFilter, cursor: Option<i64>, limit: usize) -> Result<Vec<RequestRow>> {
+        let conn = self.lock();
+        let mut st = conn
+            .prepare_cached(
+                "SELECT seq, id, received_at, org_uid, project_uid, branch, kind, outcome, job_id, total_ms, http_status, error, body \
+                 FROM requests WHERE org_uid = ?1 AND (?2 IS NULL OR seq < ?2) AND (?3 IS NULL OR kind = ?3) AND (?4 IS NULL OR outcome = ?4) \
+                 AND (?5 IS NULL OR project_uid = ?5) AND (?6 IS NULL OR job_id = ?6) AND (?7 IS NULL OR received_at >= ?7) \
+                 AND (?8 IS NULL OR received_at < ?8) ORDER BY seq DESC LIMIT ?9",
+            )
+            .map_err(db)?;
+        let rows = st
+            .query_map(
+                params![
+                    org_uid,
+                    cursor,
+                    filter.kind,
+                    filter.outcome,
+                    filter.project_uid,
+                    filter.job_id,
+                    filter.since,
+                    filter.until,
+                    limit as i64
+                ],
+                |r| {
+                    Ok(RequestRow {
+                        seq: Some(r.get(0)?),
+                        id: r.get(1)?,
+                        received_at: said(r.get(2)?),
+                        org_uid: r.get(3)?,
+                        project_uid: r.get(4)?,
+                        branch: r.get(5)?,
+                        kind: r.get(6)?,
+                        outcome: r.get(7)?,
+                        job_id: r.get(8)?,
+                        total_ms: r.get(9)?,
+                        http_status: r.get::<_, i64>(10)? as u16,
+                        error: r.get(11)?,
+                        body: r.get(12)?,
+                    })
+                },
+            )
+            .map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+    }
+
+    /// How requests in `org_uid` since `since` were met, by outcome.
+    pub fn outcomes(&self, org_uid: &str, project_uid: Option<&str>, since: i64) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let conn = self.lock();
+        let mut st = conn
+            .prepare("SELECT outcome, count(*) FROM requests WHERE org_uid = ?1 AND (?2 IS NULL OR project_uid = ?2) AND received_at >= ?3 GROUP BY outcome")
+            .map_err(db)?;
+        let rows = st.query_map(params![org_uid, project_uid, since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(db)?;
+        let mut out = serde_json::Map::new();
+        for row in rows {
+            let (outcome, n) = row.map_err(db)?;
+            out.insert(outcome, serde_json::json!(n));
+        }
+        Ok(out)
+    }
+
+    /// Forgets requests older than `keep`. How many.
+    pub fn prune_requests(&self, keep: Duration) -> Result<usize> {
+        let before = now_ms() - keep.as_millis() as i64;
+        self.lock().execute("DELETE FROM requests WHERE received_at < ?1", [before]).map_err(db)
     }
 
     // --- every kind -------------------------------------------------

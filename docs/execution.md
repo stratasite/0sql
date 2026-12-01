@@ -36,7 +36,9 @@ Two kinds of run:
 | `POST /projects/{uid}/branches/{branch}/run` | a semantic run |
 | `POST /projects/{uid}/branches/{branch}/sql-exec` | one SQL statement on a named datasource, never cached |
 | `GET /results/{id}` | the record, and a page of rows once it has them |
-| `DELETE /results/{id}` | cancel |
+| `POST /jobs/{id}/cancel` | cancel, for everyone waiting on it: 202 |
+| `GET /jobs`, `/jobs/summary`, `/jobs/{id}` | every job of the org, any kind: a page, counts, one |
+| `GET /requests` | the request log |
 | `POST /cache/invalidate` | mark results dirty by datasource and tables |
 
 Each is also served under `/orgs/{org}`, for that org; without the

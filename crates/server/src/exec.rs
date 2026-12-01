@@ -6,7 +6,7 @@
 //! identical run in flight is joined, and otherwise a run of its own is
 //! recorded and queued. The request waits a while for the rows. With
 //! them, it answers 200 and a page; without, 202 and the id, which
-//! `GET /results/{id}` asks about and `DELETE /results/{id}` cancels.
+//! `GET /results/{id}` asks about and `POST /jobs/{id}/cancel` cancels.
 //!
 //! A run that failed is not a failed request: the answer is 200 and a
 //! record whose `status` is `failed` and whose `error` says why, the
@@ -382,8 +382,16 @@ pub(crate) async fn sql_exec(
     let page = page_of(req.offset, req.limit)?;
     let running = app.clone();
     let (record, wait) = blocking(move || submit_sql(&running, &org, &uid, &branch, req)).await?;
+    let job = record.id.clone();
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, None, page, &headers).await
+    met(answer(&app, record, None, page, &headers).await, "started", job)
+}
+
+/// A response with how its request was met, for the request log.
+fn met(response: Result<Response, ApiError>, outcome: &'static str, job: String) -> Result<Response, ApiError> {
+    let mut response = response?;
+    response.extensions_mut().insert(crate::jobs::Outcome { outcome, job: Some(job) });
+    Ok(response)
 }
 
 /// A spec run as `/run` runs it: answered from a kept result unless
@@ -723,8 +731,14 @@ pub(crate) async fn run(
     let page = page_of(req.offset, req.limit)?;
     let planning = app.clone();
     let (record, how, wait) = blocking(move || submit(&planning, &org, &uid, &branch, req)).await?;
+    let job = record.id.clone();
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, Some(how), page, &headers).await
+    let outcome = match how {
+        How::Hit => "hit",
+        How::Attached => "attached",
+        How::Started => "started",
+    };
+    met(answer(&app, record, Some(how), page, &headers).await, outcome, job)
 }
 
 pub(crate) async fn result(
@@ -739,17 +753,6 @@ pub(crate) async fn result(
     let record = of_org(&app, &org, &id).await?;
     let record = settled(&app, record, wait).await?;
     answer(&app, record, None, page, &headers).await
-}
-
-pub(crate) async fn cancel(State(app): State<Shared>, Org(org): Org, Params((id,)): Params<(String,)>) -> Result<Response, ApiError> {
-    // Whose it is, before anything is stopped.
-    of_org(&app, &org, &id).await?;
-    let (runs, asked) = (app.runs.clone(), id.clone());
-    let record = blocking(move || runs.cancel(&asked).map_err(internal)).await?.ok_or_else(|| gone(&id))?;
-    // A running statement stops when its read next looks; give it a
-    // moment, so the usual answer says `cancelled` and not `running`.
-    let record = settled(&app, record, Duration::from_secs(2)).await?;
-    answer(&app, record, None, (0, 1), &HeaderMap::new()).await
 }
 
 /// What changed, for results that read it to stop answering.

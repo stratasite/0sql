@@ -551,11 +551,15 @@ pub(crate) async fn run(
         let secret = (!body.connection.is_empty()).then(|| serde_json::to_vec(&body.connection).unwrap_or_default());
         blocking(move || Ok(prep.begin(&scope, request, &keys, carried, secret))).await?
     };
-    match begun {
-        Ok(zsql_prep::Begun::Answered(r)) => return Ok(answered(&r)),
-        Ok(zsql_prep::Begun::Queued(_)) => {}
+    let job = match begun {
+        Ok(zsql_prep::Begun::Answered(r)) => {
+            let mut response = answered(&r);
+            response.extensions_mut().insert(crate::jobs::Outcome { outcome: "answered", job: Some(r.job.clone()) });
+            return Ok(response);
+        }
+        Ok(zsql_prep::Begun::Queued(r)) => r.job,
         Err(e) => return Ok(refusal(e)),
-    }
+    };
     // Answered when it is over, or as it stands when the wait is up; it
     // goes on either way, and GET /runs/{id} says how it ended.
     let until = std::time::Instant::now() + wait;
@@ -563,7 +567,9 @@ pub(crate) async fn run(
         let (prep, scope, asked) = (prep.clone(), scope.clone(), id.clone());
         let r = blocking(move || Ok(prep.run(&scope, &asked)?)).await?;
         if r.state.is_final() || std::time::Instant::now() >= until {
-            return Ok(answered(&r));
+            let mut response = answered(&r);
+            response.extensions_mut().insert(crate::jobs::Outcome { outcome: "queued", job: Some(job) });
+            return Ok(response);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

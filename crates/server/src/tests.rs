@@ -1481,7 +1481,7 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     );
     let none = s.get("/results/r-none").await;
     assert_eq!((none.status, none.class()), (StatusCode::NOT_FOUND, "NotFound"));
-    assert_eq!(s.send(Method::DELETE, "/results/r-none", &[], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(s.post("/jobs/r-none/cancel", json!({})).await.status, StatusCode::NOT_FOUND);
     // A request that plans to nothing is refused as `sql` refuses it.
     let bad = s.post(&run, json!({ "expr": "no_such_field", "connection": { "file": file.to_str().unwrap() } })).await;
     assert_eq!(bad.status, s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "expr": "no_such_field" })).await.status);
@@ -1504,8 +1504,8 @@ async fn a_run_is_answered_by_its_id_and_a_failure_is_recorded() {
     let done = s.get(&format!("/results/{id}?wait=20")).await;
     assert_eq!((done.status, &done.body["status"], &done.body["row_count"]), (StatusCode::OK, &json!("succeeded"), &json!(3)));
     // Over already: cancelling changes nothing and says how it ended.
-    let late = s.send(Method::DELETE, &format!("/results/{id}"), &[], None).await;
-    assert_eq!((late.status, &late.body["status"]), (StatusCode::OK, &json!("succeeded")));
+    let late = s.post(&format!("/jobs/{id}/cancel"), json!({})).await;
+    assert_eq!((late.status, &late.body["status"]), (StatusCode::ACCEPTED, &json!("succeeded")));
 
     // The warehouse is not there. The request is answered; the run failed.
     // (Asked fresh: the cache is found by the project and the statement
@@ -1983,7 +1983,7 @@ async fn a_result_is_its_orgs_alone() {
         let a = s.get(&path).await;
         assert_eq!((a.status, a.class()), (StatusCode::NOT_FOUND, "NotFound"), "{path}");
         assert_eq!(a.error().replace(&theirs, "X").replace(&ours, "X"), unknown.error().replace("r-none", "X"), "{path}");
-        let a = s.send(Method::DELETE, &path, &[], None).await;
+        let a = s.post(&format!("{}/cancel", path.replace("/results/", "/jobs/")), json!({})).await;
         assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}");
     }
     assert_eq!(s.get(&format!("/orgs/acme/results/{theirs}")).await.body["status"], "succeeded", "and it is still its org's to read");
@@ -2293,4 +2293,89 @@ async fn a_queued_run_waits_out_its_datasources_cap_and_a_restart() {
     assert_eq!((&lost.body["status"], &lost.body["reason"]), (&json!("failed"), &json!("node_lost")), "{}", lost.body);
     assert!(restarted.app.runs.jobs().secret(&id).unwrap().is_none(), "the sealed connection went with the job");
     std::mem::forget(restarted);
+}
+
+/// The jobs of an org through their routes: a page newest first and the
+/// next, narrowed by type; counts with how requests were met; one job
+/// with its detail; a cancel, 202; the request log, with a failed
+/// request's body kept and its connection not; and the server's status.
+#[tokio::test]
+async fn the_jobs_and_the_request_log_through_their_routes() {
+    let s = server();
+    assert_eq!(s.deploy(CS, "main", archive(CS, "jobs")).await.status, StatusCode::OK);
+    let file = sales("jobs");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let ask = |expr: &str| json!({ "expr": expr, "connection": { "file": file.to_str().unwrap(), "password": "s3cret" } });
+    let first = s.post(&run, ask("category, revenue")).await;
+    assert_eq!(first.body["status"], "succeeded", "{}", first.body);
+    let hit = s.post(&run, ask("category, revenue")).await;
+    assert_eq!(hit.body["cache"], "hit");
+    for expr in ["category asc, revenue", "category desc, revenue"] {
+        assert_eq!(s.post(&run, ask(expr)).await.body["status"], "succeeded");
+    }
+    let refused = s.post(&run, ask("no_such_field")).await;
+    assert!(refused.status.is_client_error(), "{}", refused.body);
+
+    let page = s.get("/jobs?limit=2").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let jobs = page.body["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs[0]["queued_at"].as_str() >= jobs[1]["queued_at"].as_str(), "newest first");
+    let cursor = page.body["next_cursor"].as_i64().expect("a next page");
+    let next = s.get(&format!("/jobs?limit=2&cursor={cursor}")).await;
+    let next_jobs = next.body["jobs"].as_array().unwrap();
+    assert_eq!(next_jobs.len(), 1, "three jobs ran; the hit made none: {}", next.body);
+    assert!(next_jobs.iter().all(|j| !jobs.iter().any(|k| k["id"] == j["id"])), "no job twice");
+    assert_eq!(s.get("/jobs?type=sql").await.body["jobs"], json!([]));
+    assert_eq!(s.get("/jobs?type=nope").await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.get("/jobs?since=1h&status=succeeded").await.body["jobs"].as_array().unwrap().len(), 3);
+
+    let one = s.get(&format!("/jobs/{}", first.body["id"].as_str().unwrap())).await;
+    assert_eq!(
+        (one.status, &one.body["type"], &one.body["detail"]["row_count"]),
+        (StatusCode::OK, &json!("semantic"), &json!(3)),
+        "{}",
+        one.body
+    );
+    assert!(one.body["queue_ms"].is_i64() && one.body["run_ms"].is_i64(), "{}", one.body);
+    assert_eq!(s.get("/jobs/r-none").await.status, StatusCode::NOT_FOUND);
+    let done = s.post(&format!("/jobs/{}/cancel", first.body["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!((done.status, &done.body["status"], &done.body["cancellable"]), (StatusCode::ACCEPTED, &json!("succeeded"), &json!(false)));
+
+    // The request log is written behind the requests.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let logged = loop {
+        let r = s.get("/requests?limit=100").await;
+        if r.body["requests"].as_array().unwrap().len() >= 5 {
+            break r;
+        }
+        assert!(std::time::Instant::now() < deadline, "the requests were never logged: {}", r.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let rows = logged.body["requests"].as_array().unwrap();
+    let outcomes: Vec<&str> = rows.iter().filter(|r| r["kind"] == "run").map(|r| r["outcome"].as_str().unwrap()).collect();
+    assert_eq!(outcomes.iter().filter(|o| **o == "started").count(), 3, "{outcomes:?}");
+    assert_eq!(outcomes.iter().filter(|o| **o == "hit").count(), 1, "{outcomes:?}");
+    let failed = rows.iter().find(|r| r["http_status"].as_u64().unwrap() >= 400).expect("the refused request");
+    assert!(failed["error"].as_str().is_some_and(|e| !e.is_empty()), "{failed}");
+    let body = failed["body"].as_str().unwrap();
+    assert!(body.contains("no_such_field") && !body.contains("s3cret") && !body.contains("connection"), "{body}");
+    assert!(rows.iter().filter(|r| r["http_status"] == 200).all(|r| r.get("body").is_none()), "a success keeps no body");
+    let by_job = s.get(&format!("/requests?job_id={}", first.body["id"].as_str().unwrap())).await;
+    assert_eq!(by_job.body["requests"].as_array().unwrap().len(), 2, "the run and the hit it answered: {}", by_job.body);
+
+    let summary = s.get("/jobs/summary?since=1h").await;
+    assert_eq!(summary.body["semantic"]["succeeded"], 3, "{}", summary.body);
+    assert_eq!(summary.body["requests"]["by_outcome"]["hit"], 1, "{}", summary.body);
+    assert_eq!(summary.body["requests"]["cache_hit_ratio"], 0.25, "{}", summary.body);
+    assert!(summary.body["semantic"]["run_ms"]["p50"].is_i64(), "{}", summary.body);
+
+    // Another org sees none of it.
+    assert_eq!(s.post("/orgs", json!({ "org": "acme" })).await.status, StatusCode::CREATED);
+    assert_eq!(s.get("/orgs/acme/jobs").await.body["jobs"], json!([]));
+    assert_eq!(s.get(&format!("/orgs/acme/jobs/{}", first.body["id"].as_str().unwrap())).await.status, StatusCode::NOT_FOUND);
+
+    let status = s.get("/status").await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert!(status.body["result_bytes"].as_u64().unwrap() > 0 && status.body["requests_dropped"] == 0, "{}", status.body);
 }

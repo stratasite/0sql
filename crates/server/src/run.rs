@@ -5,7 +5,7 @@
 use crate::admission::{Admission, AdmissionCounts};
 use crate::deploy::is_swap_leftover;
 use crate::guard::guard;
-use crate::{datasets, deploy, exec, mcp, probe, reads, write, App, Shared};
+use crate::{datasets, deploy, exec, jobs, mcp, probe, reads, write, App, Shared};
 use axum::routing::{delete, get, post};
 use axum::Router;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ use zsql_core::Model;
 use zsql_dialect::Dialects;
 
 const ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
-const JSON_LIMIT: usize = 1024 * 1024;
+pub(crate) const JSON_LIMIT: usize = 1024 * 1024;
 
 /// The directories of `dir`, by name.
 fn dirs_of(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
@@ -126,12 +126,15 @@ pub(crate) fn router(app: Shared) -> Router {
     Router::new()
         .route("/", get(root))
         .route("/healthz", get(healthz))
+        .route("/status", get(jobs::status))
         .route("/orgs", get(reads::orgs).post(deploy::create_org))
         .route("/orgs/{org}", delete(deploy::delete_org))
         // Once for the default org, and once for the org the path names.
         .merge(of_an_org(upload_limit))
         .nest("/orgs/{org}", of_an_org(upload_limit))
         .layer(axum::middleware::from_fn_with_state(app.clone(), guard))
+        // Outside the guard, so a request it refuses is logged too.
+        .layer(axum::middleware::from_fn_with_state(app.clone(), jobs::logged))
         // Every route but a deploy takes a small JSON body; the archive
         // routes raise their own limit above.
         .layer(axum::extract::DefaultBodyLimit::max(JSON_LIMIT))
@@ -166,7 +169,12 @@ fn of_an_org(upload_limit: usize) -> Router<Shared> {
         .route("/projects/{uid}/branches/{branch}/run", post(exec::run))
         .route("/projects/{uid}/branches/{branch}/sql-exec", post(exec::sql_exec))
         .route("/projects/{uid}/branches/{branch}/blend", post(datasets::blend))
-        .route("/results/{id}", get(exec::result).delete(exec::cancel))
+        .route("/results/{id}", get(exec::result))
+        .route("/jobs", get(jobs::list))
+        .route("/jobs/summary", get(jobs::summary))
+        .route("/jobs/{id}", get(jobs::get))
+        .route("/jobs/{id}/cancel", post(jobs::cancel))
+        .route("/requests", get(jobs::requests))
         .route("/cache/invalidate", post(exec::invalidate))
         .route(mcp::PATH, post(mcp::endpoint))
         .route("/projects/{uid}/sources", get(datasets::sources).post(datasets::create_source).layer(upload))

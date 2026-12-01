@@ -46,7 +46,11 @@
 //! GET  /projects                                       every deployed branch, ?q=text
 //! POST /projects/{uid}/branches/{branch}/run           {"spec": {...}} or {"expr": "..."}: planned, run, and the rows
 //! POST /projects/{uid}/branches/{branch}/sql-exec      {"datasource": "...", "sql": "..."}: one statement, run as written
-//! GET  /results/{id}                                   a run: its record and a page of rows; DELETE cancels it
+//! GET  /results/{id}                                   a run: its record and a page of rows
+//! GET  /jobs, /jobs/summary, /jobs/{id}                every job of the org: a page, counts, one (see jobs.rs)
+//! POST /jobs/{id}/cancel                               cancel a job for everyone waiting on it: 202
+//! GET  /requests                                       the request log: every request that runs, plans or asks for a run
+//! GET  /status                                         the server's own: seats, connections, disk, the queue
 //! POST /cache/invalidate                               {"datasource": "...", "tables": [...]}: results that read them stop answering
 //! /projects/{uid}/sources|datasets|runs|preview    data prep, beside the model: sources, datasets, runs of graphs (see datasets.rs)
 //! POST /mcp                                            the same reads, as MCP tools (see mcp.rs)
@@ -83,6 +87,7 @@ mod deploy;
 mod error;
 mod exec;
 mod guard;
+mod jobs;
 mod mcp;
 mod names;
 mod probe;

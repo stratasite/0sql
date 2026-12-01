@@ -166,8 +166,21 @@ struct State {
     stopping: bool,
 }
 
+/// The request log's writer: rows handed over on a bounded channel and
+/// written a batch at a time, about once a second, by a thread of its
+/// own, so a request never waits on the file. Past the bound a row is
+/// dropped and counted, never waited for.
+struct RequestLog {
+    tx: std::sync::mpsc::SyncSender<crate::jobs::RequestRow>,
+    dropped: AtomicU64,
+}
+
+/// How many request rows may wait to be written.
+const REQUESTS_WAITING: usize = 10_000;
+
 struct Inner {
     jobs: Arc<Jobs>,
+    requests: RequestLog,
     store: Store,
     /// Where results are kept for every node, when there is such a
     /// place; without one, a result is only on this node's disk.
@@ -226,8 +239,25 @@ impl Runs {
                 "statements in progress when the server stopped were queued again, or ended when they may not run again"
             );
         }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<crate::jobs::RequestRow>(REQUESTS_WAITING);
+        let writer = jobs.clone();
+        std::thread::Builder::new()
+            .name("zsql-requests".into())
+            .spawn(move || {
+                // Ends when the runs do: the last sender goes with them.
+                while let Ok(first) = rx.recv() {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let mut batch = vec![first];
+                    batch.extend(rx.try_iter().take(REQUESTS_WAITING));
+                    if let Err(e) = writer.log_requests(&batch) {
+                        tracing::warn!(rows = batch.len() as u64, "requests could not be logged: {e}");
+                    }
+                }
+            })
+            .map_err(|e| Error::Io("a thread for the request log".into(), e))?;
         let inner = Arc::new(Inner {
             jobs,
+            requests: RequestLog { tx, dropped: AtomicU64::new(0) },
             store,
             objects,
             pool: Mutex::default(),
@@ -494,6 +524,19 @@ impl Runs {
     pub fn workers(&self) -> (usize, usize) {
         let state = self.inner.lock();
         (state.workers, state.cancels.len())
+    }
+
+    /// Logs a request, without waiting: dropped and counted when the log
+    /// is too far behind.
+    pub fn log_request(&self, row: crate::jobs::RequestRow) {
+        if self.inner.requests.tx.try_send(row).is_err() {
+            self.inner.requests.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Request rows dropped since the server started.
+    pub fn requests_dropped(&self) -> u64 {
+        self.inner.requests.dropped.load(Ordering::Relaxed)
     }
 
     /// Bytes this node's results take on its disk.
@@ -773,6 +816,7 @@ impl Inner {
             }
         }
         let forgotten = self.jobs.prune(self.limits.retention)?;
+        self.jobs.prune_requests(self.limits.retention)?;
         if cleared > 0 || forgotten > 0 {
             tracing::info!(results = cleared, jobs = forgotten as u64, "results that no longer answer were cleared away");
         }
