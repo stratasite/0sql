@@ -179,7 +179,12 @@ fn resolve_inner<'a>(
     };
 
     let datasource = chosen[0].datasource;
-    let dialect = dialects.get(&datasource.adapter)?.with_overrides(q.def.db_settings.iter().map(|(k, v)| (k.as_str(), v)));
+    // The datasource's week start lies over the dialect's, and the
+    // query's own settings over both.
+    let week_start = datasource.week_start_day.as_ref().map(|w| serde_json::Value::String(w.clone()));
+    let dialect = dialects
+        .get(&datasource.adapter)?
+        .with_overrides(week_start.iter().map(|w| ("week_start_day", w)).chain(q.def.db_settings.iter().map(|(k, v)| (k.as_str(), v))));
     let mut graph = Graph::new(datasource, dialect);
 
     if chosen.len() == 1 && !calculations_depend_on_measures(q) {

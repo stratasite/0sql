@@ -486,12 +486,13 @@ fn a_comparison_shifts_each_date_filter_and_keeps_its_predicate() {
     }
     assert!(!sql.contains("BETWEEN"), "no bound becomes a one-period window:\n{sql}");
 
-    // A year is above the month the rows are grouped by, so a bound a
-    // year back takes its whole month, and a strict one its edge too.
+    // Nothing widens to the month the rows are grouped by: a bound cut
+    // short stays cut short a year back, so the months compare like for
+    // like.
     let sql = plan(json!([date("greater_than", "2024-03-15"), date("less_than", "2024-09-15")])).unwrap();
     assert!(sql.contains("> '2024-03-15'") && sql.contains("< '2024-09-15'"), "{sql}");
-    assert!(sql.contains(">= '2023-03-01'") && sql.contains("<= '2023-09-30'"), "{sql}");
-    // An exact date keeps its predicate, and is never snapped.
+    assert!(sql.contains("> '2023-03-15'") && sql.contains("< '2023-09-15'"), "{sql}");
+    // An exact date keeps its predicate.
     let sql = plan(json!([date("equals", "2024-02-29")])).unwrap();
     assert!(sql.contains("= '2023-02-28'"), "the last day of a shorter month:\n{sql}");
 
@@ -515,7 +516,8 @@ fn a_comparison_shifts_each_date_filter_and_keeps_its_predicate() {
 /// dates make of it.
 fn shifted_quarters() -> (String, String) {
     // A quarter's first day, so a year earlier is the year less one.
-    let a = zsql_planner::sql::dates::parse_value("5q", false).unwrap().format("%Y-%m-%d").to_string();
+    use zsql_planner::sql::dates::{period, WeekStart};
+    let a = period("5q", WeekStart::Monday).unwrap().start.format("%Y-%m-%d").to_string();
     let year: i32 = a[..4].parse().unwrap();
     (a.clone(), format!("{}{}", year - 1, &a[4..]))
 }
@@ -549,5 +551,48 @@ fn a_decorated_measure_keeps_its_sort() {
         let s = sql(p);
         assert!(s.contains("ORDER BY") && s.trim_end().ends_with(" desc"), "{what}: {s}");
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A datasource's `week_start_day` decides where relative weeks start and
+/// how week truncation is written; a query's `db_settings` still wins.
+#[test]
+fn a_datasource_names_where_its_weeks_start() {
+    let root = std::env::temp_dir().join(format!("zsql-week-start-{}", std::process::id()));
+    let fields = "  - type: dimension\n    name: Signed Up\n    data_type: date\n    expression: signed_up\n  - type: measure\n    name: Revenue\n    data_type: decimal\n    expression: sum(revenue)\n";
+    let model = presented(&root, fields).expect("loads");
+    let plan = |model: &Model, extra: Value| {
+        let mut spec = json!({
+            "projections": [{ "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "week" }] }, { "field": "Revenue" }],
+            "filters": [{ "field": "Signed Up", "predicate": "equals", "value": "1w" }],
+        });
+        spec.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        // A Wednesday, so the two weeks start a day apart.
+        let wednesday = zsql_planner::sql::dates::parse_fixed("2026-12-02 14:30:00").unwrap();
+        let r = zsql_planner::sql::dates::with_now(wednesday, || {
+            model.sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited).expect("plans")
+        });
+        serde_json::to_value(&r).unwrap()["sql"].as_str().unwrap().to_string()
+    };
+    let monday = plan(&model, json!({}));
+    assert!(monday.contains("BETWEEN '2026-11-23'::DATE AND '2026-11-29'::DATE"), "{monday}");
+    assert!(!monday.contains("+ INTERVAL '1 DAY'"), "Postgres weeks start Monday as they are:\n{monday}");
+
+    std::fs::write(root.join("datasources.yml"), "wh:\n  adapter: postgres\n  week_start_day: sunday\n").unwrap();
+    let model = Model::from_dir(&root, crate::Trust::Owned, dialects()).expect("loads");
+    let sunday = plan(&model, json!({}));
+    assert!(sunday.contains("DATE_TRUNC('WEEK', T0.\"signed_up\" + INTERVAL '1 DAY') - INTERVAL '1 DAY'"), "{sunday}");
+    // Last week moves with it: it starts the day before.
+    let first = |sql: &str| sql.split("BETWEEN '").nth(1).unwrap()[..10].to_string();
+    let (m, s) = (first(&monday), first(&sunday));
+    let day = |d: &str| zsql_planner::sql::dates::parse_fixed(d).unwrap();
+    assert_eq!((day(&m) - day(&s)).num_days(), 1, "{monday}\n{sunday}");
+
+    let back = plan(&model, json!({ "db_settings": { "week_start_day": "monday" } }));
+    assert_eq!(first(&back), m, "the query's setting wins:\n{back}");
+
+    std::fs::write(root.join("datasources.yml"), "wh:\n  adapter: postgres\n  week_start_day: friday\n").unwrap();
+    let err = Model::from_dir(&root, crate::Trust::Owned, dialects()).err().expect("refused").to_string();
+    assert!(err.contains("week_start_day 'friday' should be sunday or monday"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }
