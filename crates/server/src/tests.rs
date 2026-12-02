@@ -2584,6 +2584,18 @@ async fn a_run_with_totals_is_a_group_of_jobs() {
     assert_eq!((&c.body["detail"]["row_count"], &c.body["detail"]["limit_applied"]), (&json!(2), &json!(true)), "{}", c.body);
     assert_eq!((&c.body["totals"][0]["rows"], &c.body["totals"][0]["limit_applied"]), (&json!([["36.75"]]), &json!(false)));
 
+    // A credential for each datasource, by its uid: each statement is
+    // opened with the one for where it runs, and one for a datasource
+    // nothing runs on is not used. No connection at all runs on what
+    // was deployed.
+    let by_uid = json!({ "dw": connection, "elsewhere": { "password": "unused" } });
+    let d = s.post(&run, json!({ "spec": spec, "connections": by_uid, "fresh": true })).await;
+    assert_eq!((d.status, &d.body["status"]), (StatusCode::OK, &json!("succeeded")), "{}", d.body);
+    assert_eq!(d.body["totals"][0]["rows"], json!([["36.75"]]));
+    let bad = s.post(&run, json!({ "spec": spec, "connections": { "dw": "file" } })).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    assert!(bad.error().contains("connections.dw is an object"), "{}", bad.error());
+
     // Another org does not find it.
     let other = s.get(&format!("/orgs/acme/results/{group}")).await;
     assert_eq!(other.status, StatusCode::NOT_FOUND, "{}", other.body);

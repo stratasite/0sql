@@ -58,6 +58,13 @@ pub(crate) struct RunRequest {
     /// was deployed: the keys a probe takes.
     #[serde(default)]
     connection: Map<String, Value>,
+    /// The same, for each datasource by its uid, over `connection`: what
+    /// a statement that runs there is opened with. A client that cannot
+    /// know where the planner sends a statement, a total's above all,
+    /// sends one for each datasource it has a credential of its own for;
+    /// an entry for a datasource nothing runs on is not used.
+    #[serde(default)]
+    connections: Map<String, Value>,
     /// Seconds to wait for the rows before answering with the id.
     #[serde(default)]
     wait: Option<f64>,
@@ -300,7 +307,8 @@ fn submit_for(
     let planned = plan(app, scope, &req)?;
     one_statement(&planned)?;
     let Planned { model, spec, sql, datasource, row_limit, columns, .. } = planned;
-    let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit };
+    let sent = sent_for(&req, &datasource, &datasource)?;
+    let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit, sent };
     submit_statement(app, scope, &model, statement, &req, parent)
 }
 
@@ -312,6 +320,21 @@ struct Statement {
     spec: Option<Value>,
     expr: Option<String>,
     row_limit: Option<u64>,
+    /// The connection it is opened with, over what was deployed.
+    sent: Map<String, Value>,
+}
+
+/// What a statement on `datasource` is opened with, over what was
+/// deployed: the request's `connections` entry for it, or else, on the
+/// detail's datasource, its `connection`. With neither, the deployed
+/// credential opens it.
+fn sent_for(req: &RunRequest, datasource: &str, detail: &str) -> Result<Map<String, Value>, ApiError> {
+    match req.connections.get(datasource) {
+        Some(Value::Object(m)) => Ok(m.clone()),
+        Some(_) => Err(invalid(format!("connections.{datasource} is an object: the keys a probe takes"))),
+        None if datasource == detail => Ok(req.connection.clone()),
+        None => Ok(Map::new()),
+    }
 }
 
 /// Hands one statement to the runs under what the request asked: its
@@ -325,8 +348,8 @@ fn submit_statement(
     req: &RunRequest,
     parent: Option<Parent>,
 ) -> Result<(Record, How, Duration), ApiError> {
-    let Statement { sql, datasource, columns, spec, expr, row_limit } = statement;
-    let (conn, opened) = opened(app, (org, uid, branch), Kind::Semantic, &datasource, &req.connection)?;
+    let Statement { sql, datasource, columns, spec, expr, row_limit, sent } = statement;
+    let (conn, opened) = opened(app, (org, uid, branch), Kind::Semantic, &datasource, &sent)?;
     let wait = wait_of(req.wait, conn.wait())?;
     // The request's TTL over the datasource's. One that keeps nothing
     // is neither looked up nor found.
@@ -357,7 +380,7 @@ fn submit_statement(
             max_concurrent: Some(cap_of(app, &conn)),
             priority: u8::from(parent.is_some()),
             parent_id: parent.map(|p| p.job),
-            secret: kept(&req.connection),
+            secret: kept(&sent),
             pool_key: opened.pool_key,
             close_first: opened.close_first,
             open: opened.open,
@@ -422,28 +445,22 @@ fn submit_run(app: &Shared, (org, uid, branch): (&str, &str, &str), req: RunRequ
     let planned = plan(app, scope, &req)?;
     if planned.levels.is_empty() {
         let Planned { model, spec, sql, datasource, row_limit, columns, .. } = planned;
-        let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit };
+        let sent = sent_for(&req, &datasource, &datasource)?;
+        let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit, sent };
         let (record, how, wait) = submit_statement(app, scope, &model, statement, &req, None)?;
         return Ok(Submitted::One(Box::new(record), how, wait));
     }
     let Planned { model, spec, sql, datasource, row_limit, columns, levels } = planned;
-    // A request's connection is over one datasource's: it is not sent
-    // to another a level resolved to.
-    if !req.connection.is_empty() {
-        if let Some(other) = levels.iter().find(|l| l.datasource != datasource) {
-            return Err(invalid(format!(
-                "the total {:?} runs on datasource {}, not the detail's {datasource}; a request's connection is for one datasource: \
-                 run that total as a query of its own",
-                other.level, other.datasource
-            )));
-        }
-    }
+    let at = datasource.clone();
+    let sent = sent_for(&req, &at, &at)?;
     let detail =
-        Statement { sql, datasource, columns: columns.clone(), spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit };
+        Statement { sql, datasource, columns: columns.clone(), spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit, sent };
     let (record, how, wait) = submit_statement(app, scope, &model, detail, &req, None)?;
     let mut parts = vec![Part { record, how: Some(how), columns, level: None }];
     for l in levels {
-        let statement = Statement { sql: l.sql, datasource: l.datasource, columns: l.columns.clone(), spec: None, expr: None, row_limit };
+        let sent = sent_for(&req, &l.datasource, &at)?;
+        let statement =
+            Statement { sql: l.sql, datasource: l.datasource, columns: l.columns.clone(), spec: None, expr: None, row_limit, sent };
         let (record, how, _) = submit_statement(app, scope, &model, statement, &req, None)?;
         let level = LevelOf { level: l.level, absent: l.absent, dropped_filters: l.dropped_filters };
         parts.push(Part { record, how: Some(how), columns: l.columns, level: Some(level) });

@@ -123,8 +123,12 @@ query, and the group names them. Its id starts `g-`.
 - The group lives while every job it names is kept; once one is
   forgotten, the id answers "no result", and asking again runs only
   what is no longer kept.
-- A request's `connection` is over one datasource: a level that
-  resolves to another datasource is refused when one is sent.
+- A level may resolve to another datasource than the detail's (a
+  smaller table answers it faster), and a client cannot know which.
+  `connections` sends a credential for each datasource by uid; each
+  statement is opened with the one for where it runs, then `connection`
+  on the detail's datasource, then what was deployed. With none, every
+  statement runs on the deployed credentials.
 
 Expanding segments are refused with totals.
 

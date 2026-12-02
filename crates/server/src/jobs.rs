@@ -423,7 +423,7 @@ fn redacted(bytes: &[u8]) -> String {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(map) => {
-                map.retain(|k, _| k != "connection" && !zsql_datasource::SECRET_FIELDS.contains(&k.as_str()));
+                map.retain(|k, _| k != "connection" && k != "connections" && !zsql_datasource::SECRET_FIELDS.contains(&k.as_str()));
                 map.values_mut().for_each(strip);
             }
             Value::Array(items) => items.iter_mut().for_each(strip),
@@ -446,4 +446,20 @@ fn redacted(bytes: &[u8]) -> String {
         text.push_str("…(cut)");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    /// What the log keeps of a failed request has no credential in it,
+    /// sent for one datasource or for each.
+    #[test]
+    fn a_kept_body_has_no_connection() {
+        let body = serde_json::json!({
+            "spec": { "projections": [] },
+            "connection": { "password": "p1" },
+            "connections": { "dw": { "password": "p2" } },
+        });
+        let kept = super::redacted(body.to_string().as_bytes());
+        assert!(!kept.contains("p1") && !kept.contains("p2") && kept.contains("projections"), "{kept}");
+    }
 }
