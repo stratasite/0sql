@@ -73,3 +73,89 @@ fn last_value_gets_the_frame_it_needs_when_the_order_is_ours() {
     let line = sql.lines().find(|l| l.to_uppercase().contains("RANK()")).unwrap();
     assert!(!line.to_uppercase().contains("UNBOUNDED"), "no frame on a rank: {line}");
 }
+
+/// The universe of a golden case that truncates `Date` to a month, on the
+/// adapter named: `date`, `category` and `Web Net Paid` are in it.
+fn month_universe(fx: &Fixtures, adapter: &str) -> zsql_semantic::SemanticModel {
+    let case = fx
+        .cases()
+        .unwrap()
+        .into_values()
+        .flatten()
+        .find(|c| {
+            c.id == "CalculatedQueriesTest#test_a_dimension_calculation_over_a_projected_date_is_computed_in_each_child_on_the_field#1"
+        })
+        .expect("the month-of-date case");
+    let mut snapshot = fx.snapshot(&case.universe).unwrap();
+    for ds in &mut snapshot.datasources {
+        ds.adapter = adapter.into();
+    }
+    zsql_semantic::SemanticModel::build(snapshot).unwrap()
+}
+
+/// Month of date, category, and the window given on Web Net Paid.
+fn window_by_month(fx: &Fixtures, adapter: &str, window: serde_json::Value) -> String {
+    let semantic = month_universe(fx, adapter);
+    let spec = serde_json::json!({"projections": [
+        {"field": "date", "decorators": [{"type": "truncate", "grain": "month"}]},
+        {"field": "category"},
+        {"field": "Web Net Paid", "decorators": [window]},
+    ]});
+    let base = fx.dialects().base().unwrap();
+    let query = zsql_spec::lower(&zsql_spec::Spec::from_value(spec).unwrap(), &semantic, &base).expect("resolves");
+    zsql_planner::Planner::new(&semantic, fx.dialects(), None).plan_query(query, None).expect("plans").sql
+}
+
+fn over_line(sql: &str) -> String {
+    sql.lines().find(|l| l.contains(" OVER (")).unwrap_or_else(|| panic!("a window column: {sql}")).trim().to_string()
+}
+
+/// A rank with a date in the query still ranks the value. The window
+/// default `{"-1": "asc"}` would order it by the month, and every
+/// category in a month would tie.
+#[test]
+fn a_rank_beside_a_date_ranks_the_value_not_the_date() {
+    let fx = Fixtures::open(Fixtures::default_root());
+    let line = over_line(&window_by_month(&fx, "postgres", serde_json::json!({"type": "window", "mode": "running", "function": "rank"})));
+    assert!(line.contains("ORDER BY sum("), "by the measure: {line}");
+    assert!(line.contains(") desc)"), "descending: {line}");
+    assert!(!line.to_uppercase().contains("DATE_TRUNC"), "not by the month: {line}");
+
+    // Asked for in so many words, the date order stays.
+    let line = over_line(&window_by_month(
+        &fx,
+        "postgres",
+        serde_json::json!({"type": "window", "mode": "running", "function": "rank", "order_by": {"-1": "asc"}}),
+    ));
+    assert!(line.to_uppercase().contains("ORDER BY DATE_TRUNC"), "by the month, as written: {line}");
+
+    // A running sum keeps the date it runs along.
+    let line = over_line(&window_by_month(&fx, "postgres", serde_json::json!({"type": "window", "mode": "running", "function": "sum"})));
+    assert!(line.to_uppercase().contains("ORDER BY DATE_TRUNC"), "along the month: {line}");
+}
+
+/// BigQuery refuses a window ordered or partitioned by an expression the
+/// query groups by ("Window ORDER BY expression references T1.d_date which
+/// is neither grouped nor aggregated"), but takes an aggregate of it.
+#[test]
+fn bigquery_windows_order_and_partition_by_an_aggregate_of_the_grouped_term() {
+    let fx = Fixtures::open(Fixtures::default_root());
+    let sql = window_by_month(
+        &fx,
+        "bigquery",
+        serde_json::json!({"type": "window", "mode": "running", "function": "sum", "partition_refs": ["category"]}),
+    );
+    let line = over_line(&sql);
+    assert!(line.contains("PARTITION BY max("), "{line}");
+    assert!(line.contains("ORDER BY max(CAST(DATE_TRUNC("), "{line}");
+    let group_by = sql.split("GROUP BY").nth(1).unwrap_or_else(|| panic!("a grouped query: {sql}"));
+    assert!(group_by.contains("DATE_TRUNC("), "the month itself is grouped: {sql}");
+
+    // Elsewhere the term is written as it is grouped.
+    let line = over_line(&window_by_month(
+        &fx,
+        "postgres",
+        serde_json::json!({"type": "window", "mode": "running", "function": "sum", "partition_refs": ["category"]}),
+    ));
+    assert!(!line.contains("max("), "{line}");
+}

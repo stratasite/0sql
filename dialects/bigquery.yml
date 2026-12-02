@@ -96,3 +96,10 @@ extra_aggregate_functions:
   - bit_xor
   - max_by
   - min_by
+
+# In a grouped query a window may order and partition by a column the
+# query groups by, but not by an expression over one: with
+# `GROUP BY DATE_TRUNC(d, YEAR)`, `OVER (ORDER BY DATE_TRUNC(d, YEAR))` is
+# "neither grouped nor aggregated". Such a term is wrapped in MAX(), which
+# is the same value within each group.
+window_terms_need_aggregate: true

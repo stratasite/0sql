@@ -577,6 +577,14 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
         "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => format!("{function}()"),
         _ => format!("{function}({expr})"),
     };
+    // A dimension as a window term. Where the warehouse refuses a grouped
+    // expression there (BigQuery), its MAX(): one value per group, so the
+    // same order and the same partitions.
+    let aggregate_terms = node.group_by() && cx.graph.dialect.get("window_terms_need_aggregate").and_then(|v| v.as_bool()).unwrap_or(false);
+    let term = |x: &Projected<'a>| -> Result<String> {
+        let sql = projection_to_sql(cx, x, node)?;
+        Ok(if aggregate_terms { format!("max({sql})") } else { sql })
+    };
     let partition_refs = d.strs("partition_refs");
     let auto_partition = partition_refs.iter().any(|r| r == "-1");
     let mut partitions = Vec::new();
@@ -586,11 +594,11 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
             .iter()
             .filter(|x| x.proj.def.axis == "row" && x.is_dimension() && !x.field().map(|f| f.is_date()).unwrap_or(false))
         {
-            partitions.push(projection_to_sql(cx, x, node)?);
+            partitions.push(term(x)?);
         }
     } else if !partition_refs.is_empty() {
         for x in node.projections.iter().filter(|x| x.proj.def.field_uid.as_ref().map(|u| partition_refs.contains(u)).unwrap_or(false)) {
-            partitions.push(projection_to_sql(cx, x, node)?);
+            partitions.push(term(x)?);
         }
     }
     let order_by = d.map("order_by");
@@ -599,12 +607,12 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
         let dates: Vec<&Projected<'a>> = node.projections.iter().filter(|x| x.field().map(|f| f.is_date()).unwrap_or(false)).collect();
         if let Some(dt) = dates.iter().find(|x| x.proj.def.axis == "x").or(dates.first()) {
             let direction = if dir == "desc" { " desc" } else { "" };
-            orders.push(format!("{}{}", projection_to_sql(cx, dt, node)?, direction));
+            orders.push(format!("{}{}", term(dt)?, direction));
         }
     } else if !order_by.is_empty() {
         for x in node.projections.iter() {
             if let Some((_, dir)) = x.proj.def.field_uid.as_ref().and_then(|u| order_by.iter().find(|(k, _)| k == u)) {
-                orders.push(format!("{} {}", projection_to_sql(cx, x, node)?, dir));
+                orders.push(format!("{} {}", term(x)?, dir));
             }
         }
     }
@@ -623,7 +631,7 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
         } else if OFFSETS.contains(&function) {
             let dates: Vec<&Projected<'a>> = node.projections.iter().filter(|x| x.field().map(|f| f.is_date()).unwrap_or(false)).collect();
             match dates.iter().find(|x| x.proj.def.axis == "x").or_else(|| dates.first()) {
-                Some(dt) => orders.push(projection_to_sql(cx, dt, node)?),
+                Some(dt) => orders.push(term(dt)?),
                 None => orders.push(expr.to_string()),
             }
             supplied_order = true;
