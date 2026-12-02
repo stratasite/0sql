@@ -1,13 +1,88 @@
 # Totals and subtotals
 
-Status: spec and planner built (`crates/planner/src/totals.rs`); server and CLI next. Branch `totals`. Reviewed
-twice against the code (2026-12-02); this revision answers both.
+Status: planned, not run. `/sql`, `/explain` and `zsql sql` return a
+statement per level; `/run`, data prep and the MCP tools refuse a spec
+with totals until the run path (child jobs) is built. The design below
+was reviewed twice against the code (2026-12-02).
 
 A query asks for measures by some dimensions: the **detail**. A total
 asks the same question with some of those dimensions dropped: the
 grand total drops all of them, a subtotal by Region keeps Region. Each
-such question is a **level**. This document decides where a level is
-answered and what it does to the spec, the plan and the result.
+such question is a **level**.
+
+## Using it
+
+Add `totals` to a spec: a list of levels, each the dimensions it
+**keeps**, or `"rollup"`.
+
+```json
+{
+  "projections": [
+    {"field": "Item Category"},
+    {"field": "Item Class", "alias": "Class"},
+    {"field": "Store Sales Price", "alias": "Sales"},
+    {"field": "Store Sales Price", "alias": "Share", "decorators": [{"type": "contribute"}]}
+  ],
+  "filters": [
+    {"field": "Item Category", "predicate": "equals", "value": "Books"},
+    {"field": "Store Sales Price", "predicate": "greater_than", "value": "1000"}
+  ],
+  "totals": [["Item Category"], []]
+}
+```
+
+- `[]` is the grand total. `"rollup"` is every proper prefix of the
+  dimension projections in projection order, so here it is the same as
+  `[["Item Category"], []]`. Axis plays no part; a pivot's column
+  totals are written as levels of their own (`[["Class"]]`).
+- A level names a dimension by its projection's alias, then by field.
+  A field projected twice (month and year of a date) is named by alias.
+- At most 8 levels. A level may not keep every dimension, name a
+  measure, or repeat another.
+
+The plan answers with the detail as before, plus `totals`:
+
+```json
+"totals": [
+  { "level": ["Item Category"], "sql": "...", "datasource": "tpcds", "datasource_uid": "tpcds", "adapter": "duckdb",
+    "columns": [{"name": "Item Category"}, {"name": "Sales"}, {"name": "Share"}],
+    "dropped_filters": [{"field": "Store Sales Price", "predicate": "greater_than", "value": "1000"}] },
+  { "level": [], "sql": "...", "columns": [{"name": "Sales"}],
+    "absent": ["Share"],
+    "dropped_filters": [{"field": "Store Sales Price", "predicate": "greater_than", "value": "1000"}] }
+]
+```
+
+What a level means:
+
+- **Every filter that does not involve a measure applies**, `top_n`
+  included: the grand total of a top-10 query is the total of those ten.
+- **A filter involving a measure is dropped** and listed in
+  `dropped_filters`: `Sales > 1000` is tested per group, so it has no
+  meaning at a coarser grain. The level's total then covers every row
+  the other filters admit, not only the groups the detail shows.
+- **The row limit never applies to a level.** A total is of every row
+  the filters admit, not of the rows a limit returned.
+- **A column that needs a dropped dimension is left out** and named in
+  `absent`: a window partitioned or ordered by it, a share partitioned
+  by it, a prior period with no date filter once its date is gone, a
+  calculation that reads it outside an aggregate. A share whose
+  partition survives is computed against the detail's denominator; a
+  calculation that only aggregates the dimension
+  (`count(distinct [Item Class]@d)`) is computed. A level left with
+  nothing to compute is refused, saying why.
+- **A level carries its own datasource**: with fewer dimensions a
+  smaller table may answer it.
+- Each level's columns are the detail's in the same order, minus the
+  dropped dimensions and the absent columns, so a client joins a level
+  to the rows by dimension values and column names.
+
+`zsql sql --spec file.json` prints each level after the detail, with
+`-- absent:` and `-- filter not applied:` lines.
+
+Not yet: running levels (`/run` refuses a spec with totals), totals in
+data prep, and totals through MCP. Expanding segments are refused with
+totals.
 
 ## Decisions
 
