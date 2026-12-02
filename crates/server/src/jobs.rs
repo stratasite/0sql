@@ -194,8 +194,14 @@ pub(crate) async fn get(State(app): State<Shared>, Org(org): Org, Params((id,)):
 /// Cancels a job for everyone waiting on it: 202, the job as it now
 /// stands. One queued is cancelled now; one running is asked to stop,
 /// and its warehouse told where its transport can be, and says
-/// `cancelled` once it has. A prep run's pulls are cancelled with it.
+/// `cancelled` once it has. A prep run's pulls are cancelled with it,
+/// and a group's (`g-`) parts with it.
 pub(crate) async fn cancel(State(app): State<Shared>, Org(org): Org, Params((id,)): Params<(String,)>) -> Result<Response, ApiError> {
+    // A group's id cancels every part of it still running.
+    if id.starts_with(crate::exec::GROUP_PREFIX) {
+        let group = crate::exec::cancel_group(&app, &org, &id).await?;
+        return Ok((StatusCode::ACCEPTED, Json(group)).into_response());
+    }
     of_org(&app, &org, &id).await?;
     let (runs, asked) = (app.runs.clone(), id.clone());
     blocking(move || runs.cancel(&asked).map(|_| ()).map_err(internal)).await?;
@@ -417,7 +423,7 @@ fn redacted(bytes: &[u8]) -> String {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(map) => {
-                map.retain(|k, _| k != "connection" && !zsql_datasource::SECRET_FIELDS.contains(&k.as_str()));
+                map.retain(|k, _| k != "connection" && k != "connections" && !zsql_datasource::SECRET_FIELDS.contains(&k.as_str()));
                 map.values_mut().for_each(strip);
             }
             Value::Array(items) => items.iter_mut().for_each(strip),
@@ -440,4 +446,20 @@ fn redacted(bytes: &[u8]) -> String {
         text.push_str("…(cut)");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    /// What the log keeps of a failed request has no credential in it,
+    /// sent for one datasource or for each.
+    #[test]
+    fn a_kept_body_has_no_connection() {
+        let body = serde_json::json!({
+            "spec": { "projections": [] },
+            "connection": { "password": "p1" },
+            "connections": { "dw": { "password": "p2" } },
+        });
+        let kept = super::redacted(body.to_string().as_bytes());
+        assert!(!kept.contains("p1") && !kept.contains("p2") && kept.contains("projections"), "{kept}");
+    }
 }

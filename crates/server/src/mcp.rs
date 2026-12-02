@@ -662,6 +662,12 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
         }
         "run" => {
             let a: RunArgs = args(arguments)?;
+            if a.spec.get("totals").is_some_and(|t| !t.is_null()) {
+                return Err(Fail::Rpc(
+                    INVALID_PARAMS,
+                    "arguments: totals are not offered here; run a total as its own query, with the dimensions it drops left out".into(),
+                ));
+            }
             let _seat = admit_run(app).await?;
             match (branch_for(app, org, &a.project, a.branch), tool_page(a.offset, a.limit)) {
                 (Ok(branch), Ok(page)) => {

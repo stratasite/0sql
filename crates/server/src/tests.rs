@@ -2476,7 +2476,7 @@ async fn many_waiters_on_one_run_read_it_a_bounded_number_of_times() {
 /// and the MCP tools refuse a spec that asks for them, rather than
 /// answering without them.
 #[tokio::test]
-async fn totals_are_planned_and_not_yet_run() {
+async fn totals_are_planned_with_the_detail_limit() {
     let s = server();
     let a = s.deploy(CS, "main", archive(CS, "one")).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.error());
@@ -2488,11 +2488,115 @@ async fn totals_are_planned_and_not_yet_run() {
     assert_eq!(level["level"], json!([]));
     assert!(level["sql"].as_str().unwrap().to_lowercase().contains("sum("), "{}", a.body);
     assert_eq!(level["columns"].as_array().unwrap().len(), 1);
+    assert!(!level["sql"].as_str().unwrap().to_lowercase().contains("limit"), "no limit asked, none added: {}", a.body);
 
-    let a = s.post(&format!("/projects/{CS}/branches/main/run"), json!({ "spec": spec })).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
-    assert!(a.error().contains("totals are planned but not run yet"), "{}", a.error());
+    // A level takes the detail's row limit: it caps the level's rows,
+    // and a statement that plans the same is the same statement.
+    let mut limited = spec.clone();
+    limited["limit"] = json!(5);
+    let a = s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "spec": limited })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    assert!(a.body["sql"].as_str().unwrap().to_lowercase().contains("limit 5"), "{}", a.body);
+    assert!(a.body["totals"][0]["sql"].as_str().unwrap().to_lowercase().contains("limit 5"), "{}", a.body);
 
     let a = s.tool(&[], "sql", json!({ "project": CS, "spec": spec })).await;
     assert!(a.body.to_string().contains("totals are not offered here"), "{}", a.body);
+}
+
+/// A run with totals is answered by a group: the detail and each level
+/// a job of its own, cached by its own SQL. The group's id (`g-`) is
+/// asked about for the whole set; a query that plans a level's
+/// statement shares that level's result; the same request again is
+/// answered whole from what is kept, under the same id.
+#[tokio::test]
+async fn a_run_with_totals_is_a_group_of_jobs() {
+    let s = server();
+    assert_eq!(s.deploy(CS, "main", archive(CS, "one")).await.status, StatusCode::OK);
+    let file = sales("totals");
+    let connection = json!({ "file": file.to_str().unwrap() });
+    let run = format!("/projects/{CS}/branches/main/run");
+    let mut spec = spec_of("category asc, revenue");
+    spec["totals"] = json!([[]]);
+
+    let a = s.post(&run, json!({ "spec": spec, "connection": connection })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let group = a.body["id"].as_str().unwrap().to_string();
+    assert!(group.starts_with("g-"), "{}", a.body);
+    assert_eq!(a.body["status"], "succeeded");
+    let detail = &a.body["detail"];
+    assert_eq!((&detail["cache"], &detail["row_count"], &detail["limit_applied"]), (&json!("miss"), &json!(3), &json!(false)));
+    assert_eq!(detail["rows"], json!([["books", "30.50"], ["games", "5.25"], ["toys", "1.00"]]));
+    let level = &a.body["totals"][0];
+    assert_eq!((&level["level"], &level["status"], &level["cache"]), (&json!([]), &json!("succeeded"), &json!("miss")), "{}", level);
+    assert_eq!(level["rows"], json!([["36.75"]]), "{}", level);
+    assert_eq!(level["columns"].as_array().unwrap().len(), 1);
+    let level_id = level["id"].as_str().unwrap().to_string();
+    assert_ne!(level_id, detail["id"].as_str().unwrap());
+
+    // Asked again by the group's id, the whole set.
+    let read = s.get(&format!("/results/{group}")).await;
+    assert_eq!((read.status, &read.body["id"]), (StatusCode::OK, &json!(group)));
+    assert_eq!((&read.body["detail"]["rows"], &read.body["totals"][0]["rows"]), (&detail["rows"], &level["rows"]));
+    // A level is a result like any other, by its own id too.
+    let alone = s.get(&format!("/results/{level_id}")).await;
+    assert_eq!(alone.body["rows"], json!([["36.75"]]));
+
+    // A query of its own that plans the level's statement is answered by
+    // the level's result; a plain run of the detail by the detail's.
+    let total = s.post(&run, json!({ "spec": spec_of("revenue"), "connection": connection })).await;
+    assert_eq!((&total.body["cache"], &total.body["id"]), (&json!("hit"), &json!(level_id)), "{}", total.body);
+    let plain = s.post(&run, json!({ "spec": spec_of("category asc, revenue"), "connection": connection })).await;
+    assert_eq!((&plain.body["cache"], &plain.body["id"]), (&json!("hit"), &detail["id"]), "{}", plain.body);
+    assert!(plain.body.get("totals").is_none(), "a plain run's answer is as it was: {}", plain.body);
+
+    // The same request again: every part kept, the same group.
+    let again = s.post(&run, json!({ "spec": spec, "connection": connection })).await;
+    assert_eq!(
+        (&again.body["id"], &again.body["detail"]["cache"], &again.body["totals"][0]["cache"]),
+        (&json!(group), &json!("hit"), &json!("hit"))
+    );
+
+    // Not waited for: 202 and the group's id, asked about until done.
+    let b = s.post(&run, json!({ "spec": spec, "connection": connection, "fresh": true, "wait": 0 })).await;
+    assert_eq!(b.status, StatusCode::ACCEPTED, "{}", b.body);
+    let later = b.body["id"].as_str().unwrap().to_string();
+    assert!(later.starts_with("g-") && later != group, "{}", b.body);
+    assert_eq!(b.body["status"], "running");
+    assert!(b.body["totals"][0]["id"].is_string());
+    let done = s.get(&format!("/results/{later}?wait=20")).await;
+    assert_eq!((done.status, &done.body["status"]), (StatusCode::OK, &json!("succeeded")), "{}", done.body);
+    assert_eq!(done.body["totals"][0]["rows"], json!([["36.75"]]));
+    // Over already: a cancel of the group changes nothing.
+    let late = s.post(&format!("/jobs/{later}/cancel"), json!({})).await;
+    assert_eq!((late.status, &late.body["status"]), (StatusCode::ACCEPTED, &json!("succeeded")), "{}", late.body);
+    assert_eq!(late.body["parts"].as_array().unwrap().len(), 2);
+
+    // Streamed, the detail, with the group's id in a header.
+    let csv = s.send(Method::GET, &format!("/results/{group}"), &[("accept", "text/csv")], None).await;
+    assert_eq!(csv.status, StatusCode::OK);
+    assert_eq!(csv.headers.get("zsql-group-id").and_then(|v| v.to_str().ok()), Some(group.as_str()));
+    assert!(String::from_utf8_lossy(&csv.raw).contains("books"));
+
+    // A limit the detail reaches: the totals cover more than it shows.
+    let mut limited = spec.clone();
+    limited["limit"] = json!(2);
+    let c = s.post(&run, json!({ "spec": limited, "connection": connection })).await;
+    assert_eq!((&c.body["detail"]["row_count"], &c.body["detail"]["limit_applied"]), (&json!(2), &json!(true)), "{}", c.body);
+    assert_eq!((&c.body["totals"][0]["rows"], &c.body["totals"][0]["limit_applied"]), (&json!([["36.75"]]), &json!(false)));
+
+    // A credential for each datasource, by its uid: each statement is
+    // opened with the one for where it runs, and one for a datasource
+    // nothing runs on is not used. No connection at all runs on what
+    // was deployed.
+    let by_uid = json!({ "dw": connection, "elsewhere": { "password": "unused" } });
+    let d = s.post(&run, json!({ "spec": spec, "connections": by_uid, "fresh": true })).await;
+    assert_eq!((d.status, &d.body["status"]), (StatusCode::OK, &json!("succeeded")), "{}", d.body);
+    assert_eq!(d.body["totals"][0]["rows"], json!([["36.75"]]));
+    let bad = s.post(&run, json!({ "spec": spec, "connections": { "dw": "file" } })).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    assert!(bad.error().contains("connections.dw is an object"), "{}", bad.error());
+
+    // Another org does not find it.
+    let other = s.get(&format!("/orgs/acme/results/{group}")).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND, "{}", other.body);
 }

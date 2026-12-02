@@ -460,7 +460,7 @@ impl Model {
             corrections: p.corrections,
             spec: p.spec,
             items: p.items,
-            totals: p.plan.totals,
+            totals: limited(p.plan.totals, p.limit, self.dialects)?,
         })
     }
 
@@ -469,7 +469,7 @@ impl Model {
         // Before taking `explain` out of the plan, which moves part of it.
         let dialect = self.dialects.get(&p.plan.adapter)?;
         let sql = p.plan.sql_with_limit(p.limit, &dialect)?;
-        let totals = std::mem::take(&mut p.plan.totals);
+        let totals = limited(std::mem::take(&mut p.plan.totals), p.limit, self.dialects)?;
         let x = p.plan.explain.unwrap_or_else(|| zsql_planner::Explain { phases: vec![], nodes: vec![] });
         Ok(ExplainResponse {
             sql,
@@ -717,4 +717,15 @@ fn write_gz(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     enc.write_all(bytes)?;
     enc.finish()?;
     Ok(())
+}
+
+/// Each level with the detail's row limit, in its own datasource's dialect.
+fn limited(levels: Vec<zsql_planner::LevelPlan>, limit: Option<u64>, dialects: &Dialects) -> Result<Vec<zsql_planner::LevelPlan>> {
+    levels
+        .into_iter()
+        .map(|l| {
+            let dialect = dialects.get(&l.adapter)?;
+            Ok(l.with_limit(limit, &dialect)?)
+        })
+        .collect()
 }

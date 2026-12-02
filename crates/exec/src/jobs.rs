@@ -106,6 +106,16 @@ const MIGRATIONS: &[&str] = &[
     );",
     // 3: a result's columns as the plan shows them.
     "ALTER TABLE results ADD COLUMN presentation TEXT;",
+    // 4: groups: the statements one request with totals was answered
+    // by, the detail first, each a job of its own.
+    "CREATE TABLE job_groups (
+        id TEXT PRIMARY KEY,
+        org_uid TEXT NOT NULL,
+        project_uid TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        parts TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );",
 ];
 
 /// The job types a statement is.
@@ -226,6 +236,18 @@ impl SecretKey {
         let plain = self.aead().open_in_place(nonce, ring::aead::Aad::from(id.as_bytes()), &mut rest).ok()?;
         Some(plain.to_vec())
     }
+}
+
+/// The jobs one request with totals was answered by: see
+/// [`Jobs::put_group`].
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub id: String,
+    pub org_uid: String,
+    pub project_uid: String,
+    pub branch: String,
+    /// JSON: an array of objects, each with the `id` of its job.
+    pub parts: String,
 }
 
 /// A job to record as queued.
@@ -1036,7 +1058,46 @@ impl Jobs {
                 params![before, now],
             )
             .map_err(db)
+            .and_then(|n| {
+                // A group answers only while every job it names is kept.
+                tx.execute(
+                    "DELETE FROM job_groups WHERE EXISTS (SELECT 1 FROM json_each(job_groups.parts) p \
+                     WHERE NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = json_extract(p.value, '$.id')))",
+                    [],
+                )
+                .map_err(db)?;
+                Ok(n)
+            })
         })
+    }
+
+    // --- groups -------------------------------------------------------
+
+    /// Records a group: the jobs that answer one request with totals, in
+    /// order, the detail first, and what each part is (`parts`, JSON, an
+    /// array of objects with an `id`). Written once and never changed; a
+    /// group with this id already there is left as it is.
+    pub fn put_group(&self, group: &Group) -> Result<()> {
+        self.lock()
+            .execute(
+                "INSERT OR IGNORE INTO job_groups (id, org_uid, project_uid, branch, parts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![group.id, group.org_uid, group.project_uid, group.branch, group.parts, now_ms()],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// A group, while every job it names is still kept.
+    pub fn group(&self, id: &str) -> Result<Option<Group>> {
+        self.read()
+            .query_row(
+                "SELECT g.id, g.org_uid, g.project_uid, g.branch, g.parts FROM job_groups g WHERE g.id = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM json_each(g.parts) p WHERE NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = json_extract(p.value, '$.id')))",
+                [id],
+                |r| Ok(Group { id: r.get(0)?, org_uid: r.get(1)?, project_uid: r.get(2)?, branch: r.get(3)?, parts: r.get(4)? }),
+            )
+            .optional()
+            .map_err(db)
     }
 
     // --- data prep runs ---------------------------------------------
@@ -1538,6 +1599,37 @@ mod tests {
         jobs.cancel("r-3").unwrap();
         assert_eq!(jobs.recover_statements("restarted").unwrap(), (0, 1));
         assert_eq!(jobs.get("r-3").unwrap().unwrap().status, Status::Cancelled);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_group_answers_while_every_job_it_names_is_kept() {
+        let (dir, jobs) = scratch("group");
+        add(&jobs, &record("r-d", Kind::Semantic, None, None));
+        add(&jobs, &record("r-l", Kind::Semantic, None, None));
+        let group = |parts: &str| Group {
+            id: "g-1".into(),
+            org_uid: "acme".into(),
+            project_uid: "p".into(),
+            branch: "main".into(),
+            parts: parts.into(),
+        };
+        jobs.put_group(&group(r#"[{"id":"r-d"},{"id":"r-l","level":[]}]"#)).unwrap();
+        // Written once: the same id again leaves the first as it was.
+        jobs.put_group(&group(r#"[{"id":"r-other"}]"#)).unwrap();
+        let found = jobs.group("g-1").unwrap().unwrap();
+        assert_eq!((found.org_uid.as_str(), found.parts.as_str()), ("acme", r#"[{"id":"r-d"},{"id":"r-l","level":[]}]"#));
+        assert!(jobs.group("g-none").unwrap().is_none());
+        // One of its jobs forgotten, the group no longer answers, and the
+        // prune that forgot it forgets the group too.
+        jobs.claim(&STATEMENTS, "node-a", true).unwrap();
+        let r = record("r-d", Kind::Semantic, None, None);
+        assert!(jobs.finish(&ended(&r, Status::Failed), 1).unwrap());
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(jobs.prune(Duration::ZERO).unwrap(), 1);
+        assert!(jobs.group("g-1").unwrap().is_none());
+        let left: i64 = jobs.lock().query_row("SELECT count(*) FROM job_groups", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
