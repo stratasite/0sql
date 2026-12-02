@@ -103,6 +103,7 @@ fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &Res
     let mut final_calc = (*q.static_calc(semantic, &mp.alias, &sql)).clone_shallow();
     final_calc.set_source(Some(mp.proj.clone()));
     final_calc.def.decorators = mp.decorators().into_iter().filter(|d| d.kind != DecoratorKind::Temporalize).cloned().collect();
+    final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
     Ok(())
@@ -130,6 +131,7 @@ fn process_calculation<'a>(
     let mut final_calc = (*q.static_calc(semantic, &mp.alias, &transformed)).clone_shallow();
     final_calc.set_source(Some(mp.proj.clone()));
     final_calc.def.decorators = mp.decorators().into_iter().filter(|d| d.kind != DecoratorKind::Temporalize).cloned().collect();
+    final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
     Ok(())

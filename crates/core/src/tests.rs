@@ -374,3 +374,35 @@ fn every_planned_column_is_one_the_statement_selects() {
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
+
+#[test]
+fn a_decorated_measure_keeps_its_sort() {
+    let root = std::env::temp_dir().join(format!("zsql-decorated-sort-{}", std::process::id()));
+    let model = presented(&root, PRESENTED).expect("loads");
+    let sql = |p: Value| {
+        let r = model.sql(SqlRequest { spec: Some(json!({ "projections": p })), expr: None, context: None }, &unlimited).expect("plans");
+        serde_json::to_value(&r).unwrap()["sql"].as_str().unwrap().to_string()
+    };
+    for (what, p) in [
+        (
+            "share",
+            json!([{ "field": "Account Name" }, { "field": "Revenue", "decorators": [{ "type": "contribute" }], "order_by": "desc" }]),
+        ),
+        (
+            "calc share",
+            json!([{ "field": "Account Name" }, { "calculation": true, "sql": "[Revenue] / [Accounts]", "alias": "Per", "decorators": [{ "type": "contribute" }], "order_by": "desc" }]),
+        ),
+        (
+            "prior year",
+            json!([
+                { "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "month" }] },
+                { "field": "Revenue" },
+                { "field": "Revenue", "alias": "Last Year", "decorators": [{ "type": "temporalize", "transform": "year_over_year" }], "order_by": "desc" },
+            ]),
+        ),
+    ] {
+        let s = sql(p);
+        assert!(s.contains("ORDER BY") && s.trim_end().ends_with(" desc"), "{what}: {s}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
