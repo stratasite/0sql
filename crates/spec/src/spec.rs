@@ -1054,6 +1054,14 @@ fn lower_decorator(d: &DecoratorSpec, field: Option<&Field>, owner: &str) -> Res
                 .ok_or_else(|| record_invalid(format!("Function must be a valid window function ({owner})")))?;
             attrs.insert("mode".into(), json!(mode));
             attrs.insert("function".into(), json!(func));
+            // A rank says nothing of order: it ranks the value it decorates,
+            // descending. The row default `{"-1": "asc"}` would order it by
+            // the query's date instead, so every member of a period ties.
+            // Empty rather than null, so the spec written back keeps it.
+            const RANKS: [&str; 6] = ["rank", "dense_rank", "row_number", "percent_rank", "cume_dist", "ntile"];
+            if RANKS.contains(&func.as_str()) && !d.attrs.contains_key("order_by") {
+                attrs.insert("order_by".into(), json!({}));
+            }
             for (key, needed) in
                 [("size", mode == "moving"), ("offset", matches!(func.as_str(), "lag" | "lead")), ("buckets", func == "ntile")]
             {
