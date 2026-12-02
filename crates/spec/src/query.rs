@@ -334,6 +334,22 @@ pub struct Query {
     /// References that resolved to a field by near match rather than
     /// exactly; see [`crate::fuzzy`].
     pub corrections: Vec<crate::fuzzy::Correction>,
+    /// Total levels: the same question with some dimensions dropped. See
+    /// docs/totals.md.
+    pub totals: Vec<Level>,
+}
+
+/// One total level: the dimension projections it keeps; the rest of the
+/// query's dimensions are dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Level {
+    /// The kept projections' `reference`s, in projection order.
+    pub keep: Vec<String>,
+    /// The dimension projections the level drops, by `reference`.
+    pub drop: Vec<String>,
+    /// The kept projections as the spec names them (their display
+    /// aliases), in the same order; what `to_spec` writes back.
+    pub names: Vec<String>,
 }
 
 impl Query {
@@ -350,6 +366,7 @@ impl Query {
             filters: vec![],
             segments: vec![],
             corrections: vec![],
+            totals: vec![],
         }
     }
 }

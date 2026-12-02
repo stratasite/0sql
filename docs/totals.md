@@ -1,6 +1,6 @@
 # Totals and subtotals
 
-Status: design agreed, build in progress. Branch `totals`. Reviewed
+Status: spec and planner built (`crates/planner/src/totals.rs`); server and CLI next. Branch `totals`. Reviewed
 twice against the code (2026-12-02); this revision answers both.
 
 A query asks for measures by some dimensions: the **detail**. A total
@@ -134,8 +134,9 @@ planning, makes each level's query:
 3. **Drop the dimensions the level does not keep**, and mark absent
    every projection that cannot be computed without them (table below),
    transitively: a calculation reading an absent projection by alias is
-   absent too. Absent projections are removed before planning and come
-   back as null columns, listed in `absent`.
+   absent too. Absent projections are left out of the level's statement
+   and its columns, and named in `absent`. A level left with nothing to
+   compute is refused, naming what it could not compute.
 4. **Plan** the result as any query.
 
 | Projection | Absent at a level when | Otherwise |
@@ -157,9 +158,11 @@ dropped for that level, and the column's own format applies. An
 plan: { sql, columns, ..., totals: [ { level, sql, columns, absent, dropped_filters } ] }
 ```
 
-- A level's columns are the detail's minus the dropped dimensions, in
-  the same order, so a client joins a level to the rows by dimension
-  values.
+- A level's columns are the detail's minus the dropped dimensions and
+  the absent columns, in the same order, so a client joins a level to the
+  rows by dimension values and by column name.
+- A level carries its own datasource: with fewer dimensions, a smaller
+  table may answer it.
 - A level's `order_by` is the detail's, restricted to what it keeps.
 
 A run makes the detail the parent job and each level a child job
