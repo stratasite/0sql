@@ -549,6 +549,19 @@ mod tests {
         assert!(sql(&pg_sunday).contains("'2026-11-22'"), "{}", sql(&pg_sunday));
     }
 
+    /// BigQuery compares a typed DATE literal with neither TIMESTAMP nor
+    /// DATETIME, and the model cannot say which of the two a column is: an
+    /// untyped string is coerced to whichever it is (checked on BigQuery).
+    #[test]
+    fn bigquery_bounds_are_untyped_strings() {
+        let dialects = zsql_dialect::Dialects::builtin();
+        let bq = dialects.get("bigquery").unwrap();
+        let sql = |t, v| with_now(at(NOW), || filter_sql(&bq, &field(t), "x", Predicate::Equals, v, None, None).unwrap());
+        assert_eq!(sql(DataType::DateTime, "1m"), "x >= '2026-11-01' AND x < '2026-12-01'");
+        assert_eq!(sql(DataType::Date, "1m"), "x BETWEEN '2026-11-01' AND '2026-11-30'");
+        assert!(!sql(DataType::DateTime, "2h").contains("TIMESTAMP"), "{}", sql(DataType::DateTime, "2h"));
+    }
+
     #[test]
     fn a_comparison_moves_the_period() {
         let dialects = zsql_dialect::Dialects::builtin();

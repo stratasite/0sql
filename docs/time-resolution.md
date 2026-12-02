@@ -105,9 +105,13 @@ filters.
 Literal rendering, from an independent review (from knowledge, not yet
 run against every warehouse):
 
-- BigQuery `TIMESTAMP` columns likely refuse a `DATE` literal. Not yet
-  changed: a midnight bound still renders as a date literal. To check
-  against BigQuery before the release.
+- BigQuery refuses `TIMESTAMP >= DATE '…'` ("No matching signature for
+  operator >= for argument types: TIMESTAMP, DATE"), and `TIMESTAMP '…'`
+  would fail on `DATETIME` columns the same way; the model does not tell
+  the two apart. Run on BigQuery 2026-12-02: an untyped string
+  (`'2026-11-01'`, `'2026-11-15 09:30:00'`) compares with DATE, DATETIME
+  and TIMESTAMP alike. The BigQuery dialect now writes both literals
+  untyped.
 - Timezone-aware columns (`timestamptz`, Snowflake `TIMESTAMP_TZ`/`LTZ`,
   Trino `with time zone`, Databricks, BigQuery `TIMESTAMP`) read a bare
   literal in the session's zone. Since "now" is UTC, bounds should say
@@ -298,6 +302,4 @@ both column types; the datasource `week_start_day`; comparisons per
 section 7; partition pruning and greedy filters; tests for the section 4
 table, week start, shifts and coarse fields.
 
-Left: the two golden reviews (section 8); BigQuery timestamp literals
-and UTC on timezone-aware columns (section 3); MCP and site text;
-`./bin/ci`.
+Left: UTC on timezone-aware columns (section 3); site text.
