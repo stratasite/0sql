@@ -136,6 +136,23 @@ struct Planned {
     row_limit: Option<u64>,
     /// The statement's columns and how each is shown.
     columns: Value,
+    /// Each total level asked for, with the detail's row limit.
+    levels: Vec<PlannedLevel>,
+}
+
+/// A total level planned: its statement, where it runs, and what it
+/// leaves out of the detail.
+struct PlannedLevel {
+    level: Vec<String>,
+    sql: String,
+    datasource: String,
+    columns: Value,
+    absent: Vec<String>,
+    dropped_filters: Vec<Value>,
+}
+
+fn to_json(v: impl serde::Serialize) -> Result<Value, ApiError> {
+    serde_json::to_value(v).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))
 }
 
 fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) -> Result<Planned, ApiError> {
@@ -146,11 +163,6 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
         false,
         &shape_check,
     )?;
-    if !planned.plan.totals.is_empty() {
-        return Err(invalid(
-            "totals are planned but not run yet: POST .../sql returns each level's statement, to run as its own query (docs/totals.md)",
-        ));
-    }
     let dialect = app.dialects.get(&planned.plan.adapter).map_err(zsql_core::Error::from)?;
     // The caller's limit, or the server's default when it was given one.
     // With neither, the statement has no limit and returns every row:
@@ -158,9 +170,39 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
     let row_limit = planned.limit.or(app.default_sql_limit);
     let sql = planned.plan.sql_with_limit(row_limit, &dialect).map_err(zsql_core::Error::from)?;
     let datasource = planned.plan.datasource_uid.clone();
-    let columns =
-        serde_json::to_value(&planned.plan.columns).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
-    Ok(Planned { model, spec: planned.spec, sql, datasource, row_limit, columns })
+    let columns = to_json(&planned.plan.columns)?;
+    // A level takes the detail's row limit, so a query of its own with
+    // that limit plans to the same statement and shares its result.
+    let levels = planned
+        .plan
+        .totals
+        .into_iter()
+        .map(|l| {
+            let dialect = app.dialects.get(&l.adapter).map_err(zsql_core::Error::from)?;
+            let l = l.with_limit(row_limit, &dialect).map_err(zsql_core::Error::from)?;
+            Ok(PlannedLevel {
+                columns: to_json(&l.columns)?,
+                level: l.level,
+                sql: l.sql,
+                datasource: l.datasource_uid,
+                absent: l.absent,
+                dropped_filters: l.dropped_filters,
+            })
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Planned { model, spec: planned.spec, sql, datasource, row_limit, columns, levels })
+}
+
+/// What runs one statement and cannot run a request's totals with it:
+/// a data prep query, a blend, a tool.
+fn one_statement(p: &Planned) -> Result<(), ApiError> {
+    if p.levels.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(
+            "totals are run by POST .../run; here a query is one statement: ask for each total as a query of its own (docs/totals.md)",
+        ))
+    }
 }
 
 /// A spec planned under a context, and not run: the statement it would
@@ -174,6 +216,7 @@ pub(crate) fn plan_spec(
 ) -> Result<(String, String), ApiError> {
     let req = RunRequest { spec, expr, context, ..RunRequest::default() };
     let p = plan(app, (org, uid, branch), &req)?;
+    one_statement(&p)?;
     Ok((p.datasource, p.sql))
 }
 
@@ -250,12 +293,39 @@ pub(crate) struct Parent {
 
 fn submit_for(
     app: &Shared,
-    (org, uid, branch): (&str, &str, &str),
+    scope: (&str, &str, &str),
     req: RunRequest,
     parent: Option<Parent>,
 ) -> Result<(Record, How, Duration), ApiError> {
-    let Planned { model, spec, sql, datasource, row_limit, columns } = plan(app, (org, uid, branch), &req)?;
+    let planned = plan(app, scope, &req)?;
+    one_statement(&planned)?;
+    let Planned { model, spec, sql, datasource, row_limit, columns, .. } = planned;
+    let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit };
+    submit_statement(app, scope, &model, statement, &req, parent)
+}
 
+/// One statement of a request, to hand to the runs.
+struct Statement {
+    sql: String,
+    datasource: String,
+    columns: Value,
+    spec: Option<Value>,
+    expr: Option<String>,
+    row_limit: Option<u64>,
+}
+
+/// Hands one statement to the runs under what the request asked: its
+/// connection, its wait, its TTL and whether it is fresh. Cached by its
+/// SQL like any other, whichever request it is part of.
+fn submit_statement(
+    app: &Shared,
+    (org, uid, branch): (&str, &str, &str),
+    model: &zsql_core::Model,
+    statement: Statement,
+    req: &RunRequest,
+    parent: Option<Parent>,
+) -> Result<(Record, How, Duration), ApiError> {
+    let Statement { sql, datasource, columns, spec, expr, row_limit } = statement;
     let (conn, opened) = opened(app, (org, uid, branch), Kind::Semantic, &datasource, &req.connection)?;
     let wait = wait_of(req.wait, conn.wait())?;
     // The request's TTL over the datasource's. One that keeps nothing
@@ -274,8 +344,8 @@ fn submit_for(
             datasource_uid: datasource.clone(),
             tables: model.tables_read(&datasource, &sql),
             sql,
-            spec: spec.or(req.spec),
-            expr: req.expr,
+            spec,
+            expr,
             presentation: Some(columns.clone()),
             row_limit,
             cache_key,
@@ -297,6 +367,210 @@ fn submit_for(
     // is this request's to say, since two specs may plan the same SQL.
     record.presentation = Some(columns);
     Ok((record, how, wait))
+}
+
+/// What a request to run was answered by: one statement, or a group of
+/// them when it asked for totals.
+enum Submitted {
+    One(Box<Record>, How, Duration),
+    Group(Group, Duration),
+}
+
+/// The statements one request with totals is answered by, the detail
+/// first, each a job of its own and cached by its own SQL: a level may
+/// be answered by another request's result, or by a query of its own
+/// that planned the same statement. Its id starts `g-`.
+pub(crate) struct Group {
+    pub(crate) id: String,
+    pub(crate) parts: Vec<Part>,
+}
+
+/// A statement of a group: its job, how this request met it, and, for a
+/// level, what it is.
+pub(crate) struct Part {
+    pub(crate) record: Record,
+    pub(crate) how: Option<How>,
+    /// How this request's plan shows its columns.
+    columns: Value,
+    /// `None` for the detail.
+    level: Option<LevelOf>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct LevelOf {
+    level: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    absent: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dropped_filters: Vec<Value>,
+}
+
+/// A part as a group's row keeps it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptPart {
+    id: String,
+    columns: Value,
+    #[serde(flatten)]
+    level: Option<LevelOf>,
+}
+
+/// What a group id starts with: what tells a poll it asks for the set.
+pub(crate) const GROUP_PREFIX: &str = "g-";
+
+fn submit_run(app: &Shared, (org, uid, branch): (&str, &str, &str), req: RunRequest) -> Result<Submitted, ApiError> {
+    let scope = (org, uid, branch);
+    let planned = plan(app, scope, &req)?;
+    if planned.levels.is_empty() {
+        let Planned { model, spec, sql, datasource, row_limit, columns, .. } = planned;
+        let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit };
+        let (record, how, wait) = submit_statement(app, scope, &model, statement, &req, None)?;
+        return Ok(Submitted::One(Box::new(record), how, wait));
+    }
+    let Planned { model, spec, sql, datasource, row_limit, columns, levels } = planned;
+    // A request's connection is over one datasource's: it is not sent
+    // to another a level resolved to.
+    if !req.connection.is_empty() {
+        if let Some(other) = levels.iter().find(|l| l.datasource != datasource) {
+            return Err(invalid(format!(
+                "the total {:?} runs on datasource {}, not the detail's {datasource}; a request's connection is for one datasource: \
+                 run that total as a query of its own",
+                other.level, other.datasource
+            )));
+        }
+    }
+    let detail =
+        Statement { sql, datasource, columns: columns.clone(), spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit };
+    let (record, how, wait) = submit_statement(app, scope, &model, detail, &req, None)?;
+    let mut parts = vec![Part { record, how: Some(how), columns, level: None }];
+    for l in levels {
+        let statement = Statement { sql: l.sql, datasource: l.datasource, columns: l.columns.clone(), spec: None, expr: None, row_limit };
+        let (record, how, _) = submit_statement(app, scope, &model, statement, &req, None)?;
+        let level = LevelOf { level: l.level, absent: l.absent, dropped_filters: l.dropped_filters };
+        parts.push(Part { record, how: Some(how), columns: l.columns, level: Some(level) });
+    }
+    let kept: Vec<KeptPart> =
+        parts.iter().map(|p| KeptPart { id: p.record.id.clone(), columns: p.columns.clone(), level: p.level.clone() }).collect();
+    let kept = serde_json::to_string(&kept).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+    // Named by what it holds: the same request answered by the same
+    // results is the same group.
+    let id = format!("{GROUP_PREFIX}{}", &zsql_exec::sha256(&format!("{org}\n{uid}\n{branch}\n{kept}"))[..20]);
+    app.runs
+        .jobs()
+        .put_group(&zsql_exec::Group { id: id.clone(), org_uid: org.into(), project_uid: uid.into(), branch: branch.into(), parts: kept })
+        .map_err(internal)?;
+    Ok(Submitted::Group(Group { id, parts }, wait))
+}
+
+/// A group of the org asking, with each of its jobs as it stands now.
+pub(crate) async fn group_of(app: &Shared, org: &str, id: &str) -> Result<Group, ApiError> {
+    let (runs, asked) = (app.runs.clone(), id.to_string());
+    let found = blocking(move || {
+        let Some(group) = runs.jobs().group(&asked).map_err(internal)? else { return Ok(None) };
+        let kept: Vec<KeptPart> =
+            serde_json::from_str(&group.parts).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+        let mut parts = Vec::with_capacity(kept.len());
+        for k in kept {
+            // A job forgotten since makes the group no longer answer.
+            let Some(record) = runs.get(&k.id).map_err(internal)? else { return Ok(None) };
+            parts.push(Part { record, how: None, columns: k.columns, level: k.level });
+        }
+        Ok(Some((group.org_uid, Group { id: group.id, parts })))
+    })
+    .await?;
+    found.filter(|(o, _)| o == org).map(|(_, g)| g).ok_or_else(|| gone(id))
+}
+
+/// Every job of the group once each is over, or as each stands when
+/// `wait` is up: one wait for them all.
+async fn settled_group(app: &Shared, mut group: Group, wait: Duration) -> Result<Group, ApiError> {
+    let deadline = Instant::now() + wait;
+    for part in &mut group.parts {
+        let left = deadline.saturating_duration_since(Instant::now());
+        part.record = settled(app, part.record.clone(), left).await?;
+    }
+    Ok(group)
+}
+
+/// Whether a part's rows were cut by its row limit.
+fn limit_applied(record: &Record) -> Option<bool> {
+    (record.status == Status::Succeeded).then(|| record.row_limit.is_some_and(|l| record.row_count.is_some_and(|n| n >= l)))
+}
+
+/// A group as JSON: its id, its status, the detail with a page of its
+/// rows, and each level with its first page. 202 while any part has not
+/// ended. A part that failed says so in its own entry; the group's
+/// status is the detail's.
+async fn group_body(app: &Shared, group: Group, page: (u64, u64)) -> Result<(StatusCode, Value), ApiError> {
+    let running = group.parts.iter().any(|p| !p.record.status.is_final());
+    let mut detail = Value::Null;
+    let mut totals = Vec::new();
+    for Part { mut record, how, columns, level } in group.parts {
+        record.presentation = Some(columns);
+        let applied = limit_applied(&record);
+        let mut body = described(app, record, how, if level.is_none() { page } else { (0, PAGE) }).await?;
+        if let Some(applied) = applied {
+            body["limit_applied"] = json!(applied);
+        }
+        match level {
+            None => detail = body,
+            Some(l) => {
+                let mut entry = to_json(&l)?;
+                if let (Some(entry), Value::Object(body)) = (entry.as_object_mut(), body) {
+                    entry.extend(body);
+                }
+                totals.push(entry);
+            }
+        }
+    }
+    let status = if running { json!("running") } else { detail["status"].clone() };
+    let code = if running { StatusCode::ACCEPTED } else { StatusCode::OK };
+    Ok((code, json!({ "id": group.id, "status": status, "detail": detail, "totals": totals })))
+}
+
+/// A group as an answer: JSON is the whole set; CSV and NDJSON stream
+/// the detail, with the group's id in a header.
+async fn group_answer(app: &Shared, group: Group, page: (u64, u64), headers: &HeaderMap) -> Result<Response, ApiError> {
+    if shape_of(headers)? == Shape::Json {
+        let (code, body) = group_body(app, group, page).await?;
+        let mut response = (code, Json(body)).into_response();
+        response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept"));
+        return Ok(response);
+    }
+    let id = group.id.clone();
+    let detail = group.parts.into_iter().next().ok_or_else(|| gone(&id))?;
+    let mut record = detail.record;
+    record.presentation = Some(detail.columns);
+    let mut response = answer(app, record, detail.how, page, headers).await?;
+    if let Ok(v) = header::HeaderValue::from_str(&id) {
+        response.headers_mut().insert(GROUP_HEADER, v);
+    }
+    Ok(response)
+}
+
+/// The header a streamed detail carries its group's id in.
+const GROUP_HEADER: &str = "zsql-group-id";
+
+/// Cancels every part of a group still queued or running: for everyone
+/// waiting on it, as a cancel of any run is.
+pub(crate) async fn cancel_group(app: &Shared, org: &str, id: &str) -> Result<Value, ApiError> {
+    let group = group_of(app, org, id).await?;
+    let active: Vec<String> = group.parts.iter().filter(|p| !p.record.status.is_final()).map(|p| p.record.id.clone()).collect();
+    let runs = app.runs.clone();
+    blocking(move || {
+        for job in active {
+            runs.cancel(&job).map_err(internal)?;
+        }
+        Ok(())
+    })
+    .await?;
+    let group = group_of(app, org, id).await?;
+    let running = group.parts.iter().any(|p| !p.record.status.is_final());
+    let parts: Vec<Value> = group
+        .parts
+        .iter()
+        .map(|p| json!({ "id": p.record.id, "status": p.record.status, "level": p.level.as_ref().map(|l| &l.level) }))
+        .collect();
+    Ok(json!({ "id": group.id, "status": if running { json!("running") } else { json!(group.parts[0].record.status) }, "parts": parts }))
 }
 
 /// How many of a datasource's statements run at once: its own
@@ -783,15 +1057,27 @@ pub(crate) async fn run(
 ) -> Result<Response, ApiError> {
     let page = page_of(req.offset, req.limit)?;
     let planning = app.clone();
-    let (record, how, wait) = blocking(move || submit(&planning, &org, &uid, &branch, req)).await?;
-    let job = record.id.clone();
-    let record = settled(&app, record, wait).await?;
-    let outcome = match how {
+    let outcome = |how: How| match how {
         How::Hit => "hit",
         How::Attached => "attached",
         How::Started => "started",
     };
-    met(answer(&app, record, Some(how), page, &headers).await, outcome, job)
+    match blocking(move || submit_run(&planning, (&org, &uid, &branch), req)).await? {
+        Submitted::One(record, how, wait) => {
+            let job = record.id.clone();
+            let record = settled(&app, *record, wait).await?;
+            met(answer(&app, record, Some(how), page, &headers).await, outcome(how), job)
+        }
+        Submitted::Group(group, wait) => {
+            // Met by what ran: started if any part did, attached if any
+            // joined a run, and a hit when every part was kept.
+            let hows: Vec<How> = group.parts.iter().filter_map(|p| p.how).collect();
+            let how = [How::Started, How::Attached].into_iter().find(|h| hows.contains(h)).unwrap_or(How::Hit);
+            let id = group.id.clone();
+            let group = settled_group(&app, group, wait).await?;
+            met(group_answer(&app, group, page, &headers).await, outcome(how), id)
+        }
+    }
 }
 
 pub(crate) async fn result(
@@ -803,6 +1089,11 @@ pub(crate) async fn result(
 ) -> Result<Response, ApiError> {
     let page = page_of(q.offset, q.limit)?;
     let wait = wait_of(q.wait, Duration::ZERO)?;
+    if id.starts_with(GROUP_PREFIX) {
+        let group = group_of(&app, &org, &id).await?;
+        let group = settled_group(&app, group, wait).await?;
+        return group_answer(&app, group, page, &headers).await;
+    }
     let record = of_org(&app, &org, &id).await?;
     let record = settled(&app, record, wait).await?;
     answer(&app, record, None, page, &headers).await

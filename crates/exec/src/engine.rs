@@ -87,6 +87,13 @@ impl Engine {
         let context_digest = req.query.context.as_ref().map(|c| sha256(&serde_json::to_string(c).unwrap_or_default()));
         let planned = model.plan_request(req.query, false, &zsql_core::unlimited).map_err(|e| Error::Plan(e.to_string()))?;
         let plan_us = t0.elapsed().as_micros();
+        // One statement runs here; a run with totals is a server's.
+        if !planned.plan.totals.is_empty() {
+            return Err(Error::Plan(
+                "totals are run by a server (POST .../run); here `zsql sql` prints each level's statement to run as a query of its own"
+                    .into(),
+            ));
+        }
         let dialect = model.dialects.get(&planned.plan.adapter).map_err(|e| Error::Plan(e.to_string()))?;
 
         // The user's limit is the question's; the cap is this side's.

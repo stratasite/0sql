@@ -1,9 +1,10 @@
 # Totals and subtotals
 
-Status: planned, not run. `/sql`, `/explain` and `zsql sql` return a
-statement per level; `/run`, data prep and the MCP tools refuse a spec
-with totals until the run path (child jobs) is built. The design below
-was reviewed twice against the code (2026-12-02).
+Status: planned and run. `/sql`, `/explain` and `zsql sql` return a
+statement per level; `POST .../run` runs the detail and every level as
+a group of jobs (below). Data prep, blends, the MCP tools and a local
+`zsql run` refuse a spec with totals. The design below was reviewed
+twice against the code (2026-12-02), and the run path once more.
 
 A query asks for measures by some dimensions: the **detail**. A total
 asks the same question with some of those dimensions dropped: the
@@ -85,9 +86,47 @@ What a level means:
 `zsql sql --spec file.json` prints each level after the detail, with
 `-- absent:` and `-- filter not applied:` lines.
 
-Not yet: running levels (`/run` refuses a spec with totals), totals in
-data prep, and totals through MCP. Expanding segments are refused with
-totals.
+### Running totals
+
+`POST .../run` with `totals` answers with a **group**: the detail and
+each level are jobs of their own, each cached by its own SQL like any
+query, and the group names them. Its id starts `g-`.
+
+```json
+{ "id": "g-3f9c…", "status": "succeeded",
+  "detail": { "id": "r-…", "status": "succeeded", "cache": "miss", "row_count": 3,
+              "limit_applied": false, "columns": [...], "rows": [...], "complete": true, ... },
+  "totals": [ { "level": [], "id": "r-…", "status": "succeeded", "cache": "hit",
+                "limit_applied": false, "columns": [...], "rows": [["36.75"]], ... } ] }
+```
+
+- Not done within the wait: 202, the same shape, each part with its
+  status. `GET /results/g-…?wait=` asks again for the whole set; 200
+  once every part has ended. A part is a result like any other, read by
+  its own id too.
+- `offset` and `limit` page the detail; each level comes with its first
+  page (10,000 rows).
+- `limit_applied` on a part: its rows were cut by the row limit. On the
+  detail it says the totals cover more than the rows shown; on a level,
+  that the level needs a higher limit.
+- The group's status is `running` while any part is queued or running,
+  then the detail's. A level that failed or timed out says so in its own
+  entry.
+- CSV and NDJSON stream the detail, with the group id in the
+  `zsql-group-id` header.
+- `POST /jobs/g-…/cancel` cancels every part still queued or running,
+  for everyone waiting on it, as any cancel does.
+- A part is a job of its own, so a level may be answered by a result
+  another request made, and a query of its own that plans a level's
+  statement is answered by the level's result. A request whose parts
+  are all kept is answered whole from them, under the same group id.
+- The group lives while every job it names is kept; once one is
+  forgotten, the id answers "no result", and asking again runs only
+  what is no longer kept.
+- A request's `connection` is over one datasource: a level that
+  resolves to another datasource is refused when one is sent.
+
+Expanding segments are refused with totals.
 
 ## Decisions
 
@@ -108,7 +147,7 @@ totals.
   same limit plans to the same statement as a level, and shares its
   cache entry.
 - **Separate statements.** `plan.totals[]`, and in a run each level is
-  a child job. Detail rows, paging, the cache layout and dataset prep do
+  a job of its own, cached by its SQL, named with the detail by a group. Detail rows, paging, the cache layout and dataset prep do
   not change.
 - **Spec:** lists of kept dimensions, plus `"rollup"` sugar. Axis plays
   no part.
@@ -250,29 +289,35 @@ plan: { sql, columns, ..., totals: [ { level, sql, columns, absent, dropped_filt
   table may answer it.
 - A level's `order_by` is the detail's, restricted to what it keeps.
 
-A run makes the detail the parent job and each level a child job
-(`parent_id`), each with its own id, pages and cache entry.
+A run is a **group** (decided 2026-12-02, over an earlier child-job
+design): the detail and each level are submitted as ordinary jobs, each
+cached by its own SQL (`run_cache_key`), so each is a hit, joins an
+identical run in flight, or starts. A row in `job_groups` (migration 4)
+names them in order, the detail first, with what each part is (level,
+absent, dropped filters, columns). It is written once and never
+changed, and its id is a digest of what it holds, so the same request
+answered by the same results is the same group.
 
-- A 200 or 202 for the parent carries the child ids; CSV and NDJSON,
-  which stream the detail only, carry them in a response header. A child
-  is read through `/results/{id}` like any result.
-- Each level reports `limit_applied` (the detail was cut by its row
-  limit) and `complete` (the level's own rows were not), so a caller
-  knows when a total covers more than the rows shown, and when a level
-  needs a higher limit. This matters most for agents, which tend to write
-  `order_by` plus `limit: 10` instead of a `top_n` filter: the two give
-  different grand totals for tables that look the same.
-- A level that fails or times out fails alone; the parent succeeds and
-  the level's entry carries the error. Cancelling the parent cancels the
-  children. A child's deadline runs from its own start, not its
-  enqueue, since children queue behind the parent under a low
-  concurrency cap.
-- **Snapshot.** A level's cache key is its parent job id plus its SQL,
-  so two groups sharing a level's SQL never collide. On a detail cache
-  hit, the levels are the hit job's children; if any asked-for level is
-  missing among them, the whole group runs again fresh. Each answer
-  carries `as_of`. (How a fresh group run interacts with readers paging
-  the superseded detail is checked during the server step.)
+- **Why not parent and child jobs.** With caching by SQL, a level is
+  often another request's result and a detail may be a plain query's.
+  Child ids written on a cached detail would show totals to a plain
+  query that never asked, and two requests with different levels would
+  overwrite each other's list. A detail keyed by its levels would not be
+  shared with a plain query, and would run again each time the levels
+  change. The group runs nothing and changes nothing, so neither
+  happens and there is no race.
+- **Mixed vintages.** Only what is not kept runs; each part reports its
+  own `finished_at` and `cache_age_secs`.
+- **Deadline.** A part's timeout counts its time queued as well as its
+  time running, as any job's does. Under a cap of one and slow
+  statements, a level can time out in the queue; raise the cap or the
+  timeout.
+- **One wait.** `/run` and `/results/g-…?wait=` wait once, across every
+  part.
+- **Restart.** The parts requeue as any job does; the group is in
+  SQLite and needs nothing.
+- **Prune.** A group is deleted with the first of its jobs to be
+  forgotten.
 
 ## Later: optimizations and extensions
 
@@ -297,7 +342,7 @@ A run makes the detail the parent job and each level a child job
    segmented, a share, a window, a temporal, a `top_n`, a measure-filter
    and a lifted-calculation query, asserting levels sum to the detail
    where the measures are additive and nothing is dropped.
-3. Server: child jobs, the result fields, group caching. CLI: `plan`
-   and `run` print levels.
+3. Server: groups of jobs, the result fields. CLI: `zsql sql` prints
+   levels; a local `zsql run` refuses totals. (Done.)
 4. Execution tests on the compose datasources, including a truncated
    detail and a `top_n` with its dimension dropped.

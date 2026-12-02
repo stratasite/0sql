@@ -36,7 +36,7 @@ mod store;
 pub use engine::{cache_key, sha256, CacheStatus, Connector, Engine, Limit, Outcome, RunRequest, DEFAULT_CAP, DEFAULT_TTL, NEVER_EXPIRES};
 pub use engine::{hostname, parse_rfc3339};
 pub use error::{Error, Result};
-pub use jobs::{now_ms, JobFilter, JobRow, Jobs, NewPrep, PrepRow, SecretKey, MAX_ATTEMPTS};
+pub use jobs::{now_ms, Group, JobFilter, JobRow, Jobs, NewPrep, PrepRow, SecretKey, MAX_ATTEMPTS};
 pub use lines::rows_file;
 pub use lines::{layout_file, Layout, Lines, Member, LAYOUT_FILE, MEMBER_ROWS, ROWS_FILE};
 pub use manifest::{Column, Lineage, Manifest, Timings, MANIFEST_FORMAT, ROWS_FORMAT};

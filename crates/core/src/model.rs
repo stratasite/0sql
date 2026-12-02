@@ -460,7 +460,7 @@ impl Model {
             corrections: p.corrections,
             spec: p.spec,
             items: p.items,
-            totals: limited(p.plan.totals, p.limit, &self.dialects)?,
+            totals: limited(p.plan.totals, p.limit, self.dialects)?,
         })
     }
 
@@ -469,7 +469,7 @@ impl Model {
         // Before taking `explain` out of the plan, which moves part of it.
         let dialect = self.dialects.get(&p.plan.adapter)?;
         let sql = p.plan.sql_with_limit(p.limit, &dialect)?;
-        let totals = limited(std::mem::take(&mut p.plan.totals), p.limit, &self.dialects)?;
+        let totals = limited(std::mem::take(&mut p.plan.totals), p.limit, self.dialects)?;
         let x = p.plan.explain.unwrap_or_else(|| zsql_planner::Explain { phases: vec![], nodes: vec![] });
         Ok(ExplainResponse {
             sql,
