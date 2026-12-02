@@ -763,6 +763,9 @@ impl QueryArgs {
             }
             println!("{}", show::datasource_line(&v));
             println!("{}", v["sql"].as_str().unwrap_or(""));
+            for level in v["totals"].as_array().into_iter().flatten() {
+                show::print_level(level);
+            }
             if side.origin() == "local" {
                 eprintln!("-- planned here in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
             }

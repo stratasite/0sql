@@ -21,6 +21,27 @@ pub fn datasource_line(v: &Value) -> String {
     }
 }
 
+/// A total level after its detail: what it keeps, where it runs, what
+/// it leaves out, and its statement.
+pub fn print_level(level: &Value) {
+    let names: Vec<&str> = level["level"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    println!();
+    if names.is_empty() {
+        println!("-- total: grand total");
+    } else {
+        println!("-- total by: {}", names.join(", "));
+    }
+    println!("{}", datasource_line(level));
+    let absent: Vec<&str> = level["absent"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !absent.is_empty() {
+        println!("-- absent: {}", absent.join(", "));
+    }
+    for f in level["dropped_filters"].as_array().into_iter().flatten() {
+        println!("-- filter not applied: {f}");
+    }
+    println!("{}", level["sql"].as_str().unwrap_or(""));
+}
+
 /// How each item of an expression line was read, when the query came from one.
 pub fn items(v: &Value) -> Vec<String> {
     v["items"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()

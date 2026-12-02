@@ -2471,3 +2471,28 @@ async fn many_waiters_on_one_run_read_it_a_bounded_number_of_times() {
     assert!(reads < 200 * 5, "{reads} reads for 200 waiters of two seconds");
     s.app.runs.cancel(&id).unwrap();
 }
+
+/// Totals (docs/totals.md): a plan carries a statement per level; a run
+/// and the MCP tools refuse a spec that asks for them, rather than
+/// answering without them.
+#[tokio::test]
+async fn totals_are_planned_and_not_yet_run() {
+    let s = server();
+    let a = s.deploy(CS, "main", archive(CS, "one")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    let spec = json!({ "projections": [{ "field": "category" }, { "field": "revenue" }], "totals": [[]] });
+
+    let a = s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "spec": spec })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    let level = &a.body["totals"][0];
+    assert_eq!(level["level"], json!([]));
+    assert!(level["sql"].as_str().unwrap().to_lowercase().contains("sum("), "{}", a.body);
+    assert_eq!(level["columns"].as_array().unwrap().len(), 1);
+
+    let a = s.post(&format!("/projects/{CS}/branches/main/run"), json!({ "spec": spec })).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert!(a.error().contains("totals are planned but not run yet"), "{}", a.error());
+
+    let a = s.tool(&[], "sql", json!({ "project": CS, "spec": spec })).await;
+    assert!(a.body.to_string().contains("totals are not offered here"), "{}", a.body);
+}

@@ -460,14 +460,16 @@ impl Model {
             corrections: p.corrections,
             spec: p.spec,
             items: p.items,
+            totals: p.plan.totals,
         })
     }
 
     pub fn explain(&self, req: SqlRequest, check: ShapeCheck) -> Result<ExplainResponse> {
-        let p = self.plan_request(req, true, check)?;
+        let mut p = self.plan_request(req, true, check)?;
         // Before taking `explain` out of the plan, which moves part of it.
         let dialect = self.dialects.get(&p.plan.adapter)?;
         let sql = p.plan.sql_with_limit(p.limit, &dialect)?;
+        let totals = std::mem::take(&mut p.plan.totals);
         let x = p.plan.explain.unwrap_or_else(|| zsql_planner::Explain { phases: vec![], nodes: vec![] });
         Ok(ExplainResponse {
             sql,
@@ -478,6 +480,7 @@ impl Model {
             corrections: p.corrections,
             spec: p.spec,
             items: p.items,
+            totals,
             timings: p.timings,
             phases: x.phases,
             nodes: x.nodes,
