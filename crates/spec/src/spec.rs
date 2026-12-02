@@ -135,6 +135,11 @@ pub struct Spec {
     /// when it ranks the join routes, never a constraint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
+    /// Total levels: `[[], ["Region"]]` lists the dimension projections
+    /// each level keeps (`[]` is the grand total), or `"rollup"` for every
+    /// proper prefix of the dimension projections. See docs/totals.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<Value>,
 }
 
 impl Spec {
@@ -545,6 +550,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     }
     // After the segments: an expanding one adds the columns it carries.
     present(&cx, &mut projections)?;
+    let totals = lower_totals(&cx, spec.totals.as_ref(), &projections, &segments)?;
 
     Ok(Query {
         corrections: cx.corrections.take(),
@@ -559,7 +565,138 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
         projections,
         filters,
         segments,
+        totals,
     })
+}
+
+/// The most levels a query may ask for: each is a statement of its own.
+pub const MAX_TOTAL_LEVELS: usize = 8;
+
+/// A projection a total level can keep or drop: a dimension field, or a
+/// calculation that depends on no measure (a calculated dimension).
+fn is_level_dimension(cx: &Cx, p: &Projection, peers: &[Projection]) -> bool {
+    if p.is_expansion() || p.is_static {
+        return false;
+    }
+    if p.is_calculation() {
+        !segment_targetable(cx, p, peers)
+    } else {
+        p.field_kind == Some(FieldKind::Dimension)
+    }
+}
+
+/// `totals`: lists of kept dimension projections, or `"rollup"`.
+fn lower_totals(cx: &Cx, spec: Option<&Value>, projections: &[Projection], segments: &[Segment]) -> Result<Vec<Level>> {
+    let Some(spec) = spec.filter(|v| !v.is_null()) else { return Ok(vec![]) };
+    if segments.iter().any(|s| s.expanding) {
+        return Err(invalid("totals: a query with an expanding segment has no totals yet; its carried columns cannot be named by a level"));
+    }
+    let dims: Vec<&Projection> = projections.iter().filter(|p| is_level_dimension(cx, p, projections)).collect();
+    if dims.is_empty() {
+        return Err(invalid("totals: the query projects no dimensions, so it is its own grand total"));
+    }
+    let kept: Vec<Vec<&Projection>> = match spec {
+        Value::String(s) if s.trim().eq_ignore_ascii_case("rollup") => (0..dims.len()).rev().map(|n| dims[..n].to_vec()).collect(),
+        Value::String(s) => return Err(invalid(format!("totals: '{s}' is not a totals form; write \"rollup\" or a list of levels"))),
+        Value::Array(levels) => {
+            let mut out = Vec::with_capacity(levels.len());
+            for level in levels {
+                let Value::Array(names) = level else {
+                    return Err(invalid(format!(
+                        "totals: each level is a list of the dimensions it keeps, not {level}; [] is the grand total"
+                    )));
+                };
+                let mut keep: Vec<&Projection> = Vec::with_capacity(names.len());
+                for name in names {
+                    let Value::String(name) = name else {
+                        return Err(invalid(format!("totals: a level names dimensions by alias or field, not {name}")));
+                    };
+                    let p = level_dimension(cx, projections, &dims, name)?;
+                    if keep.iter().any(|k| k.reference == p.reference) {
+                        return Err(invalid(format!("totals: a level names '{}' twice", name.trim())));
+                    }
+                    keep.push(p);
+                }
+                // Projection order, whatever order the level listed them in.
+                keep.sort_by_key(|p| dims.iter().position(|d| d.reference == p.reference));
+                out.push(keep);
+            }
+            out
+        }
+        other => return Err(invalid(format!("totals: expected a list of levels or \"rollup\", not {other}"))),
+    };
+    if kept.is_empty() {
+        return Err(invalid("totals: no levels; leave totals out for none"));
+    }
+    if kept.len() > MAX_TOTAL_LEVELS {
+        return Err(invalid(format!(
+            "totals: {} levels asked for; a query may have at most {MAX_TOTAL_LEVELS}, each one a statement of its own",
+            kept.len()
+        )));
+    }
+    let mut levels: Vec<Level> = Vec::with_capacity(kept.len());
+    for keep in kept {
+        let names: Vec<String> = keep.iter().map(|p| display_alias(cx, p)).collect();
+        if keep.len() == dims.len() {
+            return Err(invalid(format!(
+                "totals: the level [{}] keeps every dimension, so it is the query itself; a level drops at least one",
+                names.join(", ")
+            )));
+        }
+        let level = Level {
+            keep: keep.iter().map(|p| p.reference.clone()).collect(),
+            drop: dims.iter().filter(|d| !keep.iter().any(|k| k.reference == d.reference)).map(|d| d.reference.clone()).collect(),
+            names,
+        };
+        if levels.contains(&level) {
+            return Err(invalid(format!("totals: the level [{}] is listed twice", level.names.join(", "))));
+        }
+        // A kept calculated dimension may not read a projection the level drops.
+        for p in &keep {
+            for r in &p.projection_refs {
+                let read = projections.iter().find(|q| alias_matches(cx, q, r));
+                if let Some(q) =
+                    read.filter(|q| dims.iter().any(|d| d.reference == q.reference) && !keep.iter().any(|k| k.reference == q.reference))
+                {
+                    return Err(invalid(format!(
+                        "totals: the level [{}] keeps {} but drops {}, which it reads; keep both or neither",
+                        level.names.join(", "),
+                        display_alias(cx, p),
+                        display_alias(cx, q)
+                    )));
+                }
+            }
+        }
+        levels.push(level);
+    }
+    Ok(levels)
+}
+
+/// A level's reference to a dimension projection: by alias first, then by
+/// field, as `apply_to` resolves a measure.
+fn level_dimension<'p>(cx: &Cx, projections: &'p [Projection], dims: &[&'p Projection], reference: &str) -> Result<&'p Projection> {
+    if reference.trim().is_empty() {
+        return Err(invalid("totals: a level names dimensions with non-empty strings"));
+    }
+    let mut matches: Vec<&Projection> = dims.iter().copied().filter(|p| alias_matches(cx, p, reference)).collect();
+    if matches.is_empty() {
+        if let Ok(f) = resolve_field(cx.semantic, reference, Some("dimension")) {
+            matches = dims.iter().copied().filter(|p| !p.is_calculation() && p.field_uid.as_deref() == Some(f.uid.as_str())).collect();
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => {
+            let names: Vec<String> = dims.iter().map(|p| display_alias(cx, p)).collect();
+            let measure = projections.iter().any(|p| !dims.iter().any(|d| d.reference == p.reference) && alias_matches(cx, p, reference));
+            let what = if measure { "is a measure; a level keeps dimensions" } else { "is not a dimension the query projects" };
+            Err(invalid(format!("totals: '{}' {what} (dimensions: {})", reference.trim(), names.join(", "))))
+        }
+        _ => Err(invalid(format!(
+            "totals: '{}' matches more than one projection; set an alias on the one to keep and use it",
+            reference.trim()
+        ))),
+    }
 }
 
 const AXES: [&str; 6] = ["row", "x", "y", "series", "tip", "pivot"];
@@ -954,7 +1091,7 @@ fn lower_decorator(d: &DecoratorSpec, field: Option<&Field>, owner: &str) -> Res
 
 /// Rails `Projection#alias`: the explicit alias, else the one the highest
 /// priority decorator lends, else the field's name.
-fn derived_alias(p: &Projection, field_name: Option<&str>) -> String {
+pub fn derived_alias(p: &Projection, field_name: Option<&str>) -> String {
     if let Some(a) = &p.alias {
         return a.clone();
     }
@@ -1577,6 +1714,8 @@ impl Query {
             view: None,
             db_settings: if self.db_settings.is_empty() { None } else { Some(self.db_settings.clone()) },
             hints: self.hints.clone(),
+            // `"rollup"` comes back as the lists it stood for.
+            totals: if self.totals.is_empty() { None } else { Some(Value::Array(self.totals.iter().map(|l| json!(l.names)).collect())) },
         }
     }
 }

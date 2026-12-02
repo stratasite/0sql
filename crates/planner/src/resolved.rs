@@ -435,6 +435,7 @@ impl<'a> ResolvedSegment<'a> {
                 filters: vec![],
                 segments: vec![],
                 corrections: vec![],
+                totals: vec![],
             },
             projections: self.projections.clone(),
             filters: self.filters.clone(),

@@ -146,6 +146,11 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
         false,
         &shape_check,
     )?;
+    if !planned.plan.totals.is_empty() {
+        return Err(invalid(
+            "totals are planned but not run yet: POST .../sql returns each level's statement, to run as its own query (docs/totals.md)",
+        ));
+    }
     let dialect = app.dialects.get(&planned.plan.adapter).map_err(zsql_core::Error::from)?;
     // The caller's limit, or the server's default when it was given one.
     // With neither, the statement has no limit and returns every row:

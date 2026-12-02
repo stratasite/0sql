@@ -644,6 +644,12 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
             if a.q.is_some() {
                 return Err(Fail::Rpc(INVALID_PARAMS, "arguments: q is for explore".into()));
             }
+            if a.spec.get("totals").is_some_and(|t| !t.is_null()) {
+                return Err(Fail::Rpc(
+                    INVALID_PARAMS,
+                    "arguments: totals are not offered here; plan a total as its own query, with the dimensions it drops left out".into(),
+                ));
+            }
             let req = SqlRequest { spec: Some(a.spec), expr: None, context };
             branch_for(app, org, &a.project, a.branch).and_then(|b| {
                 let planned = if name == "sql" {
