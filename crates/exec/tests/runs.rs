@@ -63,6 +63,7 @@ impl Scratch {
             sql: sql.into(),
             spec: None,
             expr: Some("id, name".into()),
+            presentation: None,
             row_limit: None,
             tables: vec!["t".into()],
             cache_key: Some(run_cache_key(DEFAULT_ORG, "shop", sql)),
@@ -183,6 +184,20 @@ fn an_identical_question_attaches_then_hits_and_fresh_runs_again() {
     assert_eq!((how_a, how_b), (How::Started, How::Started));
     assert_ne!(a.id, b.id, "two identical statements are two runs");
     assert!(a.cache_key.is_none());
+}
+
+/// A result keeps the plan's columns beside it, through the store, so
+/// a client fetching it later is told how to show them.
+#[test]
+fn a_result_keeps_its_plans_columns() {
+    let scratch = Scratch::new("presentation");
+    let runs = scratch.runs(2);
+    let columns = serde_json::json!([{ "name": "id", "format": { "type": "number", "precision": 0 }, "format_source": "default" }]);
+    let (r, _) = runs.submit(Submit { presentation: Some(columns.clone()), ..scratch.submit("SELECT id FROM t") }).unwrap();
+    let done = runs.wait(&r.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!((done.status, done.presentation.as_ref()), (Status::Succeeded, Some(&columns)), "{done:?}");
+    let (plain, _) = runs.submit(Submit { kind: Kind::Sql, cache_key: None, ..scratch.submit("SELECT name FROM t") }).unwrap();
+    assert!(runs.wait(&plain.id, Duration::from_secs(20)).unwrap().unwrap().presentation.is_none());
 }
 
 /// A request's `cache_ttl` sets when its result stops answering, `-1`

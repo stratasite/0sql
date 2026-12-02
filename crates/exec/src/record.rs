@@ -95,6 +95,11 @@ pub struct Record {
     pub sql: String,
     pub spec: Option<serde_json::Value>,
     pub expr: Option<String>,
+    /// The plan's columns, in SELECT order, with how each is shown: what
+    /// a client is sent beside the rows. Not part of the cache key, and
+    /// absent for a `sql` run.
+    #[serde(skip)]
+    pub presentation: Option<serde_json::Value>,
     /// The row limit in the statement, when it has one.
     pub row_limit: Option<u64>,
     /// The node running it.

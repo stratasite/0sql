@@ -335,6 +335,14 @@ kept for a day. The response says the TTL the result was kept with as
 `cache_ttl`: seconds, or `"never"`, whose `expires_at` is
 `9999-12-31T00:00:00Z`.
 
+How it was met is `cache`: `hit` (a stored result answered), `attached`
+(an identical run was already going, and this request waited on it) or
+`miss` (it ran). Its age is `cache_age_secs`, seconds since it
+finished, worked out when the response is sent, so a client can show
+"as of" without reading clocks; `finished_at` is the moment itself.
+`GET /results/{id}` sends `cache_age_secs` too, and no `cache`: the
+result is read by its id, not looked up.
+
 A rerun of the same question (`fresh: true`, or a miss because a
 request's TTL was shorter than the stored result's age) replaces what
 was stored. A result that never expired ends then: it is marked dirty,

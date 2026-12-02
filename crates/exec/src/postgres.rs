@@ -287,6 +287,7 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
         sql: need(12)?,
         spec: text(13).map(|t| serde_json::from_str(&t)).transpose()?,
         expr: text(14),
+        presentation: None,
         row_limit: count(15),
         hostname: need(16)?,
         object_store_path: text(17),

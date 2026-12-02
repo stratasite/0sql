@@ -104,6 +104,8 @@ const MIGRATIONS: &[&str] = &[
         detail TEXT,
         PRIMARY KEY (job_id, step)
     );",
+    // 3: a result's columns as the plan shows them.
+    "ALTER TABLE results ADD COLUMN presentation TEXT;",
 ];
 
 /// The job types a statement is.
@@ -358,7 +360,7 @@ fn db(e: rusqlite::Error) -> Error {
 
 const RECORD_COLUMNS: &str = "j.id, j.type, j.status, j.reason, j.error, j.attempts, j.parent_id, j.org_uid, j.project_uid, j.branch, \
      j.datasource_uid, j.hostname, j.queued_at, j.started_at, j.finished_at, j.deadline_at, j.cancelled_at, j.updated_at, \
-     r.cache_key, r.dirty, r.expires_at, r.tables, r.sql, r.spec, r.expr, r.row_limit, r.row_count, r.object_store_path";
+     r.cache_key, r.dirty, r.expires_at, r.tables, r.sql, r.spec, r.expr, r.row_limit, r.row_count, r.object_store_path, r.presentation";
 
 fn record_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     let kind: String = row.get(1)?;
@@ -400,6 +402,7 @@ fn record_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
         row_limit: row.get::<_, Option<i64>>(25)?.map(|n| n as u64),
         row_count: row.get::<_, Option<i64>>(26)?.map(|n| n as u64),
         object_store_path: row.get(27)?,
+        presentation: row.get::<_, Option<String>>(28)?.map(|s| serde_json::from_str(&s)).transpose().map_err(|e| text(e.to_string()))?,
     })
 }
 
@@ -578,7 +581,7 @@ impl Jobs {
             e => db(e),
         })?;
         tx.execute(
-            "INSERT INTO results (job_id, cache_key, tables, sql, spec, expr, row_limit, ttl) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO results (job_id, cache_key, tables, sql, spec, expr, row_limit, ttl, presentation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 r.id,
                 r.cache_key,
@@ -591,6 +594,7 @@ impl Jobs {
                     zsql_datasource::CacheTtl::Never => -1,
                     zsql_datasource::CacheTtl::For(d) => d.as_secs() as i64,
                 }),
+                r.presentation.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )
         .map_err(db)?;
@@ -1424,6 +1428,7 @@ mod tests {
             sql: "SELECT 1".into(),
             spec: None,
             expr: None,
+            presentation: None,
             row_limit: None,
             hostname: "node-a".into(),
             object_store_path: None,
