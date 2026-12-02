@@ -446,3 +446,76 @@ fn every_planned_column_is_one_the_statement_selects() {
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
+
+/// A period comparison plans its comparison rows under the same date
+/// filters a period earlier, each keeping its predicate: so a range
+/// written as `>=` and `<=`, or a relative one, compares every period,
+/// not the first alone.
+#[test]
+fn a_comparison_shifts_each_date_filter_and_keeps_its_predicate() {
+    let root = std::env::temp_dir().join(format!("zsql-compare-{}", std::process::id()));
+    let fields = "  - type: dimension
+    name: Signed Up
+    data_type: date
+    expression: signed_up
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+";
+    let model = presented(&root, fields).expect("loads");
+    let plan = |filters: Value| {
+        let spec = json!({
+            "projections": [
+                { "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "month" }] },
+                { "field": "Revenue" },
+                { "field": "Revenue", "decorators": [{ "type": "temporalize", "transform": "year_over_year" }] },
+            ],
+            "filters": filters,
+        });
+        model
+            .sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited)
+            .map(|r| serde_json::to_value(&r).unwrap()["sql"].as_str().unwrap().to_string())
+    };
+    let date = |predicate: &str, value: &str| json!({ "field": "Signed Up", "predicate": predicate, "value": value });
+
+    // A range written as two bounds: each bound moves back a year.
+    let sql = plan(json!([date("greater_than_or_equal_to", "2024-01-01"), date("less_than_or_equal_to", "2024-12-31")])).unwrap();
+    for held in [">= '2024-01-01'", "<= '2024-12-31'", ">= '2023-01-01'", "<= '2023-12-31'"] {
+        assert!(sql.contains(held), "{held} in:\n{sql}");
+    }
+    assert!(!sql.contains("BETWEEN"), "no bound becomes a one-period window:\n{sql}");
+
+    // A year is above the month the rows are grouped by, so a bound a
+    // year back takes its whole month, and a strict one its edge too.
+    let sql = plan(json!([date("greater_than", "2024-03-15"), date("less_than", "2024-09-15")])).unwrap();
+    assert!(sql.contains("> '2024-03-15'") && sql.contains("< '2024-09-15'"), "{sql}");
+    assert!(sql.contains(">= '2023-03-01'") && sql.contains("<= '2023-09-30'"), "{sql}");
+    // An exact date keeps its predicate, and is never snapped.
+    let sql = plan(json!([date("equals", "2024-02-29")])).unwrap();
+    assert!(sql.contains("= '2023-02-28'"), "the last day of a shorter month:\n{sql}");
+
+    // between moves both ends, as it did.
+    let sql = plan(json!([{ "field": "Signed Up", "predicate": "between", "value": "2024-01-01", "value_end": "2024-06-30" }])).unwrap();
+    assert!(sql.contains("'2023-01-01'") && sql.contains("'2023-06-30'"), "{sql}");
+
+    // A relative bound is a date by now, and moves the same way.
+    let sql = plan(json!([date("greater_than_or_equal_to", "5q")])).unwrap();
+    let ours = shifted_quarters();
+    assert!(sql.contains(&format!(">= '{}'", ours.0)) && sql.contains(&format!(">= '{}'", ours.1)), "{ours:?}\n{sql}");
+
+    // A test of null is the same a year earlier.
+    let sql = plan(json!([{ "field": "Signed Up", "predicate": "is_not_null" }])).unwrap();
+    assert_eq!(sql.matches("IS NOT NULL").count(), 2, "{sql}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Where `5q` starts now, and a year before: what the planner's relative
+/// dates make of it.
+fn shifted_quarters() -> (String, String) {
+    // A quarter's first day, so a year earlier is the year less one.
+    let a = zsql_planner::sql::dates::parse_value("5q", false).unwrap().format("%Y-%m-%d").to_string();
+    let year: i32 = a[..4].parse().unwrap();
+    (a.clone(), format!("{}{}", year - 1, &a[4..]))
+}
