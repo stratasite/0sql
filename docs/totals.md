@@ -61,8 +61,13 @@ What a level means:
   `dropped_filters`: `Sales > 1000` is tested per group, so it has no
   meaning at a coarser grain. The level's total then covers every row
   the other filters admit, not only the groups the detail shows.
-- **The row limit never applies to a level.** A total is of every row
-  the filters admit, not of the rows a limit returned.
+- **A level takes the detail's row limit** (the spec's `limit`, or on
+  `/run` the server's default). It caps how many level rows come back,
+  not which rows a total covers: each total is still of every row the
+  filters admit, not of the detail rows a limit returned. A grand total
+  is one row whatever the limit; a subtotal has fewer rows than its
+  detail. Where a subtotal's rows outrun the limit, raising the limit is
+  the caller's call.
 - **A column that needs a dropped dimension is left out** and named in
   `absent`: a window partitioned or ordered by it, a share partitioned
   by it, a prior period with no date filter once its date is gone, a
@@ -95,8 +100,13 @@ totals.
   are **dropped** at a level and listed in its `dropped_filters`. A
   total of a query with `Sales > 1000` by Region × Product is the total
   of everything the dimension filters admit, not of the rows shown.
-- **The row limit never applies to a level.** A level reports whether
-  the detail was cut.
+- **A level takes the detail's row limit**, as a cap on its own rows;
+  a total still covers every row the filters admit. Decided 2026-12-02:
+  a grand total is unaffected, a coarser level has fewer rows anyway,
+  and an unlimited level could return more rows than its detail. Callers
+  manage it with the limit. It also means a standalone query with the
+  same limit plans to the same statement as a level, and shares its
+  cache entry.
 - **Separate statements.** `plan.totals[]`, and in a run each level is
   a child job. Detail rows, paging, the cache layout and dataset prep do
   not change.
@@ -247,8 +257,9 @@ A run makes the detail the parent job and each level a child job
   which stream the detail only, carry them in a response header. A child
   is read through `/results/{id}` like any result.
 - Each level reports `limit_applied` (the detail was cut by its row
-  limit) and `complete`, so a caller knows when a total covers more
-  than the rows shown. This matters most for agents, which tend to write
+  limit) and `complete` (the level's own rows were not), so a caller
+  knows when a total covers more than the rows shown, and when a level
+  needs a higher limit. This matters most for agents, which tend to write
   `order_by` plus `limit: 10` instead of a `top_n` filter: the two give
   different grand totals for tables that look the same.
 - A level that fails or times out fails alone; the parent succeeds and

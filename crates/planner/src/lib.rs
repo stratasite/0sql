@@ -42,7 +42,10 @@ pub struct Plan {
     pub totals: Vec<LevelPlan>,
 }
 
-/// A total level planned: a statement of its own, never limited.
+/// A total level planned: a statement of its own. Like the detail's, its
+/// `sql` carries no limit; the detail's row limit is added to it with
+/// [`LevelPlan::with_limit`], capping how many level rows come back, never
+/// which rows a total covers.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct LevelPlan {
     /// The dimensions the level keeps, as the spec names them.
@@ -133,6 +136,16 @@ pub struct ExplainNode {
 pub struct ExplainStrategy {
     pub node: usize,
     pub kind: String,
+}
+
+impl LevelPlan {
+    /// The level with the detail's row limit in its statement.
+    pub fn with_limit(mut self, limit: Option<u64>, dialect: &zsql_dialect::Dialect) -> Result<Self> {
+        if let Some(n) = limit {
+            self.sql = dialect.apply_limit(&self.sql, self.root_at, &n.to_string())?;
+        }
+        Ok(self)
+    }
 }
 
 impl Plan {

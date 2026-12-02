@@ -2488,6 +2488,16 @@ async fn totals_are_planned_and_not_yet_run() {
     assert_eq!(level["level"], json!([]));
     assert!(level["sql"].as_str().unwrap().to_lowercase().contains("sum("), "{}", a.body);
     assert_eq!(level["columns"].as_array().unwrap().len(), 1);
+    assert!(!level["sql"].as_str().unwrap().to_lowercase().contains("limit"), "no limit asked, none added: {}", a.body);
+
+    // A level takes the detail's row limit: it caps the level's rows,
+    // and a statement that plans the same is the same statement.
+    let mut limited = spec.clone();
+    limited["limit"] = json!(5);
+    let a = s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "spec": limited })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    assert!(a.body["sql"].as_str().unwrap().to_lowercase().contains("limit 5"), "{}", a.body);
+    assert!(a.body["totals"][0]["sql"].as_str().unwrap().to_lowercase().contains("limit 5"), "{}", a.body);
 
     let a = s.post(&format!("/projects/{CS}/branches/main/run"), json!({ "spec": spec })).await;
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
