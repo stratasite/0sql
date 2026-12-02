@@ -1361,6 +1361,21 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     assert_eq!(a.body["columns"][0]["type"], "string");
     assert_eq!((&a.body["columns"][1]["type"], &a.body["columns"][1]["arrow_type"]), (&json!("decimal"), &json!("Decimal128(38, 2)")));
     assert_eq!(a.body["rows"], json!([["books", "30.50"], ["games", "5.25"], ["toys", "1.00"]]), "a decimal is a string, at its scale");
+    // Each column carries what the plan says of it: its field, its kind,
+    // and a format, here guessed from the type since nothing gave one.
+    assert_eq!(
+        (&a.body["columns"][0]["kind"], &a.body["columns"][0]["field_uid"]),
+        (&json!("dimension"), &json!("category")),
+        "{}",
+        a.body["columns"]
+    );
+    assert!(a.body["columns"][0].get("format").is_none(), "text is shown as it is: {}", a.body["columns"][0]);
+    assert_eq!(
+        (&a.body["columns"][1]["format"], &a.body["columns"][1]["format_source"]),
+        (&json!({ "type": "number", "precision": 2 }), &json!("default")),
+        "{}",
+        a.body["columns"][1]
+    );
     assert_eq!(
         (&a.body["project_uid"], &a.body["branch"], &a.body["datasource_uid"], &a.body["org_uid"]),
         (&json!(CS), &json!("main"), &json!("dw"), &json!("default"))
@@ -1377,6 +1392,22 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     let again = s.post(&run, ask(json!({}))).await;
     assert_eq!((&again.body["cache"], again.body["id"].as_str()), (&json!("hit"), Some(id.as_str())));
     assert_eq!(again.body["rows"], a.body["rows"]);
+    assert!(again.body["cache_age_secs"].as_u64().is_some(), "a hit says how old it is: {}", again.body);
+    assert_eq!(again.body["columns"], a.body["columns"]);
+    // The same statement asked with another format is the same stored
+    // result, shown as this request says.
+    let mut spec = spec_of("category asc, revenue");
+    spec["projections"][1]["format"] = json!("currency:0");
+    let shown = s.post(&run, json!({ "spec": spec, "connection": { "file": file.to_str().unwrap(), "password": "never-echoed" } })).await;
+    assert_eq!((&shown.body["cache"], shown.body["id"].as_str()), (&json!("hit"), Some(id.as_str())), "{}", shown.body);
+    assert_eq!(
+        (&shown.body["columns"][1]["format"], &shown.body["columns"][1]["format_source"]),
+        (&json!({ "type": "currency", "precision": 0 }), &json!("projection"))
+    );
+    // Read again by its id, it is shown as the run that made it said.
+    let read = s.get(&format!("/results/{id}")).await;
+    assert_eq!(read.body["columns"], a.body["columns"], "{}", read.body);
+    assert!(read.body["cache_age_secs"].as_u64().is_some(), "{}", read.body);
     let fresh = s.post(&run, ask(json!({ "fresh": true }))).await;
     assert_eq!(fresh.body["cache"], "miss");
     assert_ne!(fresh.body["id"], a.body["id"]);
@@ -1697,6 +1728,13 @@ async fn the_tools_that_run_are_offered_only_when_named() {
     assert_eq!((rest["rows"].as_array().unwrap().len(), &rest["complete"]), (1, &json!(true)));
     let again = s.tool(&[], "run", json!({ "project": CS, "spec": spec })).await;
     assert_eq!(again.body["result"]["structuredContent"]["cache"], "hit");
+    assert!(again.body["result"]["structuredContent"]["cache_age_secs"].as_u64().is_some(), "{}", again.body);
+    // An agent is told a format the model or the query gave, by its
+    // type, and not one guessed from the column's type.
+    for c in again.body["result"]["structuredContent"]["columns"].as_array().unwrap() {
+        assert!(c.get("format_source").is_none() && c.get("display_type").is_none(), "{c}");
+        assert!(c.get("format").is_none(), "Revenue's is guessed, so not sent: {c}");
+    }
     // A tool reads every row it is handed, so it may ask for fewer.
     let many = s.tool(&[], "run", json!({ "project": CS, "spec": spec, "limit": 5000 })).await;
     assert_eq!(many.body["result"]["isError"], true, "{}", many.body);

@@ -134,6 +134,8 @@ struct Planned {
     sql: String,
     datasource: String,
     row_limit: Option<u64>,
+    /// The statement's columns and how each is shown.
+    columns: Value,
 }
 
 fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) -> Result<Planned, ApiError> {
@@ -151,7 +153,9 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
     let row_limit = planned.limit.or(app.default_sql_limit);
     let sql = planned.plan.sql_with_limit(row_limit, &dialect).map_err(zsql_core::Error::from)?;
     let datasource = planned.plan.datasource_uid.clone();
-    Ok(Planned { model, spec: planned.spec, sql, datasource, row_limit })
+    let columns =
+        serde_json::to_value(&planned.plan.columns).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+    Ok(Planned { model, spec: planned.spec, sql, datasource, row_limit, columns })
 }
 
 /// A spec planned under a context, and not run: the statement it would
@@ -245,7 +249,7 @@ fn submit_for(
     req: RunRequest,
     parent: Option<Parent>,
 ) -> Result<(Record, How, Duration), ApiError> {
-    let Planned { model, spec, sql, datasource, row_limit } = plan(app, (org, uid, branch), &req)?;
+    let Planned { model, spec, sql, datasource, row_limit, columns } = plan(app, (org, uid, branch), &req)?;
 
     let (conn, opened) = opened(app, (org, uid, branch), Kind::Semantic, &datasource, &req.connection)?;
     let wait = wait_of(req.wait, conn.wait())?;
@@ -255,7 +259,7 @@ fn submit_for(
     let ttl = zsql_datasource::CacheTtl::resolve(asked, &conn.uid, conn.cache_ttl).map_err(invalid)?;
     let cache_key = ttl.keeps().then(|| zsql_exec::run_cache_key(org, uid, &sql));
 
-    let (record, how) = app
+    let (mut record, how) = app
         .runs
         .submit(Submit {
             kind: Kind::Semantic,
@@ -267,6 +271,7 @@ fn submit_for(
             sql,
             spec: spec.or(req.spec),
             expr: req.expr,
+            presentation: Some(columns.clone()),
             row_limit,
             cache_key,
             cache_ttl: ttl,
@@ -283,6 +288,9 @@ fn submit_for(
             open: opened.open,
         })
         .map_err(internal)?;
+    // A stored result answers the statement; how its columns are shown
+    // is this request's to say, since two specs may plan the same SQL.
+    record.presentation = Some(columns);
     Ok((record, how, wait))
 }
 
@@ -353,6 +361,7 @@ fn submit_sql(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlExecRequ
             sql: req.sql,
             spec: None,
             expr: None,
+            presentation: None,
             row_limit: None,
             cache_key: None,
             cache_ttl: zsql_exec::DEFAULT_TTL,
@@ -546,7 +555,7 @@ async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)
         Shape::Csv => Ok(streamed(&record, CSV, gzip, move |emit| lines.csv(gzip, emit))),
         Shape::Ndjson => {
             let mut first = head(&record, how)?;
-            first["columns"] = Value::Array(zsql_exec::json::columns(&lines.schema()));
+            first["columns"] = Value::Array(columns(&record, &lines));
             let mut first =
                 serde_json::to_vec(&first).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
             first.push(b'\n');
@@ -592,6 +601,31 @@ fn gzipped(bytes: &[u8]) -> zsql_exec::Result<Vec<u8>> {
     e.finish().map_err(io)
 }
 
+/// The result's columns as stored, each with what the plan said of the
+/// column at its place when the names agree: its field, its type in the
+/// model, and how it is shown.
+fn columns(record: &Record, lines: &zsql_exec::Lines) -> Vec<Value> {
+    let planned = record.presentation.as_ref().and_then(Value::as_array);
+    zsql_exec::json::columns(&lines.schema())
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut column)| {
+            let plan = planned.and_then(|p| p.get(i)).and_then(Value::as_object);
+            if let (Some(plan), Some(stored)) = (plan, column.as_object_mut()) {
+                let same = plan.get("name").and_then(Value::as_str).zip(stored.get("name").and_then(Value::as_str));
+                if same.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+                    for (k, v) in plan {
+                        if k != "name" {
+                            stored.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            column
+        })
+        .collect()
+}
+
 /// The record without its rows: how the request was met and how long
 /// the result answers.
 fn head(record: &Record, how: Option<How>) -> Result<Value, ApiError> {
@@ -615,6 +649,10 @@ fn head(record: &Record, how: Option<How>) -> Result<Value, ApiError> {
                     _ => Value::Null,
                 }
             };
+            // How old it is now: what a client shows as "as of".
+            if let Some(f) = zsql_exec::parse_rfc3339(finished) {
+                body["cache_age_secs"] = json!(((zsql_exec::now_ms() / 1000) as u64).saturating_sub(f));
+            }
         }
     }
     Ok(body)
@@ -632,7 +670,7 @@ fn paged(record: &Record, how: Option<How>, lines: &zsql_exec::Lines, (offset, l
     // short, or it ends where the rows do. A statement that changed
     // rows and returned none is complete, whatever it changed.
     body["complete"] = json!(returned < limit || offset + returned >= total);
-    body["columns"] = Value::Array(zsql_exec::json::columns(&lines.schema()));
+    body["columns"] = Value::Array(columns(record, lines));
     Ok((body, text))
 }
 

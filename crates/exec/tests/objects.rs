@@ -47,6 +47,7 @@ impl Cluster {
             sql: sql.into(),
             spec: None,
             expr: None,
+            presentation: None,
             row_limit: None,
             tables: tables.iter().map(|t| t.to_string()).collect(),
             cache_key: Some(run_cache_key(DEFAULT_ORG, "shop", sql)),

@@ -246,7 +246,12 @@ fn columns_carry_the_fields_format_and_display_type() {
     assert_eq!(cols[0]["data_type"], "string");
     assert_eq!(cols[0]["display_type"], json!({ "type": "link", "href": "https://crm.example.com/{{value}}" }));
     assert_eq!(cols[1]["format"], json!({ "type": "currency", "precision": 2 }));
-    assert!(cols[2].get("format").is_none() && cols[2].get("display_type").is_none(), "{}", cols[2]);
+    assert_eq!(cols[1]["format_source"], "field");
+    // A count with no format of its own is given a whole number's.
+    assert_eq!((&cols[2]["format"], &cols[2]["format_source"]), (&json!({ "type": "number", "precision": 0 }), &json!("default")));
+    assert!(cols[2].get("display_type").is_none(), "{}", cols[2]);
+    // Text has none to guess.
+    assert!(cols[0].get("format").is_none() && cols[0].get("format_source").is_none(), "{}", cols[0]);
 
     // fields() says the same of the field.
     let f = model.fields("Revenue", false);
@@ -270,8 +275,8 @@ fn a_projection_overrides_and_reads_other_columns() {
     assert_eq!(cols[0]["hidden"], true);
     // The slot is spelled as the column it reads.
     assert_eq!(cols[1]["display_type"]["href"], "https://crm.example.com/accounts/{{Account Id}}");
-    assert!(cols[2].get("format").is_none(), "raw clears the field's: {}", cols[2]);
-    assert_eq!(cols[3]["format"], json!({ "type": "number", "precision": 0 }));
+    assert!(cols[2].get("format").is_none() && cols[2].get("format_source").is_none(), "raw clears the field's: {}", cols[2]);
+    assert_eq!((&cols[3]["format"], &cols[3]["format_source"]), (&json!({ "type": "number", "precision": 0 }), &json!("projection")));
 
     // `none` clears a field's display type.
     let cols = columns_of(&model, json!({ "projections": [{ "field": "Account Name", "display_type": "none" }] }));
@@ -312,9 +317,76 @@ fn a_decorator_that_changes_the_value_changes_how_it_shows() {
     // A weekday is not a date.
     assert_eq!(cols[1]["extract"], "day_name");
     assert!(cols[1].get("format").is_none() && cols[1].get("data_type").is_none(), "{}", cols[1]);
-    // A share of the total is a percent, not money.
-    assert_eq!(cols[3]["format"], json!({ "type": "percent" }));
+    // A share of the total is a percent, not money: the decorator's
+    // format over the field's.
+    assert_eq!((&cols[3]["format"], &cols[3]["format_source"]), (&json!({ "type": "percent", "precision": 1 }), &json!("decorator")));
     assert_eq!((cols[3]["field_uid"].as_str(), cols[3].get("hidden")), (Some("revenue"), None), "{}", cols[3]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_column_nothing_formats_is_given_one_from_its_type() {
+    let root = std::env::temp_dir().join(format!("zsql-presented-guess-{}", std::process::id()));
+    let fields = "  - type: dimension
+    name: Account Id
+    data_type: integer
+    expression: id
+  - type: dimension
+    name: Signed Up
+    data_type: date
+    expression: signed_up
+  - type: dimension
+    name: Last Seen
+    data_type: date_time
+    expression: last_seen
+  - type: dimension
+    name: Active
+    data_type: boolean
+    expression: active
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+  - type: measure
+    name: Accounts
+    data_type: integer
+    expression: count(*)
+";
+    let model = presented(&root, fields).expect("loads");
+    let cols = columns_of(
+        &model,
+        json!({ "projections": [
+            { "field": "Account Id" },
+            { "field": "Signed Up" },
+            { "field": "Signed Up", "alias": "Month", "decorators": [{ "type": "truncate", "grain": "month" }] },
+            { "field": "Signed Up", "alias": "Quarter", "decorators": [{ "type": "truncate", "grain": "quarter" }] },
+            { "field": "Signed Up", "alias": "Year", "decorators": [{ "type": "truncate", "grain": "year" }] },
+            { "field": "Last Seen" },
+            { "field": "Active" },
+            { "field": "Revenue" },
+            { "field": "Accounts" },
+            { "field": "Revenue", "alias": "Place", "decorators": [{ "type": "window", "function": "rank", "mode": "running" }] },
+            { "field": "Revenue", "alias": "Share", "format": "percent:3", "decorators": [{ "type": "contribute" }] },
+        ] }),
+    );
+    let format = |i: usize| cols[i].get("format").cloned();
+    // An integer dimension is likely an id or a year: left alone.
+    assert_eq!(format(0), None, "{}", cols[0]);
+    assert_eq!(format(1), Some(json!({ "type": "date", "pattern": "%b %d, %Y" })));
+    assert_eq!(format(2), Some(json!({ "type": "date", "pattern": "%b %Y" })));
+    assert_eq!(format(3), Some(json!({ "type": "date", "pattern": "%Y Q%{quarter}" })));
+    assert_eq!(format(4), Some(json!({ "type": "date", "pattern": "%Y" })));
+    assert_eq!(format(5), Some(json!({ "type": "datetime", "pattern": "%b %d, %Y %I:%M %p" })));
+    assert_eq!(format(6), None, "{}", cols[6]);
+    assert_eq!(format(7), Some(json!({ "type": "number", "precision": 2 })));
+    assert_eq!(format(8), Some(json!({ "type": "number", "precision": 0 })));
+    for i in [1, 2, 5, 7, 8] {
+        assert_eq!(cols[i]["format_source"], "default", "{}", cols[i]);
+    }
+    // A rank counts rows: a whole number, said by the decorator.
+    assert_eq!((format(9), &cols[9]["format_source"]), (Some(json!({ "type": "number", "precision": 0 })), &json!("decorator")));
+    // The projection's own over the decorator's.
+    assert_eq!((format(10), &cols[10]["format_source"]), (Some(json!({ "type": "percent", "precision": 3 })), &json!("projection")));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -373,6 +445,79 @@ fn every_planned_column_is_one_the_statement_selects() {
 
 fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A period comparison plans its comparison rows under the same date
+/// filters a period earlier, each keeping its predicate: so a range
+/// written as `>=` and `<=`, or a relative one, compares every period,
+/// not the first alone.
+#[test]
+fn a_comparison_shifts_each_date_filter_and_keeps_its_predicate() {
+    let root = std::env::temp_dir().join(format!("zsql-compare-{}", std::process::id()));
+    let fields = "  - type: dimension
+    name: Signed Up
+    data_type: date
+    expression: signed_up
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+";
+    let model = presented(&root, fields).expect("loads");
+    let plan = |filters: Value| {
+        let spec = json!({
+            "projections": [
+                { "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "month" }] },
+                { "field": "Revenue" },
+                { "field": "Revenue", "decorators": [{ "type": "temporalize", "transform": "year_over_year" }] },
+            ],
+            "filters": filters,
+        });
+        model
+            .sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited)
+            .map(|r| serde_json::to_value(&r).unwrap()["sql"].as_str().unwrap().to_string())
+    };
+    let date = |predicate: &str, value: &str| json!({ "field": "Signed Up", "predicate": predicate, "value": value });
+
+    // A range written as two bounds: each bound moves back a year.
+    let sql = plan(json!([date("greater_than_or_equal_to", "2024-01-01"), date("less_than_or_equal_to", "2024-12-31")])).unwrap();
+    for held in [">= '2024-01-01'", "<= '2024-12-31'", ">= '2023-01-01'", "<= '2023-12-31'"] {
+        assert!(sql.contains(held), "{held} in:\n{sql}");
+    }
+    assert!(!sql.contains("BETWEEN"), "no bound becomes a one-period window:\n{sql}");
+
+    // A year is above the month the rows are grouped by, so a bound a
+    // year back takes its whole month, and a strict one its edge too.
+    let sql = plan(json!([date("greater_than", "2024-03-15"), date("less_than", "2024-09-15")])).unwrap();
+    assert!(sql.contains("> '2024-03-15'") && sql.contains("< '2024-09-15'"), "{sql}");
+    assert!(sql.contains(">= '2023-03-01'") && sql.contains("<= '2023-09-30'"), "{sql}");
+    // An exact date keeps its predicate, and is never snapped.
+    let sql = plan(json!([date("equals", "2024-02-29")])).unwrap();
+    assert!(sql.contains("= '2023-02-28'"), "the last day of a shorter month:\n{sql}");
+
+    // between moves both ends, as it did.
+    let sql = plan(json!([{ "field": "Signed Up", "predicate": "between", "value": "2024-01-01", "value_end": "2024-06-30" }])).unwrap();
+    assert!(sql.contains("'2023-01-01'") && sql.contains("'2023-06-30'"), "{sql}");
+
+    // A relative bound is a date by now, and moves the same way.
+    let sql = plan(json!([date("greater_than_or_equal_to", "5q")])).unwrap();
+    let ours = shifted_quarters();
+    assert!(sql.contains(&format!(">= '{}'", ours.0)) && sql.contains(&format!(">= '{}'", ours.1)), "{ours:?}\n{sql}");
+
+    // A test of null is the same a year earlier.
+    let sql = plan(json!([{ "field": "Signed Up", "predicate": "is_not_null" }])).unwrap();
+    assert_eq!(sql.matches("IS NOT NULL").count(), 2, "{sql}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Where `5q` starts now, and a year before: what the planner's relative
+/// dates make of it.
+fn shifted_quarters() -> (String, String) {
+    // A quarter's first day, so a year earlier is the year less one.
+    let a = zsql_planner::sql::dates::parse_value("5q", false).unwrap().format("%Y-%m-%d").to_string();
+    let year: i32 = a[..4].parse().unwrap();
+    (a.clone(), format!("{}{}", year - 1, &a[4..]))
 }
 
 #[test]

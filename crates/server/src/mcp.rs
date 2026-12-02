@@ -668,7 +668,7 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
                         fresh: a.fresh,
                         cache_ttl: a.cache_ttl,
                     };
-                    crate::exec::run_for_tool(app, asked, TOOL_WAIT, page).await
+                    crate::exec::run_for_tool(app, asked, TOOL_WAIT, page).await.map(lean_result)
                 }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
@@ -677,7 +677,7 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
             let a: ResultArgs = args(arguments)?;
             let _seat = admit_run(app).await?;
             match tool_page(a.offset, a.limit) {
-                Ok(page) => crate::exec::result_for_tool(app, org, a.id, TOOL_WAIT, page).await,
+                Ok(page) => crate::exec::result_for_tool(app, org, a.id, TOOL_WAIT, page).await.map(lean_result),
                 Err(e) => Err(e),
             }
         }
@@ -707,7 +707,26 @@ fn lean_presentation(v: &mut Value) {
     }
 }
 
-/// A plan's columns, for an agent: only those with a format, by name and
+/// A run's columns, for an agent: the format's type when the model or
+/// the query gave one, and nothing a UI alone reads.
+fn lean_result(mut v: Value) -> Value {
+    if let Some(columns) = v.get_mut("columns").and_then(Value::as_array_mut) {
+        for c in columns {
+            let guessed = c.get("format_source").and_then(Value::as_str) == Some("default");
+            if let Some(m) = c.as_object_mut() {
+                if guessed {
+                    m.remove("format");
+                }
+                m.remove("format_source");
+            }
+            lean_presentation(c);
+        }
+    }
+    v
+}
+
+/// A plan's columns, for an agent: only those with a format the model
+/// or the query gave, not one guessed from the type, by name and
 /// the format's type; none at all when no column has one.
 fn lean_columns(mut v: Value) -> Value {
     let Some(m) = v.as_object_mut() else { return v };
@@ -716,6 +735,7 @@ fn lean_columns(mut v: Value) -> Value {
         .and_then(|c| c.as_array().cloned())
         .unwrap_or_default()
         .into_iter()
+        .filter(|c| c.get("format_source").and_then(Value::as_str) != Some("default"))
         .filter_map(|c| Some(json!({ "name": c.get("name")?, "format": c.get("format")?.get("type")? })))
         .collect();
     if !lean.is_empty() {

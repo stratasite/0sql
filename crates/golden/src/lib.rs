@@ -391,11 +391,15 @@ pub enum Outcome {
     },
     /// Planner has not reached this feature yet.
     Unimplemented(String),
+    /// Differs from the golden as [`KNOWN_DIFFERENCES`] says it should.
+    KnownDifference,
+    /// On [`KNOWN_DIFFERENCES`], and matches the golden after all.
+    NoLongerDiffers,
 }
 
 impl Outcome {
     pub fn passed(&self) -> bool {
-        matches!(self, Outcome::Pass | Outcome::PassRenamed | Outcome::PassReordered)
+        matches!(self, Outcome::Pass | Outcome::PassRenamed | Outcome::PassReordered | Outcome::KnownDifference)
     }
 }
 
@@ -467,6 +471,32 @@ pub fn run_case_on(planner: &Planner<'_>, dialects: &Dialects, case: &Case) -> R
     })
 }
 
+/// Cases where 0sql answers differently from Rails on purpose, because
+/// Rails was wrong. The golden files stay as Rails wrote them; a case
+/// here counts as passing only when our SQL differs from the golden and
+/// holds the text named, so another change to it still fails, and a case
+/// that matches the golden again fails until it is taken off this list.
+pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
+    const SHIFTED: &str = "a period comparison shifts `date >= X` to `date >= X - period`; \
+        Rails kept the one period before X, so every period after the first compared with nothing";
+    &[
+        ("TemporalizerTest#test_projection_and_date_filter_compound_measure#1", "\"d_date\" >= '2001-12-01'::DATE", SHIFTED),
+        ("TemporalizerTest#test_projection_and_date_filter_compound_measure#1@dev", "\"d_date\" >= '2001-12-01'::DATE", SHIFTED),
+        ("TemporalizerTest#test_projection_and_date_filter_lower_unit#1", "\"d_date\" >= '2002-04-06'::DATE", SHIFTED),
+        ("TemporalizerTest#test_projection_and_date_filter_lower_unit#1@dev", "\"d_date\" >= '2002-04-06'::DATE", SHIFTED),
+    ]
+};
+
+/// A case's outcome read against [`KNOWN_DIFFERENCES`].
+fn known(id: &str, outcome: Outcome) -> Outcome {
+    let Some((_, holds, _)) = KNOWN_DIFFERENCES.iter().find(|(case, _, _)| *case == id) else { return outcome };
+    match outcome {
+        Outcome::SqlMismatch { got } if got.contains(holds) => Outcome::KnownDifference,
+        o if o.passed() => Outcome::NoLongerDiffers,
+        o => o,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FileScore {
     pub total: usize,
@@ -476,6 +506,8 @@ pub struct FileScore {
     /// Passes that needed the structural comparison.
     pub reordered: usize,
     pub unimplemented: usize,
+    /// Passes that differ from Rails on purpose.
+    pub known: usize,
     pub failed: Vec<(String, Outcome)>,
 }
 
@@ -498,8 +530,12 @@ pub fn score(fixtures: &Fixtures, filter: &str, source: PathSource) -> Result<BT
             .collect();
         for case in cases.iter().filter(|c| c.id.contains(filter)) {
             fs.total += 1;
-            match run_case_on(&planners[case.universe.as_str()], dialects, case)? {
+            match known(&case.id, run_case_on(&planners[case.universe.as_str()], dialects, case)?) {
                 Outcome::Pass => fs.passed += 1,
+                Outcome::KnownDifference => {
+                    fs.passed += 1;
+                    fs.known += 1;
+                }
                 Outcome::PassRenamed => {
                     fs.passed += 1;
                     fs.renamed += 1;
@@ -521,15 +557,19 @@ pub fn score(fixtures: &Fixtures, filter: &str, source: PathSource) -> Result<BT
 
 pub fn print_scoreboard(report: &BTreeMap<String, FileScore>) -> (usize, usize) {
     let (mut total, mut passed) = (0, 0);
-    println!("{:<36} {:>6} {:>6} {:>8} {:>10} {:>8} {:>6}", "file", "cases", "pass", "renamed", "reordered", "unimpl", "fail");
+    println!(
+        "{:<36} {:>6} {:>6} {:>8} {:>10} {:>6} {:>8} {:>6}",
+        "file", "cases", "pass", "renamed", "reordered", "known", "unimpl", "fail"
+    );
     for (file, fs) in report {
         println!(
-            "{:<36} {:>6} {:>6} {:>8} {:>10} {:>8} {:>6}",
+            "{:<36} {:>6} {:>6} {:>8} {:>10} {:>6} {:>8} {:>6}",
             file,
             fs.total,
             fs.passed,
             fs.renamed,
             fs.reordered,
+            fs.known,
             fs.unimplemented,
             fs.failed.len()
         );
@@ -618,4 +658,20 @@ pub fn compare_paths(semantic: &SemanticModel, stored: &[JoinPath], formed: &[Jo
     }
     report.only_formed = f.keys().filter(|k| !s.contains_key(k)).count();
     report
+}
+
+#[cfg(test)]
+mod known_tests {
+    use super::*;
+
+    #[test]
+    fn a_known_difference_passes_only_while_it_differs_as_named() {
+        let (id, holds, _) = KNOWN_DIFFERENCES[0];
+        let differs = |got: &str| known(id, Outcome::SqlMismatch { got: got.into() });
+        assert!(matches!(differs(&format!("SELECT … WHERE {holds}")), Outcome::KnownDifference));
+        assert!(matches!(differs("SELECT 1"), Outcome::SqlMismatch { .. }), "another difference still fails");
+        assert!(matches!(known(id, Outcome::Pass), Outcome::NoLongerDiffers), "matching the golden again fails");
+        assert!(!Outcome::NoLongerDiffers.passed());
+        assert!(matches!(known("not-listed", Outcome::Pass), Outcome::Pass));
+    }
 }

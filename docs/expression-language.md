@@ -304,6 +304,15 @@ ntile(store net paid, 4)       lag(store net paid, 1)             custom('upper(
 | window, rank | `rank dense_rank row_number percent_rank cume_dist first_value last_value`, `ntile(x, 4)`, `lag(x, 1)`, `lead(x, 1)` | `window` with `mode: running`, `buckets`, `offset` |
 | customize | `custom('sql with @expression', x)` | `customize.custom_sql` |
 
+A period comparison plans the prior period's rows under the query's
+date filters moved back that period, each keeping its predicate:
+`date >= 2024-01-01` compared with last year reads the prior rows from
+`2023-01-01` on, `<=` likewise, and `between` moves both ends. A
+relative bound (`5q`) is a date at plan time and moves the same way.
+When the comparison's unit is above the grain the dates are grouped
+by, as a year is above a month, each moved bound takes the whole of its
+period.
+
 The number after a moving function is the number of rows in the frame,
 the current row included, which is what "a seven-day moving average"
 means. The spec's `size` counts the rows before the current one, so

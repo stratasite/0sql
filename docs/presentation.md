@@ -130,6 +130,33 @@ project it with `hidden: true`. The engine never adds one silently.
 by a slot. Values are substituted as they are, so a client rendering
 `html` has to sanitize.
 
+## Which format a column gets
+
+The first of these that says something:
+
+1. **The projection's own**, in the query. `raw` there clears every
+   other, guessed ones included.
+2. **A decorator that changes what the value is**, over the field's: a
+   share of a currency field is a percent, not money.
+3. **The field's**, in the model.
+4. **One guessed from the type**, when nothing above gave one:
+
+| data type | guessed format |
+|---|---|
+| integer, bigint, as a measure | `{type: number, precision: 0}` |
+| integer, bigint, as a dimension | none: likely an id or a year |
+| decimal | `{type: number, precision: 2}` |
+| date, or a date truncated to a day or week | `date:short` |
+| truncated to a month, a quarter, a year | `%b %Y`, `%Y Q%{quarter}`, `%Y` |
+| date_time | `datetime:short` |
+| string, boolean, binary | none |
+
+Each column says which of the four gave its format as `format_source`:
+`projection`, `decorator`, `field` or `default`, so a UI can tell a
+guess from a choice. A column with no format has neither key.
+A `sql` run, a statement the caller wrote, has no plan and is given no
+format.
+
 ## Decorators
 
 A decorator that changes what the value is changes how it is shown:
@@ -138,8 +165,8 @@ A decorator that changes what the value is changes how it is shown:
 |---|---|
 | truncate | keeps the field's format and display, and sends `grain` so a client can pick a pattern (a month is not shown as a day) |
 | extract | drops both, and the data type, and sends `extract`: a weekday is not a date |
-| contribute, temporal `percent_change`, window `percent_rank`/`cume_dist` | become `{type: percent}`, no display type |
-| window `rank`, `dense_rank`, `row_number`, `ntile`, `count` | drop both: a rank is not money |
+| contribute, temporal `percent_change`, window `percent_rank`/`cume_dist` | become `{type: percent, precision: 1}`, data type decimal, no display type |
+| window `rank`, `dense_rank`, `row_number`, `ntile`, `count` | become `{type: number, precision: 0}`, data type integer, no display type: a rank is not money |
 | other windows, customize, plain temporal | keep the field's |
 
 A projection's own format and display type still win over all of this.
@@ -152,6 +179,12 @@ A projection's own format and display type still win over all of this.
   `display_type`, `hidden`. A column from a visitor's rewrite, such as a
   share of the total computed as a calculation, is reported as the
   projection the caller wrote.
+- **`/run` and `GET /results/{id}`** send `columns` with each column's
+  stored `name`, `type` and `arrow_type`, and the plan's values for it
+  beside them, matched by position when the names agree. A cache hit is
+  shown as the request that hit it says, since two queries that plan to
+  the same statement may format it differently; read again by id, a
+  result is shown as the run that made it said.
 - **The run manifest's `columns`** carry the same values, taken from the
   plan by position. A column the transport names differently at that
   position falls back to the model lookup by name.
@@ -160,8 +193,9 @@ A projection's own format and display type still win over all of this.
 - **MCP** keeps these lean: `fields` sends the format's type alone, so an
   agent knows 0.12 is 12% or that an amount is money, and no display
   type. `sql` and `explain` send `columns` only for the columns that have
-  a format, as `{name, format: <type>}`, and no `columns` key when none
-  do.
+  a format the model or the query gave, as `{name, format: <type>}`, and
+  no `columns` key when none do. The `run` and `result` tools send the
+  same: a format's type, never a guessed one, no display type.
 
 ## Snapshot
 
