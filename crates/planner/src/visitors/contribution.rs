@@ -256,8 +256,16 @@ fn denominator_filters<'a>(c: &Decorator, q: &ResolvedQuery<'a>, measure: &Field
     if !c.bool("ignore_partition_filters", true) {
         return filters;
     }
-    let dim_uids: Vec<String> = q.projections.iter().filter(|p| p.is_dimension()).filter_map(|p| p.def.field_uid.clone()).collect();
-    let denom_uids: Vec<String> = denominator_dimensions(c, q).iter().filter_map(|p| p.def.field_uid.clone()).collect();
-    let ignorable: Vec<&String> = dim_uids.iter().filter(|u| !denom_uids.contains(u)).collect();
+    // A total level is handed the detail's answer (see `crate::totals`):
+    // which filters to ignore depends on what is projected, and a level
+    // projects less.
+    let ignorable: Vec<String> = if c.is_null(crate::totals::IGNORE_FILTER_REFS) {
+        let dim_uids: Vec<String> = q.projections.iter().filter(|p| p.is_dimension()).filter_map(|p| p.def.field_uid.clone()).collect();
+        let denom_uids: Vec<String> = denominator_dimensions(c, q).iter().filter_map(|p| p.def.field_uid.clone()).collect();
+        dim_uids.into_iter().filter(|u| !denom_uids.contains(u)).collect()
+    } else {
+        c.strs(crate::totals::IGNORE_FILTER_REFS)
+    };
+    let ignorable: Vec<&String> = ignorable.iter().collect();
     filters.into_iter().filter(|f| f.is_date() || f.fields().all(|x| !ignorable.contains(&&x.uid))).collect()
 }

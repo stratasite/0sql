@@ -1,0 +1,300 @@
+//! Total levels (docs/totals.md): the detail query with some dimensions
+//! dropped, made from the lowered detail before either is planned.
+//!
+//! 1. Pin what the detail resolved: a window's or share's automatic
+//!    partition and order, and the filters a share ignores, become
+//!    explicit, so they mean at every level what they meant in the detail.
+//! 2. Drop the filters that involve a measure: they are tested at a
+//!    node's own grain, which a level changes.
+//! 3. Drop the dimensions the level does not keep, and with them every
+//!    projection that cannot be computed without them.
+
+use crate::{Error, Result};
+use serde_json::{json, Map, Value};
+use zsql_semantic::{Field, FieldKind, SemanticModel};
+use zsql_spec::{DecoratorKind, Filter, Level, LinkTarget, Projection, ProjectionKind, Query, Tree};
+
+/// A level made into a query of its own.
+#[derive(Debug, Clone)]
+pub struct LevelQuery {
+    pub query: Query,
+    /// The column names of the detail's projections the level leaves out
+    /// because they cannot be computed without a dropped dimension.
+    pub absent: Vec<String>,
+    /// The filters the level does not apply, in their spec shape.
+    pub dropped_filters: Vec<Value>,
+}
+
+/// The decorator attribute a share's pinned ignorable filters travel in:
+/// the uids of the dimensions whose filters its denominator ignores.
+pub const IGNORE_FILTER_REFS: &str = "ignore_filter_refs";
+
+pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Query, level: &Level) -> Result<LevelQuery> {
+    let field = |p: &Projection| p.field_uid.as_deref().and_then(|u| semantic.field_by_uid(u, p.field_kind));
+    let column = |p: &Projection| zsql_spec::spec::derived_alias(p, field(p).map(|f| f.name.as_str()));
+    let is_date = |p: &Projection| p.kind == ProjectionKind::Field && field(p).map(Field::is_date).unwrap_or(false);
+    let field_dims: Vec<&Projection> = detail
+        .projections
+        .iter()
+        .filter(|p| p.kind == ProjectionKind::Field && p.field_kind == Some(FieldKind::Dimension) && !p.is_static)
+        .collect();
+
+    let mut query = detail.clone();
+    query.totals = vec![];
+    query.limit = None;
+    query.corrections = vec![];
+
+    // 1. Pin.
+    for p in query.projections.iter_mut() {
+        let owner = column_of(semantic, p);
+        for d in p.decorators.iter_mut() {
+            match d.kind {
+                DecoratorKind::Window => {
+                    if d.strs("partition_refs").iter().any(|r| r == "-1") {
+                        // As the window renders it: the row-axis dimensions that are not dates.
+                        let uids: Vec<Value> = field_dims
+                            .iter()
+                            .filter(|x| x.axis == "row" && !is_date(x))
+                            .filter_map(|x| x.field_uid.clone().map(Value::String))
+                            .collect();
+                        d.attrs.insert("partition_refs".into(), Value::Array(uids));
+                    }
+                    let order = d.map("order_by");
+                    if let Some((_, dir)) = order.iter().find(|(k, _)| k == "-1") {
+                        // The date on the x axis, else the first date.
+                        let dates: Vec<&&Projection> = field_dims.iter().filter(|x| is_date(x)).collect();
+                        let mut pinned = Map::new();
+                        if let Some(uid) = dates.iter().find(|x| x.axis == "x").or(dates.first()).and_then(|x| x.field_uid.clone()) {
+                            pinned.insert(uid, Value::String(dir.clone()));
+                        }
+                        d.attrs.insert("order_by".into(), Value::Object(pinned));
+                    }
+                }
+                DecoratorKind::Contribute => {
+                    let refs = d.strs("partition_refs");
+                    let auto = d.is_null("partition_refs") || refs.iter().any(|r| r == "-1");
+                    let denominator: Vec<String> = if auto {
+                        // As `contribution::denominator_dimensions` derives it.
+                        let date = field_dims.iter().find(|x| is_date(x));
+                        let rest: Vec<&&Projection> =
+                            field_dims.iter().filter(|x| date.map(|d| d.reference != x.reference).unwrap_or(true)).collect();
+                        let chosen: Vec<&Projection> = match (date, rest.len()) {
+                            (Some(d), n) if n > 0 => vec![*d],
+                            (None, n) if n > 1 => vec![*rest[0]],
+                            _ => vec![],
+                        };
+                        chosen.iter().filter_map(|x| x.field_uid.clone()).collect()
+                    } else {
+                        refs
+                    };
+                    if d.bool("ignore_partition_filters", true) && d.is_null(IGNORE_FILTER_REFS) {
+                        let ignorable: Vec<Value> = field_dims
+                            .iter()
+                            .filter_map(|x| x.field_uid.clone())
+                            .filter(|u| !denominator.contains(u))
+                            .map(Value::String)
+                            .collect();
+                        d.attrs.insert(IGNORE_FILTER_REFS.into(), Value::Array(ignorable));
+                    }
+                    d.attrs.insert("partition_refs".into(), json!(denominator));
+                }
+                _ => continue,
+            }
+            // References match by field uid, so a field projected twice
+            // cannot be told apart at a level.
+            let mut read: Vec<String> = d.strs("partition_refs");
+            read.extend(d.map("order_by").into_iter().map(|(k, _)| k));
+            for uid in read {
+                if field_dims.iter().filter(|x| x.field_uid.as_deref() == Some(uid.as_str())).count() > 1 {
+                    let name = semantic.field_by_uid(&uid, Some(FieldKind::Dimension)).map(|f| f.name.clone()).unwrap_or(uid);
+                    return Err(Error::Resolution(format!(
+                        "totals: {owner} partitions or orders by {name}, which the query projects more than once, so a total level cannot tell which one it means"
+                    )));
+                }
+            }
+        }
+    }
+
+    // 2. Drop the filters that involve a measure.
+    let involves_measure = |f: &Filter| {
+        f.field_kind == Some(FieldKind::Measure)
+            || [&f.value_field, &f.value_end_field].iter().any(|o| o.as_ref().map(|o| o.field_kind == FieldKind::Measure).unwrap_or(false))
+    };
+    let mut dropped_refs: Vec<String> = query.filters.iter().filter(|f| involves_measure(f)).map(|f| f.reference.clone()).collect();
+    if let Some(tree) = query.filter_tree.take() {
+        query.filter_tree = match prune(tree, &|r| dropped_refs.iter().any(|d| d == r)) {
+            Pruned::Keep(t) => Some(t),
+            Pruned::Drop(refs) => {
+                dropped_refs.extend(refs);
+                None
+            }
+        };
+        // An `or` that held a dropped filter drops whole: its other leaves go too.
+        if let Some(t) = &query.filter_tree {
+            let mut kept = Vec::new();
+            leaves(t, &mut kept);
+            dropped_refs.extend(query.filters.iter().filter(|f| !kept.contains(&f.reference)).map(|f| f.reference.clone()));
+        } else {
+            dropped_refs.extend(query.filters.iter().map(|f| f.reference.clone()));
+        }
+    }
+    dropped_refs.sort();
+    dropped_refs.dedup();
+    let dropped_filters: Vec<Value> =
+        query.filters.iter().filter(|f| dropped_refs.contains(&f.reference)).map(|f| filter_value(semantic, f)).collect();
+    query.filters.retain(|f| !dropped_refs.contains(&f.reference));
+
+    // 3. Drop the dimensions the level does not keep, then what needs them.
+    let dropped: Vec<&Projection> = detail.projections.iter().filter(|p| level.drop.contains(&p.reference)).collect();
+    let mut removed: Vec<String> = level.drop.clone();
+    let kept_uids: Vec<&str> =
+        detail.projections.iter().filter(|p| level.keep.contains(&p.reference)).filter_map(|p| p.field_uid.as_deref()).collect();
+    let dropped_uids: Vec<&str> = dropped.iter().filter_map(|p| p.field_uid.as_deref()).filter(|u| !kept_uids.contains(u)).collect();
+    let has_date_filter =
+        query.filters.iter().any(|f| semantic.field_by_uid(&f.field_uid, f.field_kind).map(Field::is_date).unwrap_or(false));
+    let keeps_date = field_dims.iter().any(|x| is_date(x) && level.keep.contains(&x.reference));
+    let names: Vec<&str> = aggregates.iter().map(String::as_str).collect();
+
+    let mut absent: Vec<String> = Vec::new();
+    loop {
+        let removed_names: Vec<String> =
+            detail.projections.iter().filter(|p| removed.contains(&p.reference)).map(|p| column(p).trim().to_lowercase()).collect();
+        let newly: Vec<&Projection> = query
+            .projections
+            .iter()
+            .filter(|p| !removed.contains(&p.reference))
+            .filter(|p| {
+                let reads_dropped = |uids: Vec<String>| uids.iter().any(|u| dropped_uids.contains(&u.as_str()));
+                let decorated = p.decorators.iter().any(|d| match d.kind {
+                    DecoratorKind::Window => {
+                        let mut uids = d.strs("partition_refs");
+                        uids.extend(d.map("order_by").into_iter().map(|(k, _)| k));
+                        reads_dropped(uids)
+                    }
+                    DecoratorKind::Contribute => reads_dropped(d.strs("partition_refs")),
+                    DecoratorKind::Temporalize => !has_date_filter && !keeps_date,
+                    _ => false,
+                });
+                let calc = p.is_calculation()
+                    && (p.projection_refs.iter().any(|r| removed_names.contains(&r.trim().to_lowercase()))
+                        || (p.dimension_refs.iter().any(|u| dropped_uids.contains(&u.as_str())) && !lifts(p, &names)));
+                decorated || calc
+            })
+            .collect();
+        if newly.is_empty() {
+            break;
+        }
+        for p in newly {
+            absent.push(column(p));
+            removed.push(p.reference.clone());
+        }
+    }
+    let removed_names: Vec<String> =
+        detail.projections.iter().filter(|p| removed.contains(&p.reference)).map(|p| column(p).trim().to_lowercase()).collect();
+    query.projections.retain(|p| !removed.contains(&p.reference));
+    if !query.projections.iter().any(|p| !p.hidden) {
+        return Err(Error::Resolution(format!(
+            "totals: the level [{}] leaves nothing to compute: {} cannot be computed without the dimensions it drops",
+            level.names.join(", "),
+            absent.join(", ")
+        )));
+    }
+    for p in query.projections.iter_mut() {
+        // A template reading a column the level leaves out gives way to
+        // the column's own format.
+        let reads_removed = |v: &Option<Value>| {
+            v.as_ref()
+                .map(|v| zsql_semantic::presentation::reads(v).iter().any(|n| removed_names.contains(&n.trim().to_lowercase())))
+                .unwrap_or(false)
+        };
+        if reads_removed(&p.format) {
+            p.format = None;
+        }
+        if reads_removed(&p.display_type) {
+            p.display_type = None;
+        }
+    }
+    // A segment applied only to projections the level leaves out goes with them.
+    query.segments.retain_mut(|s| {
+        let had = s.links.len();
+        s.links.retain(|l| !matches!(&l.target, LinkTarget::Projection(r) if removed.contains(r)));
+        had == 0 || !s.links.is_empty()
+    });
+
+    Ok(LevelQuery { query, absent, dropped_filters })
+}
+
+/// Whether the planner lifts the calculation into a synthetic measure at
+/// a level, where its dimensions are no longer projected.
+fn lifts(p: &Projection, aggregates: &[&str]) -> bool {
+    p.calculation_field_type.as_deref() == Some("measure")
+        && p.measure_refs.is_empty()
+        && p.projection_refs.is_empty()
+        && p.sql.as_deref().map(|sql| zsql_spec::expr::aggregates_every_reference(sql, aggregates)).unwrap_or(false)
+}
+
+fn column_of(semantic: &SemanticModel, p: &Projection) -> String {
+    let name = p.field_uid.as_deref().and_then(|u| semantic.field_by_uid(u, p.field_kind)).map(|f| f.name.as_str());
+    zsql_spec::spec::derived_alias(p, name)
+}
+
+enum Pruned {
+    Keep(Tree),
+    /// The node is gone; these are its leaves.
+    Drop(Vec<String>),
+}
+
+/// The tree without the dropped leaves. A dropped leaf under `and` goes
+/// alone; under `or` it takes the whole group, since `x or <anything>`
+/// without the anything is narrower than the detail's.
+fn prune(tree: Tree, dropped: &dyn Fn(&str) -> bool) -> Pruned {
+    match tree {
+        Tree::Leaf(r) if dropped(&r) => Pruned::Drop(vec![r]),
+        Tree::Leaf(r) => Pruned::Keep(Tree::Leaf(r)),
+        Tree::Group(op, kids) => {
+            let or = op.eq_ignore_ascii_case("or");
+            let mut kept = Vec::new();
+            let mut gone = Vec::new();
+            for k in kids {
+                match prune(k, dropped) {
+                    Pruned::Keep(t) => kept.push(t),
+                    Pruned::Drop(refs) => gone.extend(refs),
+                }
+            }
+            if or && !gone.is_empty() || kept.is_empty() && !gone.is_empty() {
+                for t in &kept {
+                    leaves(t, &mut gone);
+                }
+                return Pruned::Drop(gone);
+            }
+            Pruned::Keep(Tree::Group(op, kept))
+        }
+    }
+}
+
+fn leaves(t: &Tree, out: &mut Vec<String>) {
+    match t {
+        Tree::Leaf(r) => out.push(r.clone()),
+        Tree::Group(_, kids) => kids.iter().for_each(|k| leaves(k, out)),
+    }
+}
+
+/// A dropped filter as a caller would write it.
+fn filter_value(semantic: &SemanticModel, f: &Filter) -> Value {
+    let name =
+        |uid: &str, kind: Option<FieldKind>| semantic.field_by_uid(uid, kind).map(|x| x.name.clone()).unwrap_or_else(|| uid.to_string());
+    let mut v = json!({ "field": name(&f.field_uid, f.field_kind), "predicate": f.predicate });
+    if let Some(x) = &f.filter_value {
+        v["value"] = json!(x);
+    }
+    if let Some(x) = &f.filter_value_end {
+        v["value_end"] = json!(x);
+    }
+    if let Some(o) = &f.value_field {
+        v["value_field"] = json!(name(&o.field_uid, Some(o.field_kind)));
+    }
+    if let Some(o) = &f.value_end_field {
+        v["value_end_field"] = json!(name(&o.field_uid, Some(o.field_kind)));
+    }
+    v
+}
