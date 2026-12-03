@@ -114,8 +114,8 @@ pub enum For {
     Validate,
 }
 
-/// The project as a tar.gz: YAML models, tests, security, datasources.yml
-/// and samples/values.jsonl.gz. For a deploy each datasource's secrets
+/// The project as a tar.gz: YAML models, tests, security and
+/// datasources.yml. For a deploy each datasource's secrets
 /// are in its entry; for a validation none is. Never .zsql, .strata,
 /// .git or data files.
 pub fn archive(project: &Path, purpose: For) -> Result<Vec<u8>> {
@@ -145,9 +145,6 @@ pub fn archive(project: &Path, purpose: For) -> Result<Vec<u8>> {
                 For::Validate => without_secrets(&mut v),
             }
             add("datasources.yml", serde_yaml::to_string(&v)?.as_bytes())?;
-        }
-        if let Ok(bytes) = std::fs::read(project.join("samples").join("values.jsonl.gz")) {
-            add("samples/values.jsonl.gz", &bytes)?;
         }
         for dir in ["models", "tests"] {
             let root = project.join(dir);

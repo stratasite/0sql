@@ -108,7 +108,6 @@ jobs:
           # The records of runs, in the same Postgres.
           cargo test --locked -p zsql-exec --test postgres -- --ignored
           cargo test --locked -p zsql-cli --test generate -- --ignored
-          cargo test --locked -p zsql-cli --test sample -- --ignored
       # When a container never comes up, say which and why before it is
       # torn down: the runner has two cores and seven gigabytes, and five
       # warehouses can exhaust either.

@@ -26,9 +26,9 @@ pub const DATASOURCES_YML: &str = "\
 #\n\
 # Two things connect to these warehouses. The zsql command on this\n\
 # machine does, read-only, when you ask it to: `zsql catalog` reads the\n\
-# catalog a model is drafted from, and `zsql sample` reads the values of\n\
-# the dimensions you turn sampling on for. The server does too, when it is\n\
-# asked to run a query rather than only plan one, with the credential the\n\
+# catalog a model is drafted from. The server does too, when it is asked\n\
+# to run a query rather than only plan one, and when it samples the values\n\
+# of the dimensions you turn sampling on for, with the credential the\n\
 # branch was deployed with or the one the request sends. Give both a\n\
 # credential with no write grant.\n\
 #\n\
@@ -68,6 +68,8 @@ pub const DATASOURCES_YML: &str = "\
 #   ca_file: ./ca.pem             # a PEM of certificates to trust besides the platform's, for a private CA\n\
 #   query_timeout: 900            # seconds a query may take on the server, time waiting in its queue included; 15 minutes unless said\n\
 #   max_concurrent_queries: 40    # how many of this datasource's queries the server runs at once; the rest wait their turn\n\
+#   sample_expiry: weekly         # how long a sampled dimension's values are good for, unless the field says; a week unless said\n\
+#   autosample: true              # whether reading a dimension's values may sample them when there are none yet\n\
 #\n\
 # redshift:\n\
 #   name: Redshift\n\
@@ -201,9 +203,10 @@ fields:\n\
   #   tags: []                        # policy triggers, e.g. [pii]\n\
   #   hidden: false                   # left out of listings and search; still queryable\n\
   #   display_type: link              # how a client renders it: link | email | phone | image | html | markdown | transcript | json | x-yours\n\
-  #   enable_sampling: true           # collect this dimension's values into samples/values.jsonl.gz\n\
+  #   enable_sampling: true           # let a server sample this dimension's values, for dropdowns and agents\n\
   #   sample_size: 1000               # how many values, most frequent first; at most 20000\n\
-  #   sample_sql: |                   # your own query instead of the generated one\n\
+  #   sample_expiry: weekly           # hourly | daily | weekly | monthly | quarterly | yearly | never, or 6h 3d 2w 3mo 2q 1y\n\
+  #   sample_sql: |                   # your own query, run exactly as written in place of the generated one\n\
   #     SELECT category, COUNT(*) FROM products GROUP BY 1 ORDER BY 2 DESC\n\
   #   expression:\n\
   #     sql: category\n\
@@ -326,8 +329,6 @@ what to change.
   mirror the warehouse's schemas; `zsql generate <domain>/ ...` picks one.
 - `security.yml` — row-level policies.
 - `tests/*.yml` — planner tests, run on every deploy.
-- `samples/values.jsonl.gz` — sampled dimension values. Customer data;
-  gitignored by default, and deployed with the model.
 
 ## Commands
 
@@ -351,7 +352,6 @@ step below is its non-interactive form; the flag forms are what you use.
     zsql generate --relationships main/sales --infer   # the joins file, inferred from the table files there
     zsql generate --relationships main/sales   # the same file as a template, to write by hand
     zsql check                                 # load the model, check it against the catalog, run the tests
-    zsql sample --yes [Status Region]          # collect sampled values; asks first on a terminal
     zsql sql 'revenue by region, order date >= 28d'
     zsql run 'revenue by region' --format jsonl
     zsql fields cost                           # find a field
@@ -399,20 +399,33 @@ Leave it off everywhere else.
 - **Numbers, dates and booleans.** A request filters these by range, not by
   value.
 - **Anything a security policy covers, and anything sensitive.** A sample
-  leaves the warehouse and travels with the model.
+  leaves the warehouse and is kept by the server, and it is read under no
+  security context: every caller of the project is served the same list.
+  No policy and no `hidden` keeps a dimension out of sampling. This flag
+  is the only thing that does.
 
 Nothing enforces this. `enable_sampling: true` is obeyed whatever the field
-is, because you know the data and the loader does not. `zsql sample` warns
-when what it collected looks like long text, and a warning there means the
-field wants turning off, or a `sample_sql` that trims and filters what it
-returns.
+is, because you know the data and the loader does not. A dimension without
+it is never sampled, whoever asks.
+
+Nothing is sampled on this machine. A server the model is deployed to
+samples a dimension the first time its values are read, or when it is
+asked to (`zsql sample -r`), keeps the list, and reads it again when it is
+older than its `sample_expiry` (a week unless the field or its datasource
+says otherwise).
 
 `sample_size` defaults to 1000 and may not exceed 20000. Values come back
-most frequent first, so a smaller number keeps the ones that matter.
+most frequent first with a count beside each, so a smaller number keeps the
+ones that matter.
+
+`sample_sql` replaces the generated query with one you write, for leaving
+out test rows, trimming values, or reading a small lookup table. It is run
+exactly as written: the first column is the value, and a second column,
+when it is a number, is its count. `sample_size` does not apply to it; put
+the limit you want in the statement.
 "#;
 
 pub const GITIGNORE: &str = "\
-# zsql: local secrets and sampled data. catalog/ is meant to be committed.\n\
+# zsql: local secrets. catalog/ is meant to be committed.\n\
 .zsql\n\
-.strata\n\
-samples/values.jsonl.gz\n";
+.strata\n";

@@ -37,9 +37,6 @@ fn the_commands_an_agent_drives_all_answer_in_json() {
     std::fs::create_dir_all(project.join("models")).unwrap();
     std::fs::write(
         project.join("models/tbl.orders.yml"),
-        // Sampling on, so `sample` has something to plan: without it the
-        // command answers "nothing to sample" and the plan branch is never
-        // reached, which a `written == false` assertion cannot tell apart.
         "name: Orders\nphysical_name: orders\ndatasource: local\ncost: 1\nfields:\n  - type: dimension\n    name: Status\n    data_type: string\n    enable_sampling: true\n    expression: status\n  - type: measure\n    name: Orders\n    data_type: integer\n    expression: count(*)\n",
     )
     .unwrap();
@@ -60,12 +57,6 @@ fn the_commands_an_agent_drives_all_answer_in_json() {
     let (ok, text) = out(zsql(&home, &project).args(["datasource", "list", "--json"]));
     let v = parses("datasource list --json", &text);
     assert!(ok && v["datasources"][0]["adapter"] == "sqlite", "{v}");
-
-    let (ok, text) = out(zsql(&home, &project).args(["sample", "--dry-run", "--json"]));
-    let v = parses("sample --json", &text);
-    assert!(ok && v["written"] == false, "{v}");
-    assert_eq!(v["plan"][0]["field"], "Status", "the dimension it would read: {v}");
-    assert_eq!(v["planned_queries"], 2, "the values and their distinct total: {v}");
 
     let (ok, text) = out(zsql(&home, &project).args(["server", "status", "--json"]));
     let v = parses("server status --json", &text);
@@ -113,13 +104,7 @@ fn the_commands_an_agent_drives_all_answer_in_json() {
     // directory with no project in it.
     let empty = root.join("not-a-project");
     std::fs::create_dir_all(&empty).unwrap();
-    for args in [
-        vec!["check", "--json"],
-        vec!["test", "--json"],
-        vec!["sample", "--json"],
-        vec!["catalog", "--json"],
-        vec!["datasource", "list", "--json"],
-    ] {
+    for args in [vec!["check", "--json"], vec!["test", "--json"], vec!["catalog", "--json"], vec!["datasource", "list", "--json"]] {
         let label = args.join(" ");
         let (ok, text) = out(zsql(&home, &empty).args(&args));
         assert!(!ok, "{label} should refuse outside a project:\n{text}");
@@ -133,7 +118,6 @@ fn the_commands_an_agent_drives_all_answer_in_json() {
         vec!["--agent", "test"],
         vec!["--agent", "catalog"],
         vec!["--agent", "datasource", "list"],
-        vec!["--agent", "sample", "--dry-run"],
         vec!["--agent", "server", "status"],
         vec!["--agent", "catalog", "sync"],
     ] {

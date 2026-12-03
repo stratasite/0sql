@@ -22,9 +22,8 @@ pub fn default_sample_size() -> i64 {
     1000
 }
 
-/// A ceiling on `sample_size`. The sample file is read with an inflated-size
-/// limit that refuses the whole file, costing every dimension its values, so
-/// one field cannot be allowed to spend the budget.
+/// A ceiling on `sample_size`, and on the rows read of a `sample_sql`: a
+/// sample is held whole in a server's memory, so no field may ask for more.
 pub const MAX_SAMPLE_SIZE: i64 = 20_000;
 
 /// Row id as assigned by the strata database. Kept verbatim so a branch and
@@ -300,7 +299,7 @@ pub struct Field {
     pub inclusions: Option<Inclusion>,
     pub extended_blend_group: Option<String>,
     pub snapshot: Option<SnapshotKind>,
-    /// Whether `zsql sample` collects this dimension's values at all. Off
+    /// Whether a server may sample this dimension's values at all. Off
     /// unless the modeller turns it on, and turning it on means sample,
     /// whatever the field's type or width: the judgment is the
     /// modeller's, and AGENTS.md carries the guidance rather than the
@@ -314,6 +313,11 @@ pub struct Field {
     /// the value in the first column, an optional count in the second.
     #[serde(default)]
     pub sample_sql: Option<String>,
+    /// How long a sample of this dimension is good for, as
+    /// [`crate::SampleExpiry`] reads it; its datasource's, or a week,
+    /// when unsaid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_expiry: Option<String>,
     #[serde(default)]
     pub synonyms: Vec<String>,
     pub description: Option<String>,
@@ -362,6 +366,7 @@ impl Field {
             enable_sampling: false,
             sample_size: default_sample_size(),
             sample_sql: None,
+            sample_expiry: None,
             synonyms: vec![],
             description: None,
             rank: 0,

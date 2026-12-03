@@ -174,7 +174,7 @@ fn deploy_or_validate(app: Shared, asked: Asked, on: &mut dyn FnMut(Value)) -> R
         let mut deployed =
             Model::from_loaded(&uid, &branch, loaded, app.dialects).map_err(|e| bad(e.to_string().replace(&work_prefix, "")))?;
         let mut out = deployed.summary();
-        let counts = ["tables", "fields", "joins", "paths", "policies", "values", "tests"];
+        let counts = ["tables", "fields", "joins", "paths", "policies", "sampled", "tests"];
         step("compiled", Value::Object(counts.iter().map(|k| (k.to_string(), out[*k].clone())).collect()));
         let tested = deployed.run_tests()?;
         for r in tested["results"].as_array().into_iter().flatten() {

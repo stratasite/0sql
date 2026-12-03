@@ -7,7 +7,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zsql_dialect::Dialects;
-use zsql_project::values::ValueCatalog;
 use zsql_project::{Loaded, ProjectTest};
 use zsql_semantic::{FieldKind, SemanticModel, Snapshot};
 
@@ -44,13 +43,12 @@ self_cell::self_cell!(
 type Planner<'a> = zsql_planner::Planner<'a>;
 
 /// One branch of one project, ready to answer: the semantic model, the
-/// planner over it, the sampled values and the tests it came with.
+/// planner over it and the tests it came with.
 pub struct Model {
     pub uid: String,
     pub branch: String,
     engine: Engine,
     pub dialects: &'static Dialects,
-    pub values: Option<ValueCatalog>,
     pub tests: Vec<ProjectTest>,
     pub warnings: Vec<String>,
     /// When it was loaded, as `utc_minute` writes it; the summary calls
@@ -69,6 +67,9 @@ pub struct Model {
     /// compared and passed on as what it is, the compiled model. Kept
     /// apart on disk too, in [`SECRETS_FILE`]. Never served.
     pub secrets: std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    /// The statement each dimension's sample is read by, by field and
+    /// size, planned on first asking: see `sample`.
+    pub(crate) sample_memo: std::sync::Mutex<HashMap<(zsql_semantic::Id, i64), std::sync::Arc<crate::sample::SampleStatement>>>,
 }
 
 /// Where a model's secrets are kept under its directory, readable by
@@ -157,7 +158,7 @@ pub fn strip_secrets(value: &mut Value) {
 pub const TESTS_FILE: &str = "tests.json";
 
 impl Model {
-    /// Over a snapshot alone: no values, no tests, the semantic model's own
+    /// Over a snapshot alone: no tests, the semantic model's own
     /// warnings.
     pub fn build(
         uid: &str,
@@ -187,13 +188,13 @@ impl Model {
             branch: branch.to_string(),
             engine,
             dialects,
-            values: None,
             tests: vec![],
             warnings,
             loaded_at: now(),
             sources: vec![],
             tables_by_field,
             secrets,
+            sample_memo: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -208,7 +209,6 @@ impl Model {
         let mut warnings = loaded.warnings;
         warnings.append(&mut m.warnings);
         m.warnings = warnings;
-        m.values = loaded.values;
         m.tests = loaded.tests;
         m.sources = loaded.sources;
         Ok(m)
@@ -229,7 +229,6 @@ impl Model {
         let snapshot = Snapshot::from_path(&snap_path)?;
         let mut m = Self::build(uid, branch, snapshot, dialects)?;
         m.warnings.clear();
-        m.values = ValueCatalog::read(&dir.join(zsql_project::values::FILE_NAME))?;
         m.tests = match std::fs::read_to_string(dir.join(TESTS_FILE)) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| StoredError::Tests(e.to_string()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
@@ -251,9 +250,7 @@ impl Model {
     }
 
     /// Keeps the compiled model under `dir` so [`Model::from_stored`]
-    /// can bring it back: the snapshot, the sampled values when there
-    /// are any (and not a stale file when there are none), and the
-    /// tests.
+    /// can bring it back: the snapshot and the tests.
     pub fn write(&self, dir: &Path) -> std::io::Result<()> {
         self.write_with(dir, self.semantic().snapshot())?;
         self.write_secrets(dir)
@@ -280,13 +277,6 @@ impl Model {
     fn write_with(&self, dir: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         write_gz(&dir.join(SNAPSHOT_FILE), &serde_json::to_vec(snapshot)?)?;
-        let values_path = dir.join(zsql_project::values::FILE_NAME);
-        match &self.values {
-            Some(v) => v.write(&values_path)?,
-            None => {
-                let _ = std::fs::remove_file(values_path);
-            }
-        }
         // ProjectTest serializes its file as a file name, so nothing of
         // the directory it was loaded from is kept.
         std::fs::write(dir.join(TESTS_FILE), serde_json::to_vec(&self.tests)?)
@@ -333,7 +323,7 @@ impl Model {
             "project": self.uid, "branch": self.branch, "deployed_at": self.loaded_at,
             "datasources": s.datasources.len(), "tables": s.tables.len(), "fields": s.fields.len(),
             "joins": s.join_defs.len(), "paths": s.paths.len(), "policies": s.security_policies.len(),
-            "values": self.values.as_ref().map(|v| v.dimensions.len()).unwrap_or(0),
+            "sampled": self.sampled_dimensions().count(),
             "tests": self.tests.len(),
             "warnings": self.warnings,
         })
@@ -657,50 +647,6 @@ impl Model {
             })
             .collect();
         json!({ "tables": out })
-    }
-
-    /// A dimension's sampled values, by uid or by name, else by a unique
-    /// substring of a dimension's uid, name or synonyms (hidden ones
-    /// included). Several substring matches are an `Ambiguous` refusal
-    /// naming them; a near miss is never taken for the user. With `q`,
-    /// only the sampled values that hold it; the counts beside them
-    /// still describe the whole sample.
-    pub fn values_of(&self, dim: &str, q: &str) -> Result<Value> {
-        let u = self.semantic();
-        let field = match u.field_by_uid(dim, Some(FieldKind::Dimension)).or_else(|| u.field_by_name(dim, FieldKind::Dimension)) {
-            Some(f) => f,
-            None => {
-                let needle = dim.trim().to_lowercase();
-                let contains = |s: &str| !needle.is_empty() && s.to_lowercase().contains(&needle);
-                let hits: Vec<&zsql_semantic::Field> = u
-                    .fields()
-                    .iter()
-                    .filter(|f| f.is_dimension() && (contains(&f.uid) || contains(&f.name) || f.synonyms.iter().any(|s| contains(s))))
-                    .collect();
-                match hits.as_slice() {
-                    [one] => *one,
-                    [] => return Err(Error::not_found(format!("no dimension matches '{dim}'"))),
-                    many => {
-                        let uids: Vec<&str> = many.iter().map(|f| f.uid.as_str()).collect();
-                        return Err(Error::invalid("Ambiguous", format!("'{dim}' matches several dimensions: {}", uids.join(", "))));
-                    }
-                }
-            }
-        };
-        match self.values.as_ref().and_then(|v| v.get(&field.uid)) {
-            Some(e) if q.trim().is_empty() => Ok(serde_json::to_value(e).expect("sampled values serialize")),
-            Some(e) => {
-                let wanted = holds(q);
-                let mut e = e.clone();
-                e.values.retain(|v| wanted(&v.v));
-                let mut out = serde_json::to_value(&e).expect("sampled values serialize");
-                // An entry with no values leaves the key out; a search
-                // that found none says so with an empty list.
-                out["values"] = serde_json::to_value(&e.values).expect("sampled values serialize");
-                Ok(out)
-            }
-            None => Err(Error::not_found(format!("no sampled values for {}", field.uid))),
-        }
     }
 }
 

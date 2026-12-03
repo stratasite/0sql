@@ -22,7 +22,6 @@ A new project, start to finish:
   zsql catalog read --schema public     read what the warehouse holds into catalog/
   zsql generate                         pick tables, get a draft model
   zsql check                            make sure it loads
-  zsql sample                           collect values so a question can name one
   zsql run 'revenue by region'          ask it something
 Inside a project, `zsql` alone opens the repl. Every prompt has a flag form, so scripts never wait.";
 
@@ -310,27 +309,6 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// Collect the values of the dimensions marked enable_sampling into samples/values.jsonl.gz. Local only; spends warehouse time.
-    #[command(display_order = 6)]
-    Sample {
-        /// Only these dimensions or tables, by name or uid; every sampled dimension when none.
-        names: Vec<String>,
-        /// Which datasource; every one when unsaid.
-        #[arg(short = 'd', long)]
-        datasource: Option<String>,
-        /// Say what would be run and run nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Refuse before running when more queries than this are needed; 100 when unsaid.
-        #[arg(long)]
-        budget: Option<usize>,
-        /// Run without asking.
-        #[arg(long, short = 'y')]
-        yes: bool,
-        /// Report the plan and the outcome as JSON. Counts only; the values go to the samples file.
-        #[arg(long)]
-        json: bool,
-    },
     /// Run a query on the datasource the planner chooses and keep its rows under ~/.zsql/results. Local only.
     #[command(display_order = 7)]
     Run {
@@ -427,7 +405,7 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// A dimension's sampled values, from samples/values.jsonl.gz.
+    /// A dimension's sampled values, from the server that sampled them.
     #[command(display_order = 15)]
     Values {
         /// The dimension, by name or uid.
@@ -473,7 +451,7 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// Deploy the checked-out branch: the model files, tests and sampled values (never secrets).
+    /// Deploy the checked-out branch: the model files and tests (never secrets).
     #[command(display_order = 32)]
     Deploy {
         /// Validate only; the server keeps nothing.
@@ -670,7 +648,7 @@ impl Command {
                 format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("json"))
             }
             Command::Results { what: Some(ResultsWhat::List { json }) } => *json,
-            Command::Check { json, .. } | Command::Test { json, .. } | Command::Sample { json, .. } => *json,
+            Command::Check { json, .. } | Command::Test { json, .. } => *json,
             Command::Catalog { what: Some(CatalogWhat::Search { json, .. }), .. }
             | Command::Catalog { what: Some(CatalogWhat::Show { json, .. }), .. }
             | Command::Catalog { what: Some(CatalogWhat::Read { json, .. }), .. }

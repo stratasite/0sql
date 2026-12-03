@@ -15,6 +15,7 @@
 mod error;
 mod model;
 mod request;
+pub mod sample;
 mod time;
 
 #[cfg(test)]
@@ -27,5 +28,5 @@ pub use request::{
 };
 pub use time::{now, utc_minute, utc_stamp};
 
-pub use zsql_project::values::ValueCatalog;
+pub use sample::{LoadedSample, Match, SampleStatement, Shape, Stats};
 pub use zsql_project::{Loaded, ProjectTest};

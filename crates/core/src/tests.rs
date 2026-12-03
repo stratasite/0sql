@@ -1,4 +1,4 @@
-use crate::{unlimited, Kind, Model, SqlRequest, ValueCatalog};
+use crate::{unlimited, Kind, Model, SqlRequest};
 use serde_json::{json, Value};
 use zsql_dialect::Dialects;
 use zsql_golden::{Fixtures, PathSource};
@@ -116,10 +116,9 @@ fn a_stored_model_comes_back_whole() {
 /// without one.
 #[test]
 fn a_list_keeps_what_holds_its_q() {
-    use zsql_project::values::{DimensionValues, ValueCount};
     let fx = Fixtures::open(Fixtures::default_root());
     let hash = fx.snapshot_hashes().expect("hashes").into_iter().next().expect("a universe");
-    let mut model = Model::build("p", "b", fx.snapshot(&hash).expect("snapshot"), dialects()).expect("universe");
+    let model = Model::build("p", "b", fx.snapshot(&hash).expect("snapshot"), dialects()).expect("universe");
     let names = |v: &Value, list: &str, key: &str| -> Vec<String> {
         v[list].as_array().expect("a list").iter().map(|x| x[key].as_str().unwrap_or_default().to_string()).collect()
     };
@@ -142,26 +141,6 @@ fn a_list_keeps_what_holds_its_q() {
     assert!(model.datasource("no-such-datasource").is_none());
     assert!(names(&model.datasources(adapter), "datasources", "uid").contains(&uid.to_string()));
     assert!(names(&model.datasources("no datasource is called this"), "datasources", "uid").is_empty());
-
-    let dim = model.semantic().fields().iter().find(|f| f.is_dimension()).expect("a dimension").uid.clone();
-    let count = |v: &str, n: i64| ValueCount { v: v.into(), n };
-    model.values = Some(ValueCatalog {
-        dimensions: vec![DimensionValues {
-            uid: dim.clone(),
-            name: "d".into(),
-            table: "t".into(),
-            sampled_at: "2026-01-01T00:00:00Z".into(),
-            sample_size: None,
-            distinct: Some(3),
-            values: vec![count("Northeast", 5), count("North", 3), count("South", 1)],
-            range: None,
-        }],
-    });
-    assert_eq!(names(&model.values_of(&dim, "").unwrap(), "values", "v"), ["Northeast", "North", "South"]);
-    let north = model.values_of(&dim, "NORTH").unwrap();
-    assert_eq!(names(&north, "values", "v"), ["Northeast", "North"], "most frequent first, still");
-    assert_eq!(north["distinct"], 3, "the counts describe the sample, not the filter");
-    assert_eq!(model.values_of(&dim, "nowhere").unwrap()["values"], json!([]), "no match is an empty list, not a refusal");
 }
 
 /// A refusal names its class and kind the way the API always has.
@@ -183,7 +162,7 @@ fn refusals_carry_their_class() {
     let secured = Model::build("p", "b", guarded.expect("a universe with policies"), d).expect("universe");
     let e = secured.sql(SqlRequest { spec: None, expr: Some("anything".into()), context: None }, &unlimited).unwrap_err();
     assert_eq!((e.kind, e.class), (Kind::Invalid, "ContextRequired"));
-    let e = model.values_of("no-such-dimension", "").unwrap_err();
+    let e = model.dimension("no-such-dimension").unwrap_err();
     assert_eq!(e.kind, Kind::NotFound);
     let e = model.sql(SqlRequest { spec: None, expr: Some("no such field at all".into()), context: None }, &unlimited).unwrap_err();
     assert_eq!(e.kind, Kind::Unprocessable, "{e}");
@@ -595,4 +574,57 @@ fn a_datasource_names_where_its_weeks_start() {
     let err = Model::from_dir(&root, crate::Trust::Owned, dialects()).err().expect("refused").to_string();
     assert!(err.contains("week_start_day 'friday' should be sunday or monday"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A dimension's sample statement is the planner's: grouped, with a
+/// count, one row more than the size, planned once for each size. A
+/// `sample_sql` is the statement, untouched.
+#[test]
+fn a_sample_statement_is_planned_once_and_asks_for_one_row_more() {
+    let fx = Fixtures::open(Fixtures::default_root());
+    let hash = fx.snapshot_hashes().expect("hashes").into_iter().next().expect("a universe");
+    let mut snapshot = fx.snapshot(&hash).expect("snapshot");
+    snapshot.security_policies.clear();
+    let own = "select  x,\n count(*) from t -- as written\n";
+    let (planned_id, own_id) = {
+        let on_a_table = |f: &&zsql_semantic::Field| f.is_dimension() && snapshot.expressions.iter().any(|e| e.field_id == f.id);
+        let mut dims = snapshot.fields.iter().filter(on_a_table).map(|f| f.id);
+        (dims.next().expect("a dimension"), dims.next().expect("a second"))
+    };
+    for f in &mut snapshot.fields {
+        if f.id == own_id {
+            f.sample_sql = Some(own.into());
+        }
+    }
+    let model = Model::build("p", "b", snapshot, dialects()).expect("universe");
+    let field = |id| model.semantic().fields().iter().find(|f| f.id == id).expect("the field");
+
+    let planned = field(planned_id);
+    // Off until the model says, and the refusal says what to set.
+    let e = model.sampling_of(planned, true).unwrap_err();
+    assert_eq!((e.class, e.kind), ("NotSampled", Kind::NotFound));
+    assert!(e.message.contains("enable_sampling: true"), "{}", e.message);
+
+    let s = model.sample_statement(planned, Some(25)).expect("it plans");
+    let sql = s.sql.to_lowercase();
+    assert!(sql.contains("group by") && sql.contains("count(") && sql.contains("26"), "{}", s.sql);
+    assert_eq!((s.own_sql, s.sample_size), (false, Some(25)));
+    assert_eq!(s.shape(), crate::Shape::Planned { size: 25 });
+    assert!(std::sync::Arc::ptr_eq(&s, &model.sample_statement(planned, Some(25)).unwrap()), "planned once");
+    // Another size is another statement; no size is the field's own.
+    assert_ne!(model.sample_statement(planned, Some(26)).unwrap().sql, s.sql);
+    assert_eq!(model.sample_statement(planned, None).unwrap().sample_size, Some(planned.sample_size));
+    assert!(model.sample_statement(planned, Some(0)).is_err() && model.sample_statement(planned, Some(20_001)).is_err());
+
+    let theirs = model.sample_statement(field(own_id), Some(25)).expect("it resolves");
+    assert_eq!(theirs.sql, own, "byte for byte");
+    assert_eq!((theirs.own_sql, theirs.sample_size, theirs.shape()), (true, None, crate::Shape::Own));
+    // A server that does not run a sample_sql says so.
+    let mut marked = field(own_id).clone();
+    marked.enable_sampling = true;
+    assert!(model.sampling_of(&marked, true).is_ok());
+    assert!(model.sampling_of(&marked, false).unwrap_err().message.contains("ZSQL_SAMPLE_SQL"));
+
+    assert_eq!(model.sample_expiry_of(planned, &s.datasource_uid), (zsql_semantic::SampleExpiry::DEFAULT, "default"));
+    assert!(model.autosample_of(&s.datasource_uid));
 }

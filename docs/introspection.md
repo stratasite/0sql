@@ -13,6 +13,13 @@ replaces it is narrower and still worth saying: **0sql connects to
 read, from the machine you run it on; the hosted service holds no
 warehouse credentials.** That stays true through everything below.
 
+(2026-12-03: sampling moved to the server, and what this document says
+of it is history. `zsql sample` no longer reads a warehouse, there is no
+`samples/values.jsonl.gz`, nothing of a sample is deployed, and a
+`sample_sql` is run by the server exactly as written. `docs/sampling.md`
+is the plan of record for sampling; the catalog and generation parts
+below stand.)
+
 (2026-11-23: the server now reads a warehouse's catalog too, for a
 caller with no project directory. A deploy now keeps every key of a
 datasource's entry, not only name, adapter and tier, and a probe

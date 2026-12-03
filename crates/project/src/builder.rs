@@ -15,7 +15,6 @@ use zsql_spec::expr::ParsedExpression;
 use crate::error::{invalid, Error, Result};
 use crate::load::{Loaded, ProjectTest};
 use crate::uid::{parameterize, Slugs};
-use crate::values;
 use crate::yaml::{as_map, bool_of, get, int_of, read_yaml, str_of, strs_of, yaml_to_json};
 
 struct PendingExpression {
@@ -124,6 +123,7 @@ const FIELD_KEYS: &[&str] = &[
     "enable_sampling",
     "sample_size",
     "sample_sql",
+    "sample_expiry",
 ];
 const EXPRESSION_KEYS: &[&str] = &["sql", "array", "lookup", "primary_key"];
 const JOIN_KEYS: &[&str] = &["left", "right", "sql", "cardinality", "join", "allow_measure_expansion", "description"];
@@ -332,6 +332,16 @@ impl<'d> Builder<'d> {
                     return Err(invalid(&file, format!("Datasource errors: week_start_day '{other}' should be sunday or monday ({name})")))
                 }
             };
+            // How its samples are kept: read by the server, and checked
+            // here so a mistake is a refusal at load and not a sample
+            // that never expires.
+            if get(d, "sample_expiry").is_some() {
+                let text = str_of(d, "sample_expiry").or_else(|| int_of(d, "sample_expiry").map(|n| n.to_string())).unwrap_or_default();
+                zsql_semantic::SampleExpiry::parse(&text).map_err(|e| invalid(&file, format!("Datasource errors: {e} ({name})")))?;
+            }
+            if get(d, "autosample").is_some() && bool_of(d, "autosample").is_none() {
+                return Err(invalid(&file, format!("Datasource errors: autosample should be true or false ({name})")));
+            }
             if self.datasources.iter().any(|x| x.uid == uid) {
                 return Err(invalid(&file, format!("datasource key {uid} is repeated")));
             }
@@ -555,6 +565,14 @@ impl<'d> Builder<'d> {
             let most = zsql_semantic::MAX_SAMPLE_SIZE;
             return Err(invalid(file, format!("Field {name} errors: sample_size {sample_size} is not between 1 and {most}")));
         }
+        let sample_expiry = match get(fm, "sample_expiry") {
+            None => None,
+            Some(_) => {
+                let text = str_of(fm, "sample_expiry").or_else(|| int_of(fm, "sample_expiry").map(|n| n.to_string())).unwrap_or_default();
+                let read = zsql_semantic::SampleExpiry::parse(&text).map_err(|e| invalid(file, format!("Field {name} errors: {e}")))?;
+                Some(read.to_string())
+            }
+        };
         let grains = strs_of(fm, "grains").into_iter().map(|g| g.to_lowercase()).collect::<Vec<_>>();
         if let Some(bad) = grains.iter().find(|g| !DATE_GRAINS.contains(&g.as_str())) {
             return Err(invalid(file, format!("Field {name} errors: Grains contains invalid values: {bad}")));
@@ -635,6 +653,7 @@ impl<'d> Builder<'d> {
                     enable_sampling: false,
                     sample_size,
                     sample_sql: None,
+                    sample_expiry: None,
                     synonyms: vec![],
                     description: None,
                     rank: 0,
@@ -698,6 +717,9 @@ impl<'d> Builder<'d> {
             if let Some(q) = str_of(fm, "sample_sql") {
                 spoke.push(("sample_sql", q));
             }
+            if let Some(e) = &sample_expiry {
+                spoke.push(("sample_expiry", e.clone()));
+            }
             if let Some(f) = &format {
                 spoke.push(("format", f.to_string()));
             }
@@ -735,6 +757,9 @@ impl<'d> Builder<'d> {
             }
             if let Some(q) = str_of(fm, "sample_sql") {
                 f.sample_sql = Some(q);
+            }
+            if sample_expiry.is_some() {
+                f.sample_expiry = sample_expiry;
             }
             if !synonyms.is_empty() {
                 f.synonyms = synonyms;
@@ -1524,25 +1549,10 @@ impl<'d> Builder<'d> {
         let t = std::time::Instant::now();
         let snapshot = self.snapshot();
         self.phases.push(("snapshot", t.elapsed().as_micros()));
-        let t = std::time::Instant::now();
-        let values_path = [self.dir.join("samples").join(values::FILE_NAME), self.dir.join(values::FILE_NAME)]
-            .into_iter()
-            .find(|p| p.exists())
-            .unwrap_or_else(|| self.dir.join("samples").join(values::FILE_NAME));
-        self.sources.push(values_path.clone());
         // An import shared by many tables was read once per table.
         let mut seen = HashSet::new();
         self.sources.retain(|p| seen.insert(p.clone()));
-        let values = match values::ValueCatalog::read(&values_path) {
-            Ok(v) => v,
-            Err(e) => {
-                let mut warnings = self.warnings;
-                warnings.push(format!("{}: {e}", values::FILE_NAME));
-                return Loaded { snapshot, warnings, tests: self.tests, values: None, sources: self.sources, phases: self.phases };
-            }
-        };
-        self.phases.push(("values", t.elapsed().as_micros()));
-        Loaded { snapshot, warnings: self.warnings, tests: self.tests, values, sources: self.sources, phases: self.phases }
+        Loaded { snapshot, warnings: self.warnings, tests: self.tests, sources: self.sources, phases: self.phases }
     }
 }
 

@@ -177,7 +177,7 @@ curl -N \
 ```
 {"event":"unpacked","bytes":12841,"entries":49,"ms":3}
 {"event":"loaded","ms":38}
-{"event":"compiled","tables":33,"fields":380,"joins":58,"paths":1212,"policies":0,"values":0,"tests":2,"ms":45}
+{"event":"compiled","tables":33,"fields":380,"joins":58,"paths":1212,"policies":0,"sampled":0,"tests":2,"ms":45}
 {"event":"test","name":"store sales price by date","status":"passed","ms":50}
 {"event":"tested","passed":2,"failed":0,"ms":50}
 {"event":"kept","archive":"deploys/acme/shop/main/acme-shop-main-20261126T153012.123Z.zip","ms":71}
@@ -506,7 +506,7 @@ Everything the server keeps lives in one data directory: `--data-dir`,
 
 | | |
 |---|---|
-| `<org>/<project>/<branch>/` | a deployed branch: the compiled model (`snapshot.json.gz`), its tests and sampled values. `default/` is the org of a deploy that names none, and is made at startup |
+| `<org>/<project>/<branch>/` | a deployed branch: the compiled model (`snapshot.json.gz`), and its tests. `default/` is the org of a deploy that names none, and is made at startup |
 | `<org>/<project>/<branch>/secrets.json` | the secrets the branch's datasources were deployed with, in the clear, readable by the server's user alone; absent when there are none |
 | `lock` | held by the running server; its pid, address and public URL, which `zsql server status` reads |
 | `.cache/results/` | the rows of each run the server made: gzipped JSON lines (`rows.jsonl.gz`) and their layout (`rows.json`) each |

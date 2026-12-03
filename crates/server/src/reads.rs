@@ -237,7 +237,9 @@ pub(crate) async fn values(
 pub(crate) fn values_of(app: &Shared, org: &str, uid: &str, branch: &str, dim: &str, q: &str) -> Result<Value, ApiError> {
     let d = app.model(org, uid, branch)?;
     check_term(q)?;
-    Ok(d.values_of(dim, q)?)
+    let field = d.dimension(dim)?;
+    d.sampling_of(field, true)?;
+    Err(ApiError(StatusCode::NOT_FOUND, "NoSample", format!("no sample of {} has been made yet", field.name)))
 }
 
 pub(crate) async fn test(

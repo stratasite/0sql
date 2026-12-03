@@ -267,7 +267,13 @@ impl Side for Session {
     }
 
     fn values(&mut self, dim: &str) -> Result<Value> {
-        Ok(self.model.values_of(dim, "").map_err(Refusal::from)?)
+        // The dimension is resolved here so a wrong name is told so;
+        // the values themselves are a server's to sample and serve.
+        let field = self.model.dimension(dim).map_err(Refusal::from)?;
+        anyhow::bail!(
+            "{} has no values here: a server samples a dimension's values, and this is the model on disk. Ask a server with -r.",
+            field.name
+        )
     }
 
     fn explore(&mut self, query: &Query, context: Option<&Value>, term: Option<&str>) -> Result<Value> {
