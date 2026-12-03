@@ -25,6 +25,8 @@ const USER_AGENT: &str = concat!("zsql/", env!("CARGO_PKG_VERSION"));
 const MAX_WAIT_SECS: u64 = 50;
 
 pub struct Databricks {
+    /// A cancel asked of this connection, which its wait looks at.
+    stop: crate::source::Stop,
     agent: ureq::Agent,
     base: String,
     conn: Connection,
@@ -83,6 +85,7 @@ impl Databricks {
         }
         let note = http::plain(conn, &base, "databricks")?;
         Ok(Databricks {
+            stop: Default::default(),
             agent: http::agent(conn)?,
             base: base.trim_end_matches('/').to_string(),
             conn: conn.clone(),
@@ -200,6 +203,10 @@ impl Databricks {
         let deadline = Instant::now() + self.conn.timeout();
         let mut wait = Duration::from_secs(1);
         loop {
+            if self.stop.asked() {
+                let _ = self.request(http::Method::Post, &format!("{url}/cancel"), None);
+                return Err(crate::source::Stop::error(&self.conn.uid));
+            }
             if Instant::now() >= deadline {
                 let _ = self.request(http::Method::Post, &format!("{url}/cancel"), None);
                 return Err(Error::Query(
@@ -207,7 +214,7 @@ impl Databricks {
                     format!("still running after {}s; cancelled (query_timeout)", self.conn.timeout().as_secs()),
                 ));
             }
-            std::thread::sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
+            self.stop.sleep(wait.min(deadline.saturating_duration_since(Instant::now())));
             wait = (wait * 2).min(Duration::from_secs(5));
             let (status, text) = self.request(http::Method::Get, &url, None)?;
             if status != 200 {
@@ -332,6 +339,15 @@ struct Link {
 }
 
 impl Source for Databricks {
+    fn canceller(&self) -> Option<crate::Canceller> {
+        Some(self.stop.canceller())
+    }
+
+    fn set_timeout(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.conn.query_timeout = Some(crate::connection::timeout_secs(timeout));
+        Ok(())
+    }
+
     fn query(&mut self, sql: &str, max_rows: usize) -> Result<Rows> {
         self.conn.access.check(sql)?;
         let mut kept = Capped::new(&self.conn.uid, max_rows);

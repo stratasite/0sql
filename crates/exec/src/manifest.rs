@@ -1,11 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const MANIFEST_FORMAT: u32 = 2;
-/// What this build writes.
-pub const ROWS_FORMAT: &str = "arrow";
-/// What builds before 0.7 wrote, still read.
-pub const ROWS_FORMAT_TEXT: &str = "jsonl.gz";
+pub const MANIFEST_FORMAT: u32 = 3;
+/// What this build writes and reads: JSON lines in gzip members, with
+/// their layout beside them. A result in any other format is a miss.
+pub const ROWS_FORMAT: &str = "jsonl.gz-members";
 
 /// What a stored result is: the question, where it ran, what came back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,19 +48,21 @@ pub struct Manifest {
     pub columns: Vec<Column>,
     pub rows_format: String,
     pub timings: Timings,
-    pub cache_ttl_secs: u64,
+    /// How long it answers, in seconds; `-1` never expires.
+    pub cache_ttl_secs: i64,
     pub lineage: Lineage,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
-    /// The model's data type when the column is a field of the model.
+    /// The model's data type when the column is a field of the model, or
+    /// the type a calculation declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_type: Option<String>,
-    /// `model` or `unknown`: where `data_type` came from.
+    /// `model`, `calculation` or `unknown`: where `data_type` came from.
     pub source: String,
     /// The type the rows are stored in, as Arrow names it: what the
     /// transport said the warehouse returned, or `Utf8` when it only
@@ -70,6 +71,21 @@ pub struct Column {
     pub arrow_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_uid: Option<String>,
+    /// A truncated date's grain, and an extracted part's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract: Option<String>,
+    /// How a client shows the column: the plan's, never applied here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<serde_json::Value>,
+    /// `projection`, `decorator`, `field` or `default`: who said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_type: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

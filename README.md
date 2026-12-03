@@ -150,12 +150,13 @@ the model, joins and security in about ten minutes.
   fields; a near miss is corrected and reported.
 - **Runs it, when you want it to.** The server runs the statement it
   planned on the datasource the plan chose and returns typed rows, as
-  JSON or Arrow, now or by an id to ask again with. Or it only plans,
+  JSON, NDJSON or CSV, now or by an id to ask again with. Or it only plans,
   and you run the statement yourself: nothing connects until a run is
   asked for.
 - **Remembers the answer.** A result answers the same question again
-  until the datasource's `cache_ttl` passes, or until you say a table
-  it read has changed.
+  until its `cache_ttl` passes (the datasource's, or the request's:
+  `30m`, `1h`, `-1` for never), or until you say a table it read has
+  changed.
 - **Works with agents.** `POST /mcp` offers the same reads as MCP
   tools, so an agent plans against the model instead of guessing at the
   schema, and can be given tools to run what it plans. The shorthand (`country, revenue, country =
@@ -188,8 +189,9 @@ still take on, and `fields`, `tables` and `values` read the catalog.
 1. The run is recorded before anything else, as `queued`.
 2. A stored result that still answers is returned. An identical run
    already in flight is joined rather than started twice.
-3. Otherwise it takes one of `ZSQL_CONCURRENT_RUNS` seats, or waits in
-   a queue with an end.
+3. Otherwise it takes one of `ZSQL_CONCURRENT_RUNS` seats, and one of
+   its datasource's `max_concurrent_queries`, or waits; a restart keeps
+   what waits. Its `query_timeout` counts the wait.
 4. The statement runs on the datasource, under its `query_timeout`,
    with the credential the request sent or the one the datasource was
    deployed with. Rows go to disk a batch at a time, so a
@@ -197,7 +199,7 @@ still take on, and `fields`, `tables` and `values` read the catalog.
 5. The request waits `query_wait_time` (ten seconds unless the
    datasource says). Ready in time, the rows are in the answer.
    Otherwise the answer is the id, and `GET /results/{id}` returns the
-   rows a page at a time, or whole as Arrow; `DELETE` cancels.
+   rows a page at a time, or whole as NDJSON or CSV; `DELETE` cancels.
 
 `POST .../sql-exec` runs one statement of the caller's own, as
 written. It is never cached and it may write: what a credential may do
@@ -206,7 +208,9 @@ is the database's to enforce, not the server's.
 **The cache.** A result is found by the project and the planned
 statement, which already carries the row policies; not by the user or
 the credential. `fresh: true` runs anyway, `cache_ttl: 0` on a
-datasource keeps nothing, and `POST /cache/invalidate` with a
+datasource keeps nothing and refuses a request to cache, `cache_ttl` on a request (`1800`, `30m`,
+`1h`, `10d`, `-1` for never) keeps that result as long as it says and
+is answered only by a result that young, and `POST /cache/invalidate` with a
 datasource and the tables that changed stops every result that read
 them from answering.
 
@@ -215,7 +219,8 @@ projects of several. Every route above is also served under
 `/orgs/{org}`; without the prefix the org is `default`. Nothing
 crosses: a listing, a stored result, an invalidation and a warehouse
 connection are one org's. An org is a directory of the data directory
-and nothing more, and `zsql` reads it from `org:` in `project.yml` or
+and nothing more, made by `POST /orgs` (or by hand) and never by a deploy, removed by
+`DELETE /orgs/{org}` only when empty (`default` always exists), and `zsql` reads it from `org:` in `project.yml` or
 `--org`.
 
 **Credentials.** On your machine a datasource is its entry in
@@ -229,14 +234,9 @@ request that sends a secret of its own connects with that and nothing
 else. A later deploy that carries none keeps what the branch had, so a
 pipeline can deploy without holding the secret.
 
-**A record of each deploy.** With `ZSQL_OBJECT_STORE` set, every
-deploy is also kept there as a zip: the project files, the compiled
-model and what the deploy answered, with every secret left out.
-
-**More than one node.** With `ZSQL_DB` the records of runs live in a
-Postgres table every node shares, and with `ZSQL_OBJECT_STORE` the
-results live in S3, GCS, Azure or a directory, with a size-limited copy
-on each node. Without them a server keeps both on its own disk.
+**One server.** A server keeps the records of runs and their results
+on its own disk. Clustered mode, several servers sharing them, is a
+later upgrade.
 
 **Reaching a warehouse.** Postgres, Redshift, MySQL and SQL Server
 over their wire protocols; Snowflake, BigQuery, Databricks, Trino,

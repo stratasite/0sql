@@ -34,7 +34,7 @@ pub struct ServeArgs {
     /// Where deployed models live; $ZSQL_HOME/data when neither this nor the variable says.
     #[arg(long, env = "ZSQL_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
-    /// Allow listening beyond the loopback, for a server other machines reach: a node of a cluster, or one behind a proxy elsewhere. The server asks nobody who they are: anyone who can reach the port deploys, removes and runs statements.
+    /// Allow listening beyond the loopback, for a server other machines reach, such as one behind a proxy elsewhere. The server asks nobody who they are: anyone who can reach the port deploys, removes and runs statements.
     #[arg(long, env = "ZSQL_OPEN", value_parser = clap::builder::BoolishValueParser::new())]
     pub open: bool,
     /// Serve only the data directory, even inside a project.
@@ -72,42 +72,47 @@ impl ServeArgs {
             ("ZSQL_ADMIT_EXPLORE", &mut a.explore),
             ("ZSQL_ADMIT_HEAVY", &mut a.heavy),
             ("ZSQL_ADMIT_PROBE", &mut a.probe),
+            ("ZSQL_ADMIT_PREP", &mut a.prep),
         ] {
             if let Some(v) = var(name) {
                 *slot = number(&v, name)?;
             }
         }
-        // The statements the server runs: how many at once, how many
-        // may wait, and the row limit a request with none is given.
+        // The statements the server runs: how many at once, how many of
+        // one datasource's, how long a job is kept once it has ended, and
+        // the row limit a request with none is given. Nothing caps the
+        // queue: a job's deadline, its time queued included, does.
         if let Some(v) = var("ZSQL_CONCURRENT_RUNS") {
             cfg.runs.concurrent = number(&v, "ZSQL_CONCURRENT_RUNS")?;
         }
-        if let Some(v) = var("ZSQL_QUEUE_MAX") {
-            cfg.runs.queue_max = number(&v, "ZSQL_QUEUE_MAX")?;
+        if let Some(v) = var("ZSQL_MAX_CONCURRENT_QUERIES") {
+            cfg.runs.max_concurrent_queries = number(&v, "ZSQL_MAX_CONCURRENT_QUERIES")?.clamp(1, u32::MAX as usize) as u32;
+        }
+        if let Some(v) = var("ZSQL_JOB_RETENTION") {
+            cfg.runs.retention = span(&v, "ZSQL_JOB_RETENTION")?;
+        }
+        // The key a request's own credential is sealed with while its job
+        // waits; without it, a key file in the data directory.
+        if let Some(v) = var("ZSQL_SECRET_KEY") {
+            zsql_exec::SecretKey::parse(&v).map_err(anyhow::Error::msg)?;
+            cfg.runs.secret_key = Some(v);
         }
         if let Some(v) = var("ZSQL_DEFAULT_SQL_LIMIT") {
             cfg.runs.default_sql_limit = Some(number(&v, "ZSQL_DEFAULT_SQL_LIMIT")? as u64).filter(|n| *n > 0);
         }
-        // Where the records of runs are kept: a Postgres, when one is
-        // named. The password is a variable and never a flag.
-        if let Some(url) = var("ZSQL_DB") {
-            let need = |name: &str| var(name).with_context(|| format!("ZSQL_DB is set, and so {name} must be"));
-            cfg.runs.db = Some(zsql_exec::PostgresSettings {
-                url,
-                user: need("ZSQL_DB_USER")?,
-                password: zsql_datasource::Secret::new(need("ZSQL_DB_PASSWORD")?),
-            });
-        }
-        // Where results are kept for every node to read. Its options are
-        // its own variables, named for the store's and handed to it by
-        // name: the cloud's own variables are a warehouse login to two
-        // adapters, and are never read for this.
-        if let Some(url) = var("ZSQL_OBJECT_STORE") {
-            let options = std::env::vars()
-                .filter_map(|(name, value)| Some((name.strip_prefix("ZSQL_OBJECT_STORE_")?.to_lowercase(), value)))
-                .filter(|(_, value)| !value.is_empty())
-                .collect();
-            cfg.runs.object_store = Some((url, options));
+        // A Postgres for the records of runs and an object store for
+        // their rows are clustered mode's, which this build does not
+        // offer. A server set up for it refuses to start rather than come
+        // up as a single node its operator believes is clustered.
+        let clustered: Vec<String> =
+            std::env::vars().filter(|(name, value)| clustered_variable(name) && !value.trim().is_empty()).map(|(name, _)| name).collect();
+        if !clustered.is_empty() {
+            bail!(
+                "{} {} set, and clustered mode is not available in this build: unset {} to run a single server",
+                clustered.join(", "),
+                if clustered.len() == 1 { "is" } else { "are" },
+                if clustered.len() == 1 { "it" } else { "them" },
+            );
         }
         if let Some(v) = var("ZSQL_LOCAL_CACHE_MAX_PERCENT") {
             let percent = number(&v, "ZSQL_LOCAL_CACHE_MAX_PERCENT")?;
@@ -124,6 +129,33 @@ impl ServeArgs {
         }
         if let Some(v) = var("ZSQL_CACHE_SWEEP_SECS") {
             cfg.runs.cache_sweep = Duration::from_secs(number(&v, "ZSQL_CACHE_SWEEP_SECS")?.max(1) as u64);
+        }
+        // Data prep: on unless turned off, and bounded.
+        match var("ZSQL_DATASETS").as_deref().map(str::trim) {
+            Some("off" | "0" | "false" | "no") => cfg.datasets = None,
+            Some("on" | "1" | "true" | "yes") | None => {}
+            Some(other) => bail!("ZSQL_DATASETS is on or off; it is {other}"),
+        }
+        if let Some(d) = cfg.datasets.as_mut() {
+            if let Some(v) = var("ZSQL_DATASET_MAX_ROWS") {
+                d.max_rows = number(&v, "ZSQL_DATASET_MAX_ROWS")?;
+            }
+            if let Some(v) = var("ZSQL_DATASET_MAX_BYTES") {
+                d.max_bytes = number(&v, "ZSQL_DATASET_MAX_BYTES")? as u64;
+            }
+            if let Some(v) = var("ZSQL_PREP_MEMORY") {
+                d.engine.memory = v;
+            }
+            if let Some(v) = var("ZSQL_PREP_THREADS") {
+                d.engine.threads = number(&v, "ZSQL_PREP_THREADS")?;
+            }
+            // How long a data prep run may take, time queued included.
+            if let Some(v) = var("ZSQL_PREP_TIMEOUT") {
+                d.run_timeout = span(&v, "ZSQL_PREP_TIMEOUT")?;
+            }
+            if let Some(v) = var("ZSQL_PREP_AT_ONCE") {
+                d.at_once = number(&v, "ZSQL_PREP_AT_ONCE")?.max(1);
+            }
         }
         let tools = var("ZSQL_MCP_TOOLS").map(|v| v.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect());
         cfg.mcp = McpSettings::new(file("ZSQL_MCP_PROMPTS")?.as_deref(), file("ZSQL_MCP_SPEC_SCHEMA")?.as_deref(), tools)
@@ -160,6 +192,9 @@ pub enum ServerCommand {
         args: ServeArgs,
     },
     /// Stop the background server (SIGTERM, then wait for it to finish).
+    /// Data prep jobs still running after a grace period are marked
+    /// interrupted by the stop; nothing is resumed, the application
+    /// sends again what it wants run.
     Stop,
     /// Whether the background server is running, and whether it answers;
     /// also whether a foreground `zsql serve` holds the data directory.
@@ -191,8 +226,33 @@ fn home() -> Result<PathBuf> {
 
 // ---------------------------------------------------- the environment
 
+/// A variable of clustered mode: `ZSQL_DB` and its user and password,
+/// `ZSQL_OBJECT_STORE` and its options.
+fn clustered_variable(name: &str) -> bool {
+    name == "ZSQL_DB" || name.starts_with("ZSQL_DB_") || name.starts_with("ZSQL_OBJECT_STORE")
+}
+
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// A length of time as a variable spells it: seconds, or a number with
+/// `s`, `m`, `h` or `d`.
+fn span(v: &str, name: &str) -> Result<Duration> {
+    let v = v.trim();
+    let (digits, unit) = match v.char_indices().last() {
+        Some((at, c)) if c.is_ascii_alphabetic() => (&v[..at], c.to_ascii_lowercase()),
+        _ => (v, 's'),
+    };
+    let n: u64 = digits.trim().parse().with_context(|| format!("{name}: {v:?} is not a length of time, as 3600, 30m, 12h or 30d"))?;
+    let secs = match unit {
+        's' => n,
+        'm' => n * 60,
+        'h' => n * 3600,
+        'd' => n * 86_400,
+        _ => bail!("{name}: {v:?} is not a length of time, as 3600, 30m, 12h or 30d"),
+    };
+    Ok(Duration::from_secs(secs))
 }
 
 fn number(v: &str, name: &str) -> Result<usize> {
@@ -497,8 +557,9 @@ fn start(args: ServeArgs, at: Where) -> Result<()> {
     Ok(())
 }
 
-/// SIGTERM, which finishes what is in flight; then, if the server has
-/// not gone in fifteen seconds, SIGKILL, since a request that long is
+/// SIGTERM, which finishes what is in flight and interrupts the data
+/// prep jobs still running after their grace; then, if the server has
+/// not gone in twenty seconds, SIGKILL, since a request that long is
 /// not worth a server that cannot be stopped.
 fn stop() -> Result<()> {
     let Some(s) = running()? else {
@@ -511,19 +572,19 @@ fn stop() -> Result<()> {
     let t0 = Instant::now();
     let mut killed = false;
     while alive(s.pid) {
-        if !killed && t0.elapsed() > Duration::from_secs(15) {
+        if !killed && t0.elapsed() > Duration::from_secs(20) {
             #[cfg(unix)]
             signal(s.pid, libc::SIGKILL);
             killed = true;
         }
-        if t0.elapsed() > Duration::from_secs(20) {
+        if t0.elapsed() > Duration::from_secs(25) {
             bail!("process {} has not stopped", s.pid);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     let _ = std::fs::remove_file(pid_file()?);
     if killed {
-        println!("killed process {} after 15 s; it did not finish on its own", s.pid);
+        println!("killed process {} after 20 s; it did not finish on its own", s.pid);
     } else {
         println!("stopped process {}", s.pid);
     }

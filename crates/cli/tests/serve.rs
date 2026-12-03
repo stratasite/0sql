@@ -263,7 +263,8 @@ fn inside_a_project_it_serves_that_project_and_minus_r_reaches_it() {
 
 /// A project that names an org in project.yml is deployed under it and
 /// asked for under it, with no flag; `--org` asks another org, which
-/// has nothing of this one's.
+/// was never made. `serve` makes no org: a deploy never does, so acme
+/// is made first, here as an operator would, by its folder.
 #[cfg(unix)]
 #[test]
 fn a_project_with_an_org_is_deployed_and_asked_for_under_it() {
@@ -273,6 +274,7 @@ fn a_project_with_an_org_is_deployed_and_asked_for_under_it() {
     let yml = project.join("project.yml");
     std::fs::write(&yml, format!("{}\norg: acme\n", std::fs::read_to_string(&yml).unwrap().trim_end())).unwrap();
     let data = root.path("data");
+    std::fs::create_dir_all(data.join("acme")).unwrap();
     let s = Server::start(&project, &root.path("home"), &["--data-dir", data.to_str().unwrap()]);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !get(&s.addr, "/orgs/acme/projects").1.contains("\"grocery-store\"") {
@@ -299,7 +301,7 @@ fn a_project_with_an_org_is_deployed_and_asked_for_under_it() {
     let none = run(&["list", "--org", "default"]);
     assert!(none.status.success() && !said(&none).contains("grocery-store"), "{}", said(&none));
     let elsewhere = run(&["status", "-r", "--branch", "main", "--org", "globex"]);
-    assert!(!elsewhere.status.success() && said(&elsewhere).contains("in org globex"), "{}", said(&elsewhere));
+    assert!(!elsewhere.status.success() && said(&elsewhere).contains("no org globex"), "{}", said(&elsewhere));
 
     let (status, _) = s.stop();
     assert!(status.success());
@@ -366,6 +368,19 @@ fn a_bind_beyond_the_loopback_has_to_be_meant_and_then_anyone_who_reaches_it_dep
     let out = run(&["remove", "--branch", "staging", "--yes"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!get(&addr, "/projects").1.contains("\"staging\""));
+
+    // The whole project: every branch of it goes, and naming a branch
+    // beside --all-branches is refused before anything is sent.
+    let out = run(&["deploy", "--branch", "staging"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&["undeploy", "--all-branches", "--branch", "staging", "--yes"]);
+    assert!(!out.status.success(), "--all-branches and --branch together are refused");
+    assert!(get(&addr, "/projects").1.contains("\"staging\""));
+    let out = run(&["undeploy", "--all-branches", "--yes"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("\"main\"") && said.contains("\"staging\""), "{said}");
+    assert!(!get(&addr, "/projects").1.contains("\"grocery-store\""));
 
     let (status, said) = s.stop();
     assert!(status.success());
@@ -506,12 +521,11 @@ fn a_background_server_is_found_whatever_its_log_says() {
     }
 }
 
-/// A server told to keep its records in a database says what it still
-/// needs, or why it could not reach it, and does not come up keeping
-/// them somewhere else.
+/// The settings of the queue are checked before anything is served: a
+/// secret key that is not one, and a keeping time that is not a time.
 #[test]
-fn a_database_for_the_records_is_all_there_or_the_server_does_not_start() {
-    let root = Scratch::new("db");
+fn settings_of_the_queue_that_are_not_what_they_say_are_refused() {
+    let root = Scratch::new("queue-settings");
     let serve = |env: &[(&str, &str)]| {
         let mut cmd = zsql();
         cmd.args(["serve", "--bind", "127.0.0.1:0", "--no-project", "--data-dir", root.path("data").to_str().unwrap()])
@@ -522,65 +536,47 @@ fn a_database_for_the_records_is_all_there_or_the_server_does_not_start() {
         let out = cmd.output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string())
     };
-    let (code, err) = serve(&[("ZSQL_DB", "db.internal/zsql")]);
+    let (code, err) = serve(&[("ZSQL_SECRET_KEY", "hunter2")]);
     assert_eq!(code, Some(1));
-    assert!(err.contains("ZSQL_DB_USER"), "{err}");
-    let (code, err) = serve(&[("ZSQL_DB", "db.internal/zsql"), ("ZSQL_DB_USER", "zsql")]);
+    assert!(err.contains("ZSQL_SECRET_KEY is 64 hex digits") && !err.contains("hunter2"), "{err}");
+    let (code, err) = serve(&[("ZSQL_JOB_RETENTION", "a while")]);
     assert_eq!(code, Some(1));
-    assert!(err.contains("ZSQL_DB_PASSWORD"), "{err}");
-    let (code, err) = serve(&[("ZSQL_DB", "ada:pw@db.internal/zsql"), ("ZSQL_DB_USER", "zsql"), ("ZSQL_DB_PASSWORD", "s3cret")]);
-    assert_eq!(code, Some(1));
-    assert!(err.contains("ZSQL_DB carries no user or password") && !err.contains("s3cret"), "{err}");
-    // Nothing listens there: the server says so and stops.
-    let (code, err) = serve(&[("ZSQL_DB", "127.0.0.1:1/zsql?sslmode=disable"), ("ZSQL_DB_USER", "zsql"), ("ZSQL_DB_PASSWORD", "s3cret")]);
-    assert_eq!(code, Some(1));
-    assert!(err.contains("ZSQL_DB") && !err.contains("listening on") && !err.contains("s3cret"), "{err}");
+    assert!(err.contains("ZSQL_JOB_RETENTION") && err.contains("30d"), "{err}");
 }
 
-/// With the table there, the server comes up keeping its records in
-/// it, says so, and stops cleanly.
+/// Clustered mode is not in this build: a server given its variables,
+/// any of them, refuses to start and names them, rather than come up
+/// as a single node someone believes is clustered.
 #[test]
-#[ignore = "needs the Postgres the Sources step brings up"]
-fn a_server_keeps_its_records_in_postgres() {
-    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
-    let url = format!("{}:{}/{}?sslmode=disable", var("ZSQL_TEST_PG_HOST"), var("ZSQL_TEST_PG_PORT"), var("ZSQL_TEST_PG_DB"));
-    let settings = zsql_exec::PostgresSettings {
-        url: url.clone(),
-        user: var("ZSQL_TEST_PG_USER"),
-        password: zsql_datasource::Secret::new(var("ZSQL_TEST_PG_PASSWORD")),
-    };
-    zsql_exec::Postgres::connect(&settings).unwrap().batch_execute(include_str!("../../../ops/zsql_results.sql")).unwrap();
-
-    let root = Scratch::new("db-up");
-    let mut child = zsql()
-        .args(["serve", "--bind", "127.0.0.1:0", "--no-project", "--data-dir", root.path("data").to_str().unwrap()])
-        .env("ZSQL_HOME", root.path("home"))
-        .env("ZSQL_DB", &url)
-        .env("ZSQL_DB_USER", var("ZSQL_TEST_PG_USER"))
-        .env("ZSQL_DB_PASSWORD", var("ZSQL_TEST_PG_PASSWORD"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stderr = BufReader::new(child.stderr.take().unwrap());
-    let mut said = String::new();
-    loop {
-        let mut line = String::new();
-        assert!(stderr.read_line(&mut line).unwrap() > 0, "ended early:\n{said}");
-        said.push_str(&line);
-        if line.contains("listening on") {
-            break;
+fn a_server_set_up_for_clustered_mode_does_not_start() {
+    let root = Scratch::new("clustered");
+    let serve = |env: &[(&str, &str)]| {
+        let mut cmd = zsql();
+        cmd.args(["serve", "--bind", "127.0.0.1:0", "--no-project", "--data-dir", root.path("data").to_str().unwrap()])
+            .env("ZSQL_HOME", root.path("home"));
+        for (k, v) in env {
+            cmd.env(k, v);
         }
+        let out = cmd.output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    for env in [
+        &[("ZSQL_DB", "db.internal/zsql")][..],
+        &[("ZSQL_DB_PASSWORD", "s3cret")],
+        &[("ZSQL_OBJECT_STORE", "s3://bucket/zsql")],
+        &[("ZSQL_OBJECT_STORE_AWS_REGION", "us-east-1")],
+    ] {
+        let (code, err) = serve(env);
+        assert_eq!(code, Some(1), "{env:?}: {err}");
+        assert!(err.contains(env[0].0) && err.contains("clustered mode is not available"), "{err}");
+        assert!(!err.contains("listening on") && !err.contains("s3cret"), "{err}");
     }
-    assert!(said.contains("the records of runs are kept in the zsql_results table of ZSQL_DB"), "{said}");
-    assert!(!root.path("data/.cache/records").exists(), "and so not on this node's disk");
-    terminate(&child);
-    let status = child.wait().unwrap();
-    let mut rest = String::new();
-    let _ = stderr.read_to_string(&mut rest);
-    assert!(status.success(), "{status}; it said:\n{said}{rest}");
-    assert!(!rest.contains("panicked"), "{rest}");
+    let (code, err) = serve(&[("ZSQL_DB", "db.internal/zsql"), ("ZSQL_DB_USER", "zsql"), ("ZSQL_OBJECT_STORE", "file:///tmp/x")]);
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains("ZSQL_DB") && err.contains("ZSQL_DB_USER") && err.contains("ZSQL_OBJECT_STORE") && err.contains("unset them"),
+        "{err}"
+    );
 }
 
 #[test]

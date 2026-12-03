@@ -8,34 +8,43 @@
 //! See `docs/run.md`.
 //!
 //! The store is a layout, not a database: a result is a directory named
-//! by its cache key holding `rows.arrow` and `manifest.json`, the
-//! manifest written last as the commit marker. Nothing is updated in
-//! place, so a copy of the directory is a copy of the store.
+//! by its cache key holding `rows.jsonl.gz`, `rows.json` and
+//! `manifest.json`, the manifest written last as the commit marker.
+//! Nothing is updated in place, so a copy of the directory is a copy of
+//! the store.
 //!
-//! The rows are an Arrow IPC file: the batches the transport returned,
-//! with the types it knew, LZ4-compressed. Anything that reads Arrow
-//! reads a stored result without this crate, and a result read back is
-//! the result that was written, not text parsed into a guess at it.
-//! Results written before 0.7 are `rows.jsonl.gz`, every cell a string;
-//! they are still read, as `Utf8` columns, and never written.
+//! The rows are kept as the bytes a response sends: JSON lines in gzip
+//! members of a thousand rows, with a layout that says where each member
+//! is and what types the rows were read as (`lines`). A hit sends members
+//! as they lie; a reader that wants Arrow decodes them by the schema. See
+//! `docs/cache-format.md`.
 
 mod engine;
 mod error;
+mod jobs;
 pub mod json;
+mod lines;
 mod manifest;
 mod objects;
 mod postgres;
 mod record;
 mod registry;
+mod requests;
 mod runs;
 mod store;
 
-pub use engine::{cache_key, sha256, CacheStatus, Connector, Engine, Limit, Outcome, RunRequest, DEFAULT_CAP, DEFAULT_TTL};
+pub use engine::{cache_key, sha256, CacheStatus, Connector, Engine, Limit, Outcome, RunRequest, DEFAULT_CAP, DEFAULT_TTL, NEVER_EXPIRES};
+pub use engine::{hostname, parse_rfc3339};
 pub use error::{Error, Result};
-pub use manifest::{Column, Lineage, Manifest, Timings, MANIFEST_FORMAT, ROWS_FORMAT, ROWS_FORMAT_TEXT};
+pub use jobs::{now_ms, Group, JobFilter, JobRow, Jobs, NewPrep, PrepRow, SecretKey, MAX_ATTEMPTS};
+pub use lines::rows_file;
+pub use lines::{layout_file, Layout, Lines, Member, LAYOUT_FILE, MEMBER_ROWS, ROWS_FILE};
+pub use manifest::{Column, Lineage, Manifest, Timings, MANIFEST_FORMAT, ROWS_FORMAT};
 pub use objects::{Objects, PREFIX};
 pub use postgres::{Postgres, Settings as PostgresSettings, TABLE};
+pub use record::reason;
 pub use record::{run_cache_key, Kind, Record, Status, DEFAULT_ORG};
-pub use registry::{Local, Registry, RESTARTED};
-pub use runs::{How, Limits, Opener, Runs, Submit};
-pub use store::{arrow_stream, each_batch, page, rows_file, Store, Stored, Writing};
+pub use registry::Registry;
+pub use requests::{RequestFilter, RequestRow, Requests};
+pub use runs::{How, Limits, Opened, Opener, Resolver, Runs, Submit, RESTARTED};
+pub use store::{page, Store, Stored, Writing};

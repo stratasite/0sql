@@ -456,26 +456,31 @@ impl Model {
             datasource: p.plan.datasource,
             datasource_uid: p.plan.datasource_uid,
             adapter: p.plan.adapter,
+            columns: p.plan.columns,
             corrections: p.corrections,
             spec: p.spec,
             items: p.items,
+            totals: limited(p.plan.totals, p.limit, self.dialects)?,
         })
     }
 
     pub fn explain(&self, req: SqlRequest, check: ShapeCheck) -> Result<ExplainResponse> {
-        let p = self.plan_request(req, true, check)?;
+        let mut p = self.plan_request(req, true, check)?;
         // Before taking `explain` out of the plan, which moves part of it.
         let dialect = self.dialects.get(&p.plan.adapter)?;
         let sql = p.plan.sql_with_limit(p.limit, &dialect)?;
+        let totals = limited(std::mem::take(&mut p.plan.totals), p.limit, self.dialects)?;
         let x = p.plan.explain.unwrap_or_else(|| zsql_planner::Explain { phases: vec![], nodes: vec![] });
         Ok(ExplainResponse {
             sql,
             datasource: p.plan.datasource,
             datasource_uid: p.plan.datasource_uid,
             adapter: p.plan.adapter,
+            columns: p.plan.columns,
             corrections: p.corrections,
             spec: p.spec,
             items: p.items,
+            totals,
             timings: p.timings,
             phases: x.phases,
             nodes: x.nodes,
@@ -556,6 +561,12 @@ impl Model {
                 "data_type": f.data_type, "description": f.description, "synonyms": f.synonyms, "tags": f.tags, "hidden": f.hidden,
                 "tables": self.tables_of(f.id),
             });
+            if let Some(format) = &f.format {
+                v["format"] = format.clone();
+            }
+            if let Some(display) = &f.display_type {
+                v["display_type"] = display.clone();
+            }
             if let Some(s) = score {
                 v["score"] = json!((s * 100.0).round() / 100.0);
             }
@@ -706,4 +717,15 @@ fn write_gz(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     enc.write_all(bytes)?;
     enc.finish()?;
     Ok(())
+}
+
+/// Each level with the detail's row limit, in its own datasource's dialect.
+fn limited(levels: Vec<zsql_planner::LevelPlan>, limit: Option<u64>, dialects: &Dialects) -> Result<Vec<zsql_planner::LevelPlan>> {
+    levels
+        .into_iter()
+        .map(|l| {
+            let dialect = dialects.get(&l.adapter)?;
+            Ok(l.with_limit(limit, &dialect)?)
+        })
+        .collect()
 }

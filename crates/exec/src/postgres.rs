@@ -272,7 +272,10 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
         id: need(0)?,
         kind,
         status,
+        reason: None,
         error: text(3),
+        attempts: 0,
+        parent_id: None,
         row_count: count(4),
         cache_key: text(5),
         dirty: row.get::<_, Option<bool>>(6).unwrap_or(false),
@@ -284,6 +287,7 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
         sql: need(12)?,
         spec: text(13).map(|t| serde_json::from_str(&t)).transpose()?,
         expr: text(14),
+        presentation: None,
         row_limit: count(15),
         hostname: need(16)?,
         object_store_path: text(17),
@@ -293,6 +297,7 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
         finished_at: text(21),
         updated_at: need(22)?,
         cancelled_at: text(23),
+        deadline_at: None,
         expires_at: text(24),
     })
 }
@@ -435,6 +440,27 @@ impl Registry for Postgres {
                     "UPDATE zsql_results SET dirty = true, updated_at = now() \
                      WHERE NOT dirty AND org_uid = $1 AND datasource_uid = $2 AND tables && $3 AND ($4::text IS NULL OR project_uid = $4)",
                     &[&org, &datasource, &tables, &project],
+                )
+                .await
+        })
+        .map(|n| n as usize)
+    }
+
+    fn supersede(&self, newer: &Record) -> Result<usize> {
+        let (Some(key), Some(until)) = (newer.cache_key.clone(), newer.expires_at.clone()) else { return Ok(0) };
+        let (id, never) = (newer.id.clone(), crate::engine::NEVER_EXPIRES.to_string());
+        self.with(move |client| async move {
+            // Every SET reads the row as it was, so a result that never
+            // expired is told apart before its expiry is changed.
+            client
+                .execute(
+                    "UPDATE zsql_results SET \
+                       dirty = dirty OR expires_at >= $4::text::timestamptz, \
+                       expires_at = CASE WHEN expires_at >= $4::text::timestamptz THEN now() ELSE $3::text::timestamptz END, \
+                       updated_at = now() \
+                     WHERE cache_key = $1 AND id <> $2 AND status = 'succeeded' \
+                       AND (expires_at >= $4::text::timestamptz OR expires_at > $3::text::timestamptz)",
+                    &[&key, &id, &until, &never],
                 )
                 .await
         })

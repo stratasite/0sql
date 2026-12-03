@@ -186,7 +186,10 @@ pub struct Projection {
     pub dimension_refs: Vec<String>,
     pub measure_refs: Vec<String>,
     pub projection_refs: Vec<String>,
+    /// How a client shows this column, in `zsql_semantic::presentation`'s
+    /// shapes; absent, the field's own. Neither is read by the planner.
     pub format: Option<Value>,
+    pub display_type: Option<Value>,
     pub decorators: Vec<Decorator>,
     pub parent: Option<String>,
     /// Engine-injected and read-only: rendered, never validated, and not a
@@ -220,11 +223,32 @@ pub struct Filter {
     pub filter_value: Option<String>,
     pub filter_value_end: Option<String>,
     pub top_n_measure: Option<String>,
+    /// The field the filter compares against instead of a value:
+    /// `Event Date > Sold Date`. Where one side is a measure, lowering
+    /// puts it in `field_uid`, so the filter's own field says whether it
+    /// is a HAVING.
+    pub value_field: Option<Operand>,
+    /// `between`'s upper bound, as a field; set exactly when `value_field` is.
+    pub value_end_field: Option<Operand>,
     /// Position among the query's filters, so the WHERE clause order is
     /// the order the spec listed them in.
     pub ordinal: i64,
     /// The field reference as written in a spec; see `Projection::source_ref`.
     pub source_ref: Option<String>,
+}
+
+impl Filter {
+    /// Whether the filter compares its field with another field.
+    pub fn is_comparison(&self) -> bool {
+        self.value_field.is_some()
+    }
+}
+
+/// A field on the value side of a filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operand {
+    pub field_uid: String,
+    pub field_kind: FieldKind,
 }
 
 /// A filter logic tree: `and`/`or` groups over filter refs.
@@ -310,6 +334,22 @@ pub struct Query {
     /// References that resolved to a field by near match rather than
     /// exactly; see [`crate::fuzzy`].
     pub corrections: Vec<crate::fuzzy::Correction>,
+    /// Total levels: the same question with some dimensions dropped. See
+    /// docs/totals.md.
+    pub totals: Vec<Level>,
+}
+
+/// One total level: the dimension projections it keeps; the rest of the
+/// query's dimensions are dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Level {
+    /// The kept projections' `reference`s, in projection order.
+    pub keep: Vec<String>,
+    /// The dimension projections the level drops, by `reference`.
+    pub drop: Vec<String>,
+    /// The kept projections as the spec names them (their display
+    /// aliases), in the same order; what `to_spec` writes back.
+    pub names: Vec<String>,
 }
 
 impl Query {
@@ -326,6 +366,7 @@ impl Query {
             filters: vec![],
             segments: vec![],
             corrections: vec![],
+            totals: vec![],
         }
     }
 }

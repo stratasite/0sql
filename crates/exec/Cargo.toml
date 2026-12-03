@@ -19,15 +19,14 @@ serde_json.workspace = true
 flate2.workspace = true
 thiserror.workspace = true
 sha2 = "0.10"
-# A stored result is an Arrow IPC file. LZ4 because its implementation
-# here is Rust, where zstd's would bring a C library into the build.
-arrow-ipc = { version = "60", features = ["lz4"] }
+# Rows arrive and are read back as Arrow; the schema they were read as
+# is kept beside a stored result as JSON.
 arrow-array = "60"
-arrow-schema = "60"
+arrow-schema = { version = "60", features = ["serde"] }
 arrow-cast = "60"
 # The records of runs in Postgres: the client the datasource crate
 # already has, a pool for it, and a runtime thread to drive them.
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 tokio-postgres = "0.7"
 deadpool-postgres = "0.14"
 # Where a result is kept for every node to read: S3, GCS, Azure, or a
@@ -37,10 +36,15 @@ url = "2"
 futures-util = { version = "0.3", default-features = false }
 # The size of the disk results are kept on.
 libc = "0.2"
+# The jobs of a server, in one file beside its results; the engine is
+# already linked through zsql-datasource.
+rusqlite = { version = "0.41", features = ["bundled"] }
+# A request's own credential, sealed while its job waits.
+ring = "0.17"
 
 [dev-dependencies]
-# A warehouse in a file, for a read that really arrives a batch at a time.
-rusqlite = { version = "0.41", features = ["bundled"] }
+# The cache benchmark measures the Arrow IPC store this one replaced.
+arrow-ipc = { version = "60", features = ["lz4"] }
 
 [lints]
 workspace = true

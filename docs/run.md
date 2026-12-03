@@ -82,8 +82,9 @@ exactly as `sample_one` does. The connect timeout is the transport's
 ten seconds. The statement timeout follows strata's precedence, which
 is the right one for a command that may run a long query: `--timeout`
 for this run, else the datasource's `query_timeout`, else a
-`query_timeout` in `project.yml`, else ten minutes. The catalog and
-sampling reads keep their sixty-second default; a run is a different
+`query_timeout` in `project.yml`, else fifteen minutes, the server's
+default too. The catalog and sampling reads keep their sixty-second
+default; a run is a different
 kind of statement.
 
 **Cancellation.** Ctrl-C must reach the warehouse, not only drop the
@@ -214,7 +215,8 @@ id, created_at, last_used_at, project_uid, branch,
 datasource_uid, adapter, connection_identity (user, account, profile or project; never a secret),
 spec, expr, context_digest,
 sql (as sent, limit included), user_limit, cap, rows, complete, cancelled,
-columns: [{name, data_type, source: model | warehouse | inferred, field_uid}],
+columns: [{name, data_type, source: model | calculation | unknown, arrow_type, field_uid,
+          grain, extract, format, display_type, hidden}],   # see docs/presentation.md
 timings: {plan_us, connect_ms, run_ms, fetch_ms}, bytes_inflated,
 warehouse: {bytes_scanned, query_id} where the API reports them,
 table_versions: {"<schema.table>": "<what the warehouse said>"},
@@ -488,7 +490,7 @@ and `Command::Results` in `main.rs`. `zsql_core::Planned` gains
 ## What strata does that is taken, and what is left
 
 Taken: the key on SQL and datasource; the limit pushed into the SQL;
-the timeout precedence of run, datasource, project, ten minutes;
+the timeout precedence of run, datasource, project, fifteen minutes;
 streaming past a threshold and holding under it; typing at read time
 from the projection's data type; a header-only result keeping its
 columns; the single-flight claim, as a lock file; `purge` as a command;

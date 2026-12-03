@@ -14,15 +14,18 @@
 //! whole by a request that sends a secret of its own (see
 //! `credentials`). The server has no
 //! credential of its own to check: a deploy, a validate, a test run
-//! and a removal are as open as a read, and whoever may do any of them
+//! and a removal, of a branch or a whole project, are as open as a read, and whoever may do any of them
 //! is decided by the service in front.
 //!
 //! A project belongs to an org, and an org is a directory of the data
 //! directory and nothing more: `<org>/<project>/<branch>`. Every route
 //! below, down to `/mcp`, is also served under `/orgs/{org}` for that
 //! org's projects, results and MCP endpoint; without the prefix a
-//! request is for the org `default`. Who may ask for which org is,
-//! like everything else, decided in front.
+//! request is for the org `default`. `default` is made at startup if it
+//! is not there; any other org is made by `POST /orgs` (or by its
+//! folder, made by hand), never by a deploy, so a deploy, or anything
+//! else under `/orgs/{org}`, for an org with no directory is a 404.
+//! Who may ask for which org is, like everything else, decided in front.
 //!
 //! ```text
 //! POST /projects/{uid}/branches/{branch}/deploy       body: tar.gz of the project; tests run, results in the answer
@@ -39,14 +42,22 @@
 //! POST /projects/{uid}/branches/{branch}/datasources/{ds}/tables          {"connection": {...}}  ?q=&schema=&catalog=&limit=&offset=
 //! POST /projects/{uid}/branches/{branch}/datasources/{ds}/tables/{table}  {"connection": {...}}  ?schema=&catalog=
 //! DELETE /projects/{uid}/branches/{branch}
+//! DELETE /projects/{uid}                              the whole project: every branch of it
 //! GET  /projects                                       every deployed branch, ?q=text
 //! POST /projects/{uid}/branches/{branch}/run           {"spec": {...}} or {"expr": "..."}: planned, run, and the rows
 //! POST /projects/{uid}/branches/{branch}/sql-exec      {"datasource": "...", "sql": "..."}: one statement, run as written
-//! GET  /results/{id}                                   a run: its record and a page of rows; DELETE cancels it
+//! GET  /results/{id}                                   a run: its record and a page of rows
+//! GET  /jobs, /jobs/summary, /jobs/{id}                every job of the org: a page, counts, one (see jobs.rs)
+//! POST /jobs/{id}/cancel                               cancel a job for everyone waiting on it: 202
+//! GET  /requests                                       the request log: every request that runs, plans or asks for a run
+//! GET  /status                                         the server's own: seats, connections, disk, the queue
 //! POST /cache/invalidate                               {"datasource": "...", "tables": [...]}: results that read them stop answering
+//! /projects/{uid}/sources|datasets|runs|preview    data prep, beside the model: sources, datasets, runs of graphs (see datasets.rs)
 //! POST /mcp                                            the same reads, as MCP tools (see mcp.rs)
 //! ANY  /orgs/{org}/...                                 any route above, for one org
-//! GET  /orgs                                           the orgs with something deployed
+//! GET  /orgs                                           every org, with how many branches each has
+//! POST /orgs                                           {"org": "acme"}: make an org; a deploy never makes one
+//! DELETE /orgs/{org}                                   remove an org, only when it is empty; never default
 //! GET  /healthz
 //! ```
 //!
@@ -65,15 +76,18 @@
 //!   the connection the request sends
 //! - `error`: the one error the API answers with
 //! - `mcp`: the same reads as MCP tools
+//! - `datasets`: the routes of data prep, which is `zsql-prep`'s
 //! - `run`: configuration, the router and the server's life
 
 pub mod admission;
 mod archive;
 mod credentials;
+mod datasets;
 mod deploy;
 mod error;
 mod exec;
 mod guard;
+mod jobs;
 mod mcp;
 mod names;
 mod probe;
@@ -83,6 +97,7 @@ mod run;
 pub use admission::AdmissionCounts;
 pub use mcp::Settings as McpSettings;
 pub use run::{run, run_blocking, serve, Config, RunLimits};
+pub use zsql_prep::Settings as PrepSettings;
 
 use crate::admission::Admission;
 use crate::error::{not_found, ApiError};
@@ -128,6 +143,11 @@ pub(crate) struct App {
     /// The row limit a run is given when its request has none. `None`
     /// leaves it without one: a bound is the caller's to set.
     default_sql_limit: Option<u64>,
+    /// How many of one datasource's statements run at once when it does
+    /// not say.
+    max_concurrent_queries: u32,
+    /// Data prep, unless it is turned off.
+    prep: Option<Arc<zsql_prep::Prep>>,
 }
 
 /// A deployment's key in the models map. None of the three names can
@@ -163,9 +183,26 @@ impl App {
         out
     }
 
-    /// The orgs with something deployed, and the default one.
+    /// Whether an org exists: the default one always does, and any
+    /// other once `POST /orgs` has made its directory. A deploy never
+    /// makes one, so a mistyped or renamed `org:` in project.yml is
+    /// refused rather than becoming an org of its own. The name is
+    /// checked already.
+    pub(crate) fn has_org(&self, org: &str) -> bool {
+        org == names::DEFAULT_ORG || self.data_dir.join(org).is_dir()
+    }
+
+    /// Every org: the default one, and each directory of the data
+    /// directory an org could be called.
     pub(crate) fn orgs(&self) -> Vec<String> {
-        let mut out: Vec<String> = read(&self.models).keys().filter_map(|k| k.split('/').next()).map(str::to_string).collect();
+        let mut out: Vec<String> = std::fs::read_dir(&self.data_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| names::check_org(name).is_ok())
+            .collect();
         out.push(names::DEFAULT_ORG.to_string());
         out.sort();
         out.dedup();
@@ -180,18 +217,15 @@ pub(crate) type Shared = Arc<App>;
 /// org may well be called `cache`; an org never starts with a dot.
 pub(crate) const CACHE_DIR: &str = ".cache";
 
-/// The runs of a server whose data is under `data_dir`, with their
-/// records in the database it was given or on this node's disk.
+/// The runs of a server whose data is under `data_dir`, their jobs in
+/// `jobs.db` beside their results.
 pub(crate) fn open_runs(data_dir: &std::path::Path, limits: &RunLimits) -> anyhow::Result<zsql_exec::Runs> {
     let cache = data_dir.join(CACHE_DIR);
-    let registry: Arc<dyn zsql_exec::Registry> = match &limits.db {
-        Some(db) => {
-            let registry = zsql_exec::Postgres::open(db)?;
-            tracing::info!("the records of runs are kept in the {} table of ZSQL_DB", zsql_exec::TABLE);
-            Arc::new(registry)
-        }
-        None => Arc::new(zsql_exec::Local::open(&cache.join("records"))?),
+    let key = match &limits.secret_key {
+        Some(text) => zsql_exec::SecretKey::parse(text).map_err(anyhow::Error::msg)?,
+        None => zsql_exec::SecretKey::in_file(&cache.join("secret.key"))?,
     };
+    let jobs = Arc::new(zsql_exec::Jobs::open(&cache.join("jobs.db"), key)?);
     let objects = match &limits.object_store {
         Some((url, options)) => {
             let objects = zsql_exec::Objects::open(url, options)?;
@@ -202,35 +236,34 @@ pub(crate) fn open_runs(data_dir: &std::path::Path, limits: &RunLimits) -> anyho
     };
     let limits = zsql_exec::Limits {
         concurrent: limits.concurrent,
-        queue_max: limits.queue_max,
+        retention: limits.retention,
         local_max_percent: limits.local_cache_max_percent,
         sweep: limits.cache_sweep,
         pool_max: limits.pool_max,
         pool_idle: limits.pool_idle,
-        ..zsql_exec::Limits::of(&hostname())
+        ..zsql_exec::Limits::of(&zsql_exec::hostname())
     };
-    Ok(zsql_exec::Runs::open(&cache.join("results"), registry, objects, limits)?)
-}
-
-/// This machine's name, as it calls itself.
-fn hostname() -> String {
-    let mut buffer = [0u8; 256];
-    // SAFETY: the buffer is ours and its length is what is passed; the
-    // name is read back only up to the first NUL.
-    let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
-    let name: String = if named { buffer.iter().take_while(|b| **b != 0).map(|b| *b as char).collect() } else { String::new() };
-    if name.is_empty() {
-        "localhost".to_string()
-    } else {
-        name
-    }
+    Ok(zsql_exec::Runs::open(&cache.join("results"), jobs, objects, limits)?)
 }
 
 /// Runs work that would hold a runtime thread for seconds on a blocking
 /// thread instead, so a deploy never stalls the planning the rest of
 /// the server is doing.
+///
+/// The work holds the request's admission seat until it ends. A request
+/// that passes its deadline is answered, but its work goes on, and the
+/// seat must stay taken while it does, or work past its deadline would
+/// pile up past the cap.
 pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, ApiError> + Send + 'static) -> Result<T, ApiError> {
-    match tokio::task::spawn_blocking(work).await {
+    let seat = guard::seat();
+    match tokio::task::spawn_blocking(move || {
+        let held = seat;
+        let result = work();
+        drop(held);
+        result
+    })
+    .await
+    {
         Ok(result) => result,
         Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", format!("this request did not finish: {e}"))),
     }

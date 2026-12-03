@@ -52,7 +52,7 @@ pub fn choose(project_dir: &Path, datasource: Option<&str>) -> Result<Connection
 
 fn open(project_dir: &Path, conn: &Connection) -> Result<Box<dyn Source>> {
     let secrets = zsql_datasource::secrets(Some(project_dir), &conn.uid);
-    let src = zsql_datasource::open(conn, secrets).with_context(|| format!("opening datasource {}", conn.uid))?;
+    let src = zsql_datasource::open(&conn.for_catalog(), secrets).with_context(|| format!("opening datasource {}", conn.uid))?;
     for w in src.warnings() {
         eprintln!("warning: {w}");
     }

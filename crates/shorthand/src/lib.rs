@@ -79,15 +79,17 @@ Forms:
                custom('upper(@expression)', x)
   calculation  calc(sum([Store Net Paid]@m) / sum([Catalog Net Paid]@m)) as Share | calc(count(*), integer) as Rows
                SQL over [Name]@m, [Name]@d and [Alias]; a decorator wraps it like a field: yoy_pct(calc(...)) as Growth
-  filter       country = Canada | store net paid > 100 | order date between 2024-01-01 and 2024-12-31 | order date >= 28d
+  filter       country = Canada | store net paid > 100 | order date between 2024-01-01 and 2024-12-31 | order date >= 28d | order date = 1m/d
                category in (Books, Music) | category not in (Toys) | name contains foo | name not starts with x
                date is null | category top 10 by store net paid | description keyword (sale, clearance)
                (country = Canada or region = West) and store net paid > 10
-  segment      include (customer id, catalog net paid > 0) as Buyers | exclude (customer id, net paid > 1000) for net paid
+               ship date > [order date] | store net paid > [store wholesale cost] | bill city contains [ship city]
+  segment     include (customer id, catalog net paid > 0) as Buyers | exclude (customer id, net paid > 1000) for net paid
                expand (customer id, item = Books) with (item as Also bought) left dedupe none
   settings     limit 100 | hints store-sales | {\"name\": \"...\"} merges spec JSON; after an item it merges into that item
 Fields are names or uids, matched without regard to case; add @d or @m when a name is both.
-[Name] or \"Name\" is always a field, 'text' is always a value. Reserved words, which end a bare name:
+[Name] or \"Name\" is always a field, 'text' is always a value; after a predicate, [Name] compares with that field.
+Reserved words, which end a bare name:
   and or not in is between top contains starts ends keyword as asc desc";
 
 /// The repl's dot commands.
@@ -226,6 +228,10 @@ mod tests {
         assert_eq!(s["limit"], 10);
         assert_eq!(s["hints"], json!(["store-sales"]));
         assert_eq!(s["filters"][0]["value"], "28d");
+        // A snap grain after a slash stays part of the value.
+        let s = spec("store net paid, order date between 1y/m and 1y/d, order date >= 24h/now");
+        assert_eq!((&s["filters"][0]["value"], &s["filters"][0]["value_end"]), (&json!("1y/m"), &json!("1y/d")));
+        assert_eq!(s["filters"][1]["value"], "24h/now");
         let s = spec("country, store net paid {\"format\": {\"type\": \"currency\"}}, {\"name\": \"Paid by country\"}");
         assert_eq!(s["projections"][1]["format"]["type"], "currency");
         assert_eq!(s["name"], "Paid by country");

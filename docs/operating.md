@@ -76,7 +76,7 @@ decided: by the service in front, or by who can reach the address.
 There are two ways to run it. Beside the service or proxy that
 fronts it, on the same machine, it binds the loopback, which is the
 default, and nothing off the machine reaches it. Reached from other
-machines, as a node of a cluster or behind a proxy elsewhere, it binds
+machines, behind a proxy elsewhere, it binds
 a private address, and `zsql serve` refuses to do that unless `--open`
 or `ZSQL_OPEN=1` says it is meant: nothing else stands between that
 address and a deploy.
@@ -152,35 +152,73 @@ What to keep in mind whichever path is used:
   the data directory. They are not in `snapshot.json.gz`. No read
   serves one, and anyone who reaches the port can then run and probe
   that warehouse with it. See "The credential of a datasource".
-- **A deploy is kept in the object store, without its secrets.** With
-  `ZSQL_OBJECT_STORE` set, every deploy is also put there as
-  `deploys/<org>/<project>/<branch>/<org>-<project>-<branch>-<time>.zip`,
-  the time in UTC to the millisecond (`20261124T153012.123Z`). The zip
-  holds `deploy.json` (what the deploy answered, whole: counts,
-  warnings, test results, what became of each datasource's credential
-  and where this zip is), `project/` (the files
-  the model was loaded from, and nothing else the archive carried) and
-  `compiled/` (the snapshot, the sampled values and the tests, as the
-  data directory has them). Every setting of a datasource whose name
-  says secret (`password`, `token`, `private_key`, `api_key` and
-  their like) is left out of both `project/datasources.yml` and the
-  snapshot, at any depth. The test is the one that decides what is
-  served, and it is a test of names: a credential written under a key
-  nobody would take for one, or into a `url`, is kept as written, so
-  the bucket is still worth guarding. `datasources.yml` is written
-  again, and so without its comments. The deploy's answer names the
-  zip under `archive`. A deploy that cannot be kept is refused with
-  `502 ArchiveError` and replaces nothing; a put is given a minute,
-  and one that failed or was given up is cleared away. A zip is only
-  ever put where nothing is, so no deploy's zip replaces another's.
-  The zip is put while the deploy
-  lock is held, so the zips of a branch are in the order its deploys
-  went live, and a slow store slows every deploy behind it. A store
-  slow enough can outlast the request: a deploy is answered within 90
-  seconds or told the deadline passed, and the deploy may still go
-  live after that. `zsql status` says which model the branch has. Nothing
-  clears these away: how long they are kept is the bucket's lifecycle
-  rule to say.
+- **A deploy is not archived.** Keeping each deploy in an object store
+  belongs to clustered mode, a later upgrade (`docs/run-lifecycle.md`).
+
+### Deploying from your own service
+
+`zsql deploy` is one HTTP request, and any program may send the same
+one. Send it with `Accept: application/x-ndjson`: that is the way to
+call the route. The server then answers with one JSON object a line,
+a line for each step as it is done, and the answer it would have
+given whole as the last line, so the caller can show progress and
+never waits blind on a large model. The CLI
+sends it this way.
+
+```sh
+tar czf project.tgz -C path/to/project .
+curl -N \
+  -H 'Content-Type: application/gzip' \
+  -H 'Accept: application/x-ndjson' \
+  --data-binary @project.tgz \
+  http://zsqld.internal:3699/orgs/acme/projects/shop/branches/main/deploy
+```
+
+```
+{"event":"unpacked","bytes":12841,"entries":49,"ms":3}
+{"event":"loaded","ms":38}
+{"event":"compiled","tables":33,"fields":380,"joins":58,"paths":1212,"policies":0,"values":0,"tests":2,"ms":45}
+{"event":"test","name":"store sales price by date","status":"passed","ms":50}
+{"event":"tested","passed":2,"failed":0,"ms":50}
+{"event":"kept","archive":"deploys/acme/shop/main/acme-shop-main-20261126T153012.123Z.zip","ms":71}
+{"event":"live","ms":93}
+{"event":"done","result":{"project":"shop","branch":"main","tables":33,"test_results":{...},"credentials":{...},...}}
+```
+
+- **The route.** `POST /projects/{uid}/branches/{branch}/deploy`, or
+  `/orgs/{org}/projects/...` for an org other than the default. The
+  body is a tar.gz of the project directory, with `project.yml` at its
+  root or in its one top folder. For the branch's credentials, put
+  `.zsql` in it: a deploy carries the secrets it holds, as "The
+  credential of a datasource" says. Add `?clear_secrets=true` to make
+  this deploy the whole truth about them. `.../validate` takes the
+  same body and streams the same steps, makes nothing live, and so has
+  no `kept` or `live`.
+- **The steps.** `unpacked`, `loaded`, `compiled`, a `test` for each
+  test and `tested`, then for a deploy `kept` (only with an object
+  store) and `live`. Each carries `ms`, the milliseconds since the
+  server began. A test that fails does not stop a deploy. Read the
+  `event` and pass over one you do not know: a later release may add
+  steps.
+- **The end.** The last line is `{"event":"done","result":{...}}`,
+  whose `result` is exactly the JSON a deploy without the header
+  answers, or `{"event":"error","status":400,"error":{"class":...,
+  "message":...}}`, the refusal it would have answered with that
+  status. A stream that stops before either was cut off somewhere
+  between: ask `GET .../branches/{branch}` what is live.
+- **The status.** Once the first line is sent the status is `200`,
+  so read the last line, not the status, to learn how it went. What is
+  refused before any work keeps its own status and its JSON body: an
+  empty body, a bad name, a server at its limit (`429` or `503` with
+  `Retry-After`, safe to send again), a body over the limit.
+- **A caller that goes away** does not stop the deploy. It runs to
+  its end as if somebody were listening.
+- **Through a proxy**, turn off response buffering for the route, or
+  the lines arrive all at once at the end. The server sends
+  `X-Accel-Buffering: no`, which nginx obeys.
+
+Without the header the route answers once, at the end, with the
+`result` object alone, as it did before the stream.
 
 ## Probing a datasource
 
@@ -244,8 +282,10 @@ connect or answer is `502 DatasourceError` with what it said.
 The server runs what it plans. `POST .../run` plans a request and runs
 the statement on its datasource; `POST .../sql-exec` runs one
 statement the caller wrote; `GET /results/{id}` reads a result again
-and `DELETE /results/{id}` cancels a run. `docs/execution.md` is the
-design.
+and `POST /jobs/{id}/cancel` cancels a run. `GET /jobs` pages through
+every job of the org, `GET /jobs/summary` counts them, and `GET
+/requests` is the request log (`docs/run-lifecycle.md`). `GET /status`
+is the server's own state. `docs/execution.md` is the design.
 
 **Whose credential.** The one the request sends, in `connection`, and
 otherwise the one the datasource was deployed with. The service in
@@ -279,18 +319,65 @@ the datasource or the branch. Two consequences to plan for:
 - A branch whose datasource points at another database shares results
   with the others of its project. `cache_ttl: 0` there as well.
 
+`cache_ttl` is whole seconds (`1800`) or a number with a unit: `10s`,
+`30m`, `1h`, `10d`. `0` keeps nothing and `-1` never expires. A day
+when the datasource says nothing.
+
+A request may send its own `cache_ttl` (`/run`, `/blend`, the MCP
+`run` tool, `zsql run --ttl`), and it wins over the datasource's, with
+one exception: a datasource whose `cache_ttl` is `0` keeps nothing
+whatever the request says. A request that asks to cache a result
+there, by `cache_ttl` or a `cache_ttl` in its `connection`, is refused
+with a 400; `0` or none runs. It works both ways. The result it makes expires that long
+after it finished, and a stored result older than that does not answer
+it, so a request for `30m` is never handed a result another caller
+kept for a day. The response says the TTL the result was kept with as
+`cache_ttl`: seconds, or `"never"`, whose `expires_at` is
+`9999-12-31T00:00:00Z`.
+
+How it was met is `cache`: `hit` (a stored result answered), `attached`
+(an identical run was already going, and this request waited on it) or
+`miss` (it ran). Its age is `cache_age_secs`, seconds since it
+finished, worked out when the response is sent, so a client can show
+"as of" without reading clocks; `finished_at` is the moment itself.
+`GET /results/{id}` sends `cache_age_secs` too, and no `cache`: the
+result is read by its id, not looked up.
+
+A rerun of the same question (`fresh: true`, or a miss because a
+request's TTL was shorter than the stored result's age) replaces what
+was stored. A result that never expired ends then: it is marked dirty,
+its `expires_at` is set to that moment, and the next sweep clears it,
+so a caller still paging it by id loses it. Any other result it
+replaced is cut to expire when the rerun does, and is read by its id
+until then. Without a rerun or an invalidation, a result that never
+expires stays on disk.
+
 `fresh: true` on a request runs the statement whatever is stored.
 `POST /cache/invalidate` with a datasource and the tables that changed
 stops every result that read them from answering.
+
+**How long a statement runs is the datasource's.** `query_timeout` in
+`datasources.yml`, in seconds, is used as written, however long; a
+datasource that sets none gets fifteen minutes. The only bound is the
+most a 32-bit millisecond count holds, about 24.8 days, which is what
+Postgres and SQLite can be told. A request cannot change it: one that
+sends `query_timeout` in its `connection` is refused with a 400. The
+request itself answers within `query_wait_time` (ten seconds unless the
+datasource says, eighty at most) with the rows or the run's id, and the
+statement goes on under its timeout. A probe of a datasource's catalog
+is held to eighty seconds, since it answers within its request.
 
 **Limits are the caller's.** A query with no limit returns every row;
 `ZSQL_DEFAULT_SQL_LIMIT` gives one to requests that have none. Rows go
 to disk as they arrive, so a large result costs disk and time, not
 memory.
 
-**More than one node** needs `ZSQL_DB` for the records and
-`ZSQL_OBJECT_STORE` for the rows. Without the store a result is only
-on the node that ran it, and another node runs the statement again.
+**One server.** The records of runs and their rows are on the
+server's own disk. Clustered mode, several servers sharing a database
+and an object store, is a later upgrade (`docs/run-lifecycle.md`); a
+server started with `ZSQL_DB`, `ZSQL_DB_USER`, `ZSQL_DB_PASSWORD`,
+`ZSQL_OBJECT_STORE` or any `ZSQL_OBJECT_STORE_<OPTION>` set refuses to
+start and names them.
 
 ## The credential of a datasource
 
@@ -318,7 +405,7 @@ the server's own process, below.)
   as `role`, are still laid over the deployed entry one by one.
 - **It goes only where it was deployed for.** A request may lay
   `schema`, `dataset`, `warehouse`, `role`, `workgroup`,
-  `output_location`, `cache_ttl`, `query_wait_time` or `query_timeout`
+  `output_location`, `cache_ttl` or `query_wait_time`
   over the entry and still connect with the deployed credential. A
   request that sends any other setting, a `host`, a `username`, a
   `file`, an `sslmode`, connects with the secrets it sent and no
@@ -362,8 +449,8 @@ the server's own process, below.)
 
 A project belongs to an org, and a server may keep the projects of
 several. An org is a name and a directory, and nothing else: the
-server has no list of orgs, no settings for one and no idea who is in
-it. Two orgs may each have a project of the same uid.
+server has no settings for one and no idea who is in it. Two orgs may
+each have a project of the same uid.
 
 - **The org is in the path.** Every route that is about a project, a
   result or the cache, and the MCP endpoint, is served under
@@ -374,7 +461,21 @@ it. Two orgs may each have a project of the same uid.
   `/projects/shop/branches/main/sql` and
   `/orgs/default/projects/shop/branches/main/sql` are the same request.
 - **A name** is lower-case letters, digits, `-` and `_`, as a project's
-  uid is. An org exists once something is deployed to it.
+  uid is.
+- **An org is made explicitly, never by a deploy.** `POST /orgs` with
+  `{"org": "acme"}` makes `acme` (201); an org that exists already is
+  a 409. A folder of that name made by hand in the data directory is
+  an org too. `default` is made at startup when it is not there. A
+  deploy to an org with no folder is a 404 that leaves nothing behind,
+  so an `org:` in `project.yml` that is mistyped, or changed in the
+  hope of renaming the org, cannot make a new one; every other route
+  under `/orgs/{org}`, the MCP endpoint included, is a 404 for it too.
+  `zsql serve` is no exception: make the org before serving a project
+  that names one.
+- **An org is removed only when empty.** `DELETE /orgs/{org}` is a 409
+  that names what is in the way while the org holds anything; remove
+  its projects first. `default` is never removed. Stored results are
+  not removed with it.
 - **`zsql` takes the org from `org:` in `project.yml`**, or from
   `--org`, which wins. With neither, the default org.
 - **Nothing crosses.** A listing, the catalog an MCP client is handed
@@ -388,8 +489,10 @@ it. Two orgs may each have a project of the same uid.
 - **Who may ask for which org is decided in front**, like everything
   else. A proxy that keeps orgs apart allows each caller the one prefix
   `/orgs/<theirs>/` and nothing outside it; the unprefixed routes are
-  the default org's, and `GET /orgs`, which lists every org with
-  something deployed, is for whoever runs the server.
+  the default org's, and `GET /orgs`, which lists every org and how
+  many branches each has, `POST /orgs`, which makes one, and
+  `DELETE /orgs/{org}`, which removes an empty one, are for whoever
+  runs the server.
 - **To give the default org's projects to a named one**, stop the
   server, rename `default` in the data directory to the org's name,
   and start it: the directory's name is the org. An empty `default` is
@@ -406,8 +509,14 @@ Everything the server keeps lives in one data directory: `--data-dir`,
 | `<org>/<project>/<branch>/` | a deployed branch: the compiled model (`snapshot.json.gz`), its tests and sampled values. `default/` is the org of a deploy that names none, and is made at startup |
 | `<org>/<project>/<branch>/secrets.json` | the secrets the branch's datasources were deployed with, in the clear, readable by the server's user alone; absent when there are none |
 | `lock` | held by the running server; its pid, address and public URL, which `zsql server status` reads |
-| `.cache/results/` | the rows of each run the server made, an Arrow file each |
-| `.cache/records/` | the record of each run, when the records are not in a database |
+| `.cache/results/` | the rows of each run the server made: gzipped JSON lines (`rows.jsonl.gz`) and their layout (`rows.json`) each |
+| `.cache/jobs.db` | every job (runs of statements, with what each returned) in SQLite, made and migrated by the server; `docs/run-lifecycle.md` |
+| `.cache/secret.key` | the key a request's own credential is sealed with while its job waits, made at first start when `ZSQL_SECRET_KEY` is unset; readable by the server's user alone |
+| `.cache/requests.db` | the request log, in SQLite, apart from the jobs; may be deleted with the server stopped |
+| `.cache/prep/runs/` | each data prep run's kept DuckDB session, so a run resumes where it stopped; removed when it succeeds, a day after it fails |
+| `<org>/<project>/.datasets/` | the project's sources and their snapshots, datasets and their output versions, and the records of runs (`docs/ingestion.md`). Never taken for a branch; removed with the project |
+| `.cache/prep/` | where a data prep engine spills what does not fit in its memory |
+| `.cache/blends/` | the answers of blends, kept by the model's SQL, each dataset's id and version, and the joins; a dataset's delete removes the ones that read it |
 
 A deploy is staged beside the branch and swapped in by rename, so a
 reader of the directory sees a branch as it was or as it is, never half
@@ -427,17 +536,21 @@ same thing. The ones an operator sets:
 | `ZSQL_DATA_DIR` | the data directory |
 | `ZSQL_LOG`, `ZSQL_LOG_FORMAT` | what is logged and how; the log, below |
 | `ZSQL_PUBLIC_URL` | where the server is reached from outside, for `zsql server status` to report |
-| `ZSQL_ADMIT_PLAN`, `ZSQL_ADMIT_EXPLORE`, `ZSQL_ADMIT_HEAVY`, `ZSQL_ADMIT_PROBE` | how much of each kind of work runs at once; `docs/admission.md` |
-| `ZSQL_DB`, `ZSQL_DB_USER`, `ZSQL_DB_PASSWORD` | a Postgres to keep the records of runs in, as `host:port/database` with `?sslmode=` when it says; unset, they are kept on this node's disk. The table is `zsql_results`, made from `ops/zsql_results.sql` by whoever runs the database: the server checks for it at startup and never creates it |
-| `ZSQL_OBJECT_STORE` | where results are kept for every node to read: `s3://bucket/prefix`, `gs://`, `az://`, or `file:///dir`. A result goes under `cache/` there, and each deploy, without its secrets, under `deploys/`. Unset, a result is only on the disk of the node that made it |
-| `ZSQL_OBJECT_STORE_<OPTION>` | the store's options, by the store's own names: `ZSQL_OBJECT_STORE_AWS_ACCESS_KEY_ID`, `ZSQL_OBJECT_STORE_AWS_SECRET_ACCESS_KEY`, `ZSQL_OBJECT_STORE_AWS_REGION`, `ZSQL_OBJECT_STORE_AWS_ENDPOINT` and so on. An option the store does not have stops the server at startup. `AWS_*` and `GOOGLE_APPLICATION_CREDENTIALS` are never read for the store: the Athena and BigQuery adapters fall back to them, and a storage credential there would become a warehouse login |
-| `ZSQL_LOCAL_CACHE_MAX_PERCENT` | the share of the disk this node's results may take; 60. Past it, with an object store, the least recently read local copies are removed; without one, a run fails saying the disk is full |
+| `ZSQL_ADMIT_PLAN`, `ZSQL_ADMIT_EXPLORE`, `ZSQL_ADMIT_HEAVY`, `ZSQL_ADMIT_PROBE`, `ZSQL_ADMIT_PREP` | how much of each kind of work runs at once; `docs/admission.md` |
+| `ZSQL_LOCAL_CACHE_MAX_PERCENT` | the share of the disk the server's results may take; 60. Past it, a run fails saying the disk is full |
 | `ZSQL_CACHE_SWEEP_SECS` | how often results that no longer answer, expired or invalidated, are deleted from the store and the disk; 300 |
 | `ZSQL_POOL_MAX` | warehouse connections kept open for reuse, across every datasource; 200. A connection is reused only by a run with the same datasource, settings and credential |
 | `ZSQL_POOL_IDLE_SECS` | how long a connection nothing uses is kept; 60 |
 | `ZSQL_CONCURRENT_RUNS` | how many statements run at once; 100 |
-| `ZSQL_QUEUE_MAX` | how many runs may wait for a seat before the next is refused as busy; 5,000 |
+| `ZSQL_MAX_CONCURRENT_QUERIES` | how many of one datasource's statements run at once when its `max_concurrent_queries` does not say; 40 |
+| `ZSQL_PREP_AT_ONCE` | how many data prep runs are carried out at once; 4 |
+| `ZSQL_PREP_TIMEOUT` | how long a data prep run may take, its time queued and its pulls included: seconds, or `30m`, `1h`; an hour |
+| `ZSQL_JOB_RETENTION` | how long a job is kept once it has ended, unless its result still answers: seconds, or `30m`, `12h`, `30d`; 30 days |
+| `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | the row limit a run is given when its request has none; unset, which is no limit |
+| `ZSQL_DATASETS` | `off` turns datasets (data prep, `docs/ingestion.md`) off; on by default |
+| `ZSQL_DATASET_MAX_ROWS`, `ZSQL_DATASET_MAX_BYTES` | the most rows and bytes a snapshot or a dataset's output holds, bytes counted as the zstd Parquet file kept; a million and 256 MB |
+| `ZSQL_PREP_MEMORY`, `ZSQL_PREP_THREADS` | the memory limit and threads of each data prep engine; `1GB` and 2 |
 | `ZSQL_MCP_TOOLS`, `ZSQL_MCP_PROMPTS`, `ZSQL_MCP_SPEC_SCHEMA` | the MCP tools exposed, and files to read the instruction texts from in place of the compiled-in ones |
 
 `ops/zsqld.service` is a systemd unit to start from: a dedicated user, a
@@ -491,11 +604,47 @@ not say who: the server asks nobody.
 
 ## Backups
 
-Back up the data directory. It holds nothing that cannot be rebuilt:
-every deployed branch was compiled from a project in somebody's
-repository, and deploying it again restores it. A backup saves doing
-that for each one. Restoring is stopping the server, putting the
-directory back, fixing ownership and starting it.
+Back up the data directory. Its deployed branches can be rebuilt: each
+was compiled from a project in somebody's repository, and deploying it
+again restores it. Its jobs cannot: `.cache/jobs.db` holds every job,
+queued ones included, and data prep's run history, which is what makes a
+run id sent again answer what it did rather than make a new version.
+Clearing `.cache` loses them; results there can be made again, jobs
+cannot. Restoring is stopping the server, putting the directory back,
+fixing ownership and starting it.
+
+- **Back up `jobs.db` with its key.** A queued job whose request sent
+  its own credential keeps it sealed with `.cache/secret.key`, or with
+  `ZSQL_SECRET_KEY` when that is set. Restored without the key, or after
+  the key changes, such a job ends `failed`, reason `node_lost`, saying
+  its credential could not be read; nothing else is lost.
+- **What `jobs.db` holds is not secret but is the customer's:** the SQL,
+  specs and expressions run, data prep graphs and contexts. It is
+  readable by the server's user; a credential is never in it in the
+  clear.
+- **A rollback** to a build before jobs.db does not read it: jobs made
+  since are not seen, cached results are made again, and the run ids of
+  data prep runs made since answer nothing. A build sees a jobs.db a
+  newer build migrated as newer and refuses to start, saying so.
+
+## Jobs from the command line
+
+Until `zsql jobs` exists, the jobs API by hand, here on the default org:
+
+```sh
+curl -s localhost:3699/jobs?status=running            # what runs now
+curl -s 'localhost:3699/jobs?status=failed&since=1h'  # what failed, newest first
+curl -s localhost:3699/jobs/summary                   # counts, failures by reason, the cache hit ratio
+curl -s localhost:3699/jobs/<id>                      # one job, with its record
+curl -s -X POST localhost:3699/jobs/<id>/cancel       # 202; for everyone waiting on it
+curl -s 'localhost:3699/requests?job_id=<id>'         # the requests a job served
+curl -s localhost:3699/status                         # seats, connections, disk, the queue
+```
+
+A page ends with `next_cursor`; send it back as `cursor=` for the next.
+Every request that runs, plans or asks for a run is also one log line
+under the target `zsql::request`, with its id (the `zsql-request-id`
+header), org, project, kind, outcome, job, status and milliseconds.
 
 ## Coming from a release with accounts
 

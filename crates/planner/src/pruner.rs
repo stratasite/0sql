@@ -109,7 +109,8 @@ pub fn partition_score(root: &Table, filters: &[Rc<ResolvedFilter>], semantic: &
     }
     let mut score = 0;
     for part in parts {
-        for f in filters {
+        // A comparison has no value to place inside or outside a partition.
+        for f in filters.iter().filter(|f| !f.is_comparison()) {
             if f.field.id == part.dimension_id {
                 score += if within_partition(part, f) { 1 } else { -1 };
             }
@@ -122,7 +123,6 @@ pub fn partition_score(root: &Table, filters: &[Rc<ResolvedFilter>], semantic: &
 /// partitions; a list partition holds the filter when every value the
 /// filter wants is listed.
 fn within_partition(part: &zsql_semantic::Partition, f: &ResolvedFilter) -> bool {
-    use crate::sql::dates::parse_value;
     if part.predicate == Predicate::InList {
         let listed: HashSet<String> = part.filter_value.as_deref().map(split_list).unwrap_or_default().into_iter().collect();
         let wanted: Vec<String> = match (f.def.predicate, f.def.filter_value.as_deref()) {
@@ -136,12 +136,15 @@ fn within_partition(part: &zsql_semantic::Partition, f: &ResolvedFilter) -> bool
         .field
         .data_type
         .map(|d| matches!(d, zsql_semantic::DataType::Integer | zsql_semantic::DataType::Decimal | zsql_semantic::DataType::Bigint));
+    if numeric != Some(true) && f.field.is_date() {
+        return date_within_partition(part, f);
+    }
     let to_num = |v: &Option<String>| -> Option<f64> {
         let v = v.as_deref()?;
         if numeric == Some(true) {
             v.trim().parse::<f64>().ok()
         } else {
-            parse_value(v, false).map(|d| d.and_utc().timestamp() as f64)
+            crate::sql::dates::parse_fixed(v).map(|d| d.and_utc().timestamp() as f64)
         }
     };
     let (Some(lo_raw), hi_raw) = (to_num(&part.filter_value), to_num(&part.filter_value_end)) else { return false };
@@ -164,6 +167,52 @@ fn within_partition(part: &zsql_semantic::Partition, f: &ResolvedFilter) -> bool
         Predicate::DoesNotEqual => !cover(fv),
         _ => false,
     }
+}
+
+/// A date range partition holds a date filter when the filter's whole
+/// span lies inside it, both read as half-open periods.
+fn date_within_partition(part: &zsql_semantic::Partition, f: &ResolvedFilter) -> bool {
+    use crate::sql::dates::{period, Period, WeekStart};
+    use chrono::{Duration, NaiveDateTime};
+    // Partitions are planned before the dialect is laid over; Monday weeks.
+    let at = |v: &Option<String>| -> Option<Period> { period(v.as_deref()?, WeekStart::Monday) };
+    // The end a period stops before; an instant includes itself.
+    let stop = |p: Period| if p.is_instant() { p.end + Duration::seconds(1) } else { p.end };
+    let (min, max) = (NaiveDateTime::MIN, NaiveDateTime::MAX);
+    let Some(pv) = at(&part.filter_value) else { return false };
+    let (lo, hi) = match part.predicate {
+        Predicate::Between => match at(&part.filter_value_end) {
+            Some(e) => (pv.start, stop(e)),
+            None => (pv.start, max),
+        },
+        Predicate::GreaterThan => (stop(pv), max),
+        Predicate::GreaterThanOrEqualTo => (pv.start, max),
+        Predicate::LessThan => (min, pv.start),
+        Predicate::LessThanOrEqualTo => (min, stop(pv)),
+        _ => return false,
+    };
+    let Some(fv) = at(&f.def.filter_value) else { return false };
+    // A comparison reads a relative value as the day it starts on.
+    let fv = match f.def.predicate {
+        Predicate::Equals | Predicate::Between => fv,
+        _ if f.def.filter_value.as_deref().is_some_and(crate::sql::dates::is_dynamic) && !fv.is_instant() => {
+            Period { start: fv.start, end: fv.start + Duration::days(1), grain: fv.grain }
+        }
+        _ => fv,
+    };
+    let (from, to) = match f.def.predicate {
+        Predicate::Equals => (fv.start, stop(fv)),
+        Predicate::Between => match at(&f.def.filter_value_end) {
+            Some(e) => (fv.start, stop(e)),
+            None => return false,
+        },
+        Predicate::GreaterThan => (stop(fv), max),
+        Predicate::GreaterThanOrEqualTo => (fv.start, max),
+        Predicate::LessThan => (min, fv.start),
+        Predicate::LessThanOrEqualTo => (min, stop(fv)),
+        _ => return false,
+    };
+    lo <= from && to <= hi
 }
 
 /// A list value's entries as the SQL visitor splits them (quotes honored),
@@ -191,10 +240,9 @@ mod tests {
     }
 
     fn filter<'a>(field: &'a Field, predicate: Predicate, value: &str, end: Option<&str>) -> ResolvedFilter<'a> {
-        ResolvedFilter {
-            fid: 0,
-            field,
-            def: zsql_spec::Filter {
+        ResolvedFilter::new(
+            0,
+            zsql_spec::Filter {
                 reference: "f0".into(),
                 field_uid: field.uid.clone(),
                 field_kind: Some(field.kind),
@@ -202,10 +250,13 @@ mod tests {
                 filter_value: Some(value.into()),
                 filter_value_end: end.map(str::to_string),
                 top_n_measure: None,
+                value_field: None,
+                value_end_field: None,
                 ordinal: 0,
                 source_ref: None,
             },
-        }
+            field,
+        )
     }
 
     fn partition(predicate: Predicate, value: &str, end: Option<&str>) -> Partition {

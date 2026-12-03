@@ -5,12 +5,11 @@
 
 use crate::dag::{Filtered, Graph, MultiExpr, NodeId, NodeKind, Projected, Reference};
 use crate::resolved::{ResolvedProjection, ResolvedQuery};
-use crate::sql::dates::parse_value;
+use crate::sql::dates::Shift;
 use crate::sql::expr::entity_gsub;
 use crate::visitors::alias::SKIP_ALIAS_PREFIX;
 use crate::visitors::grain::{create_agg_node, create_merge_node, grain_key};
 use crate::{Error, Result};
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use std::collections::HashSet;
 use std::rc::Rc;
 use zsql_semantic::{Field, Predicate, SemanticModel};
@@ -61,24 +60,6 @@ fn projected_grain(q: &ResolvedQuery) -> Option<String> {
     date.def.decorators.iter().find(|d| d.kind == DecoratorKind::Truncate).and_then(|d| d.grain().map(str::to_string))
 }
 
-fn unit_rank(u: &str) -> Option<i32> {
-    Some(match u {
-        "day" => 0,
-        "week" => 1,
-        "month" => 2,
-        "quarter" => 3,
-        "year" => 4,
-        _ => return None,
-    })
-}
-
-fn unit_is_higher(t: &Decorator, q: &ResolvedQuery) -> bool {
-    match (unit_rank(&unit(t)), projected_grain(q).and_then(|g| unit_rank(&g))) {
-        (Some(u), Some(g)) => u >= g,
-        _ => false,
-    }
-}
-
 fn digest(name: &str, t: &Decorator) -> String {
     let prefix: String = t.transform_label().to_lowercase().chars().filter(|c| c.is_alphanumeric() || *c == '_').collect();
     format!("{}{}_{}", SKIP_ALIAS_PREFIX, prefix, &format!("{:x}", md5::compute(name.as_bytes()))[..9])
@@ -103,6 +84,7 @@ fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &Res
     let mut final_calc = (*q.static_calc(semantic, &mp.alias, &sql)).clone_shallow();
     final_calc.set_source(Some(mp.proj.clone()));
     final_calc.def.decorators = mp.decorators().into_iter().filter(|d| d.kind != DecoratorKind::Temporalize).cloned().collect();
+    final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
     Ok(())
@@ -130,6 +112,7 @@ fn process_calculation<'a>(
     let mut final_calc = (*q.static_calc(semantic, &mp.alias, &transformed)).clone_shallow();
     final_calc.set_source(Some(mp.proj.clone()));
     final_calc.def.decorators = mp.decorators().into_iter().filter(|d| d.kind != DecoratorKind::Temporalize).cloned().collect();
+    final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
     Ok(())
@@ -358,7 +341,11 @@ fn find_or_create_transformed_node<'a>(
 /// Push projected dates forward one period so the comparison rows join.
 fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
     let u = unit(t);
-    let base_sql = graph.dialect.date_add(&u, 1, "@expression")?;
+    // Forward by what the filters moved back: 364 days for a retail year.
+    let base_sql = match shift_of(&u, q) {
+        Shift::Days(364) => graph.dialect.date_add("day", 364, "@expression")?,
+        _ => graph.dialect.date_add(&u, 1, "@expression")?,
+    };
     let grain = projected_grain(q);
     for p in graph.nodes[id].projections.iter_mut().filter(|p| p.field().map(|f| f.is_date()).unwrap_or(false)) {
         let extract =
@@ -380,82 +367,65 @@ fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorat
     Ok(())
 }
 
-/// Shift the date filters back one period.
+/// Move the date filters back one period, each keeping its predicate:
+/// the comparison rows are those the same filter keeps a period earlier.
+/// Each value is resolved to its period and the period moves
+/// (`docs/time-resolution.md` 7.1); nothing snaps to the projected grain,
+/// so a range the query cuts short stays cut short (7.2).
 fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
-    let u = unit(t);
-    let grain = projected_grain(q);
-    let higher = unit_is_higher(t, q);
-    let format = graph.dialect.date_format().to_string();
+    let shift = shift_of(&unit(t), q);
     for f in graph.nodes[id].filters.iter_mut().filter(|f| f.is_date()) {
-        let value = f.filter_value.clone().unwrap_or_default();
-        let start = parse_value(&value, false).ok_or_else(|| Error::Resolution(format!("cannot parse date {value}")))?;
-        let mut fv = shift_back(start, &u);
-        let mut fve = if f.predicate == Predicate::Between {
-            let end = f.filter_value_end.clone().unwrap_or_default();
-            shift_back(parse_value(&end, true).ok_or_else(|| Error::Resolution(format!("cannot parse date {end}")))?, &u)
-        } else {
-            f.predicate = Predicate::Between;
-            start - Duration::days(1)
-        };
-        if higher {
-            if let Some(g) = &grain {
-                fv = beginning_of(fv, g);
-                fve = end_of(fve, g);
+        // A date compared with another field moves with the rows.
+        if !f.filter.others.is_empty() {
+            continue;
+        }
+        match f.predicate {
+            Predicate::Between
+            | Predicate::GreaterThan
+            | Predicate::GreaterThanOrEqualTo
+            | Predicate::LessThan
+            | Predicate::LessThanOrEqualTo
+            | Predicate::Equals
+            | Predicate::DoesNotEqual
+            | Predicate::InList
+            | Predicate::ExcludeList => f.shift = Some(shift),
+            Predicate::IsNull | Predicate::IsNotNull => {}
+            other => {
+                return Err(Error::Resolution(format!(
+                    "a period comparison cannot move the date filter on {} that uses {}; filter it with a range",
+                    f.field().name,
+                    other.name()
+                )))
             }
         }
-        f.filter_value = Some(fv.format(&format).to_string());
-        f.filter_value_end = Some(fve.format(&format).to_string());
     }
     Ok(())
 }
 
-fn shift_back(dt: NaiveDateTime, u: &str) -> NaiveDateTime {
+/// One period of the comparison's unit. A year compared at week or day
+/// grain is 364 days, so each week or day meets the same weekday a year
+/// earlier, as retail calendars count (7.4).
+fn shift_of(u: &str, q: &ResolvedQuery) -> Shift {
     match u {
-        "day" => dt - Duration::days(1),
-        "week" => dt - Duration::weeks(1),
-        "month" => shift_months(dt, -1),
-        "quarter" => shift_months(dt, -3),
-        "year" => shift_months(dt, -12),
-        _ => dt,
+        "day" => Shift::Days(1),
+        "week" => Shift::Days(7),
+        "month" => Shift::Months(1),
+        "quarter" => Shift::Months(3),
+        "year" if retail_year(q) => Shift::Days(364),
+        _ => Shift::Months(12),
     }
 }
 
-fn shift_months(dt: NaiveDateTime, months: i32) -> NaiveDateTime {
-    let total = dt.year() * 12 + dt.month() as i32 - 1 + months;
-    let (y, m) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
-    let last = last_day(y, m);
-    NaiveDate::from_ymd_opt(y, m, dt.day().min(last)).unwrap().and_time(dt.time())
-}
-
-fn last_day(y: i32, m: u32) -> u32 {
-    let next = if m == 12 { NaiveDate::from_ymd_opt(y + 1, 1, 1) } else { NaiveDate::from_ymd_opt(y, m + 1, 1) }.unwrap();
-    (next - Duration::days(1)).day()
-}
-
-/// Rails `beginning_of_<grain>`, weeks starting Monday.
-fn beginning_of(dt: NaiveDateTime, grain: &str) -> NaiveDateTime {
-    let d = dt.date();
-    let start = match grain {
-        "week" => d - Duration::days(d.weekday().num_days_from_monday() as i64),
-        "month" => NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap(),
-        "quarter" => NaiveDate::from_ymd_opt(d.year(), (d.month() - 1) / 3 * 3 + 1, 1).unwrap(),
-        "year" => NaiveDate::from_ymd_opt(d.year(), 1, 1).unwrap(),
-        _ => d,
-    };
-    start.and_time(NaiveTime::MIN)
-}
-
-fn end_of(dt: NaiveDateTime, grain: &str) -> NaiveDateTime {
-    let d = dt.date();
-    let end = match grain {
-        "week" => d + Duration::days(6 - d.weekday().num_days_from_monday() as i64),
-        "month" => NaiveDate::from_ymd_opt(d.year(), d.month(), last_day(d.year(), d.month())).unwrap(),
-        "quarter" => {
-            let m = (d.month() - 1) / 3 * 3 + 3;
-            NaiveDate::from_ymd_opt(d.year(), m, last_day(d.year(), m)).unwrap()
-        }
-        "year" => NaiveDate::from_ymd_opt(d.year(), 12, 31).unwrap(),
-        _ => d,
-    };
-    end.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap())
+/// Whether the projected date is at week or day grain: truncated to one,
+/// or projected bare.
+fn retail_year(q: &ResolvedQuery) -> bool {
+    let Some(date) = q.projections.iter().find(|p| p.field.map(|f| f.is_date()).unwrap_or(false)) else { return false };
+    let decorators = &date.def.decorators;
+    if decorators.iter().any(|d| d.kind == DecoratorKind::Extract) {
+        return false;
+    }
+    match decorators.iter().find(|d| d.kind == DecoratorKind::Truncate).and_then(|d| d.grain()) {
+        Some(g) => matches!(g, "week" | "day"),
+        None => true,
+    }
 }

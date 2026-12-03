@@ -390,7 +390,7 @@ fn drivers(json: bool) -> Result<()> {
 }
 
 fn test(dir: &Path, datasource: Option<&str>) -> Result<()> {
-    let conn = crate::commands::catalog::choose(dir, datasource)?;
+    let conn = crate::commands::catalog::choose(dir, datasource)?.for_catalog();
     let secrets = zsql_datasource::secrets(Some(dir), &conn.uid);
     let t0 = std::time::Instant::now();
     let mut src = zsql_datasource::open(&conn, secrets).with_context(|| format!("opening datasource {}", conn.uid))?;

@@ -49,19 +49,35 @@ fn app_over(data_dir: &std::path::Path) -> Shared {
 
 fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
     let dialects: &'static Dialects = Box::leak(Box::new(Dialects::builtin()));
-    Arc::new(App {
+    let runs = crate::open_runs(data_dir, limits).unwrap();
+    let app = Arc::new(App {
         dialects,
         data_dir: data_dir.to_path_buf(),
         models: RwLock::new(HashMap::new()),
         admission: Admission::new(&AdmissionCounts::default()),
         mcp: mcp::Settings::builtin(),
         deploying: std::sync::Mutex::new(()),
-        runs: crate::open_runs(data_dir, limits).unwrap(),
+        runs: runs.clone(),
         default_sql_limit: None,
-    })
+        max_concurrent_queries: limits.max_concurrent_queries,
+        prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir), runs.jobs().clone()).unwrap())),
+    });
+    // As a server does once its models are loaded.
+    reload(&app).unwrap();
+    app.runs.resolve_with(crate::exec::resolver(&app)).unwrap();
+    crate::datasets::start_worker(&app);
+    app
+}
+
+pub(super) fn test_prep_settings(data_dir: &std::path::Path) -> zsql_prep::Settings {
+    let mut s = zsql_prep::Settings::defaults(data_dir);
+    s.engine.memory = "256MB".into();
+    s.engine.threads = 1;
+    s
 }
 
 mod archive;
+mod datasets;
 
 /// A status and a JSON body (null when the body is not JSON).
 #[derive(Debug)]
@@ -165,6 +181,13 @@ impl Server {
         }
         out.sort();
         out
+    }
+
+    /// An org made, as `POST /orgs` makes one: the only way a test's
+    /// deploys to a named org have somewhere to go.
+    async fn make_org(&self, org: &str) {
+        let a = self.post("/orgs", json!({ "org": org })).await;
+        assert_eq!(a.status, StatusCode::CREATED, "{org}: {}", a.body);
     }
 
     /// A deploy under an org.
@@ -366,11 +389,70 @@ async fn each_branch_is_its_own_deployment() {
     assert_eq!(a.status, StatusCode::OK, "{}", a.error());
     assert_eq!(s.listing().await, ["billing/main", "customer-service/main"]);
     assert_eq!(s.fields(CS, "dev").await.unwrap_err().status, StatusCode::NOT_FOUND);
+    let a = s.send(Method::DELETE, &format!("/projects/{CS}/branches/dev"), &[], None).await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "gone is gone: {}", a.body);
+
+    // A branch on disk that never loaded can be removed by name too.
+    let stale = s.data_dir.join("default").join(CS).join("old");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("snapshot.json.gz"), b"not a snapshot").unwrap();
+    let a = s.send(Method::DELETE, &format!("/projects/{CS}/branches/old"), &[], None).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    assert!(!stale.exists());
 
     // A restart finds what is on disk and nothing else.
     let again = app_over(&s.data_dir);
     let (n, skipped) = reload(&again).unwrap();
     assert_eq!((n, skipped.len()), (2, 0));
+}
+
+/// Removing a project takes every branch of it, loaded or not, and
+/// leaves other projects and the same project of another org alone.
+#[tokio::test]
+async fn removing_a_project_takes_every_branch_of_it() {
+    let s = server();
+    s.make_org("acme").await;
+    for (uid, branch, marker) in [(CS, "main", "cs-main"), (CS, "dev", "cs-dev"), ("billing", "main", "billing")] {
+        let a = s.deploy(uid, branch, archive(uid, marker)).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    }
+    let a = s
+        .send(Method::POST, &format!("/orgs/acme/projects/{CS}/branches/main/deploy"), &[], Some(("application/gzip", archive(CS, "acme"))))
+        .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    // A branch on disk that never loaded is the project's too.
+    let stale = s.data_dir.join("default").join(CS).join("old");
+    std::fs::create_dir_all(&stale).unwrap();
+
+    let a = s.send(Method::DELETE, &format!("/projects/{CS}"), &[], None).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    assert_eq!(a.body["removed"], CS);
+    assert_eq!(a.body["branches"], json!(["dev", "main", "old"]));
+    assert_eq!(s.listing().await, ["billing/main"]);
+    assert!(!s.data_dir.join("default").join(CS).exists());
+    assert_eq!(s.on_disk(), ["acme/customer-service/main", "default/billing/main"]);
+    assert_eq!(s.fields(CS, "main").await.unwrap_err().status, StatusCode::NOT_FOUND);
+
+    // Gone is gone: a second removal is told so, as is a project never deployed.
+    let a = s.send(Method::DELETE, &format!("/projects/{CS}"), &[], None).await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.body);
+    let a = s.send(Method::DELETE, "/projects/nothing-here", &[], None).await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.body);
+    // A name that could leave the data directory is refused before use.
+    let a = s.send(Method::DELETE, "/projects/..%2Fdefault", &[], None).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(s.on_disk(), ["acme/customer-service/main", "default/billing/main"]);
+
+    // Under the org prefix it is that org's project.
+    let a = s.send(Method::DELETE, &format!("/orgs/acme/projects/{CS}"), &[], None).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    assert_eq!(a.body["removed"], format!("acme/{CS}"));
+    assert_eq!(s.on_disk(), ["default/billing/main"]);
+
+    // A restart finds what is left and nothing else.
+    let again = app_over(&s.data_dir);
+    let (n, skipped) = reload(&again).unwrap();
+    assert_eq!((n, skipped.len()), (1, 0));
 }
 
 /// A name that could step out of its project's directory, or out of
@@ -1046,6 +1128,12 @@ async fn a_probe_reads_the_warehouse_the_request_points_at() {
         "connection.port must be a number",
     );
     refused(
+        s.post(&format!("{base}/tables"), json!({ "connection": { "query_timeout": 10_800 } })).await,
+        StatusCode::BAD_REQUEST,
+        "Invalid",
+        "connection.query_timeout cannot be sent",
+    );
+    refused(
         s.post(&format!("/projects/{CS}/branches/main/datasources/lake/tables"), conn.clone()).await,
         StatusCode::NOT_FOUND,
         "NotFound",
@@ -1157,10 +1245,100 @@ fn sales(name: &str) -> std::path::PathBuf {
     path
 }
 
+/// A request's `cache_ttl` is over the datasource's: written with a
+/// unit or as seconds, `-1` never expires and `0` keeps nothing, and a
+/// stored result older than a request's TTL does not answer it.
+#[tokio::test]
+async fn a_run_takes_its_own_cache_ttl() {
+    let s = server();
+    assert_eq!(s.deploy(CS, "main", archive(CS, "one")).await.status, StatusCode::OK);
+    let file = sales("ttl");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let ask = |expr: &str, ttl: Value| json!({ "expr": expr, "cache_ttl": ttl, "connection": { "file": file.to_str().unwrap() } });
+
+    // A run cannot set its own statement timeout either.
+    let long = json!({ "expr": "category asc, revenue", "connection": { "file": file.to_str().unwrap(), "query_timeout": 10_800 } });
+    let a = s.post(&run, long).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert!(a.error().contains("connection.query_timeout cannot be sent"), "{}", a.error());
+
+    let half = s.post(&run, ask("category asc, revenue", json!("30m"))).await;
+    assert_eq!(
+        (half.status, &half.body["cache"], &half.body["cache_ttl"]),
+        (StatusCode::OK, &json!("miss"), &json!(1800)),
+        "{}",
+        half.body
+    );
+    let read = s.get(&format!("/results/{}", half.body["id"].as_str().unwrap())).await;
+    assert_eq!(read.body["cache_ttl"], 1800, "the result says it when read again");
+    let again = s.post(&run, ask("category asc, revenue", json!(3600))).await;
+    assert_eq!((&again.body["cache"], &again.body["id"]), (&json!("hit"), &half.body["id"]), "young enough for an hour");
+
+    let never = s.post(&run, ask("category desc, revenue", json!(-1))).await;
+    assert_eq!((&never.body["cache_ttl"], &never.body["expires_at"]), (&json!("never"), &json!("9999-12-31T00:00:00Z")), "{}", never.body);
+    let found = s.post(&run, ask("category desc, revenue", json!("-1"))).await;
+    assert_eq!((&found.body["cache"], &found.body["id"]), (&json!("hit"), &never.body["id"]));
+
+    // A second on, a one-second TTL is too strict for what is stored.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let strict = s.post(&run, ask("category asc, revenue", json!("1s"))).await;
+    assert_eq!((&strict.body["cache"], &strict.body["cache_ttl"]), (&json!("miss"), &json!(1)), "{}", strict.body);
+    assert_ne!(strict.body["id"], half.body["id"]);
+
+    // Zero keeps nothing: two of them are two runs, and neither says a TTL.
+    let (x, y) = (s.post(&run, ask("revenue", json!(0))).await, s.post(&run, ask("revenue", json!("0"))).await);
+    assert_eq!((&x.body["cache"], &y.body["cache"]), (&json!("miss"), &json!("miss")));
+    assert_ne!(x.body["id"], y.body["id"]);
+    assert!(x.body.get("cache_ttl").is_none(), "{}", x.body);
+
+    // The datasource's own, with a unit, when the request says none.
+    let by_source = |ttl: &str| json!({ "expr": "category, revenue", "connection": { "file": file.to_str().unwrap(), "cache_ttl": ttl } });
+    let ds = s.post(&run, by_source("2h")).await;
+    assert_eq!((ds.status, &ds.body["cache_ttl"]), (StatusCode::OK, &json!(7200)), "{}", ds.body);
+    let wrong = s.post(&run, by_source("2 hours")).await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+    assert!(wrong.body.to_string().contains("not a duration"), "{}", wrong.body);
+
+    for bad in [json!("1.5h"), json!("1h30m"), json!(-2), json!(true), json!("10w")] {
+        let r = s.post(&run, ask("revenue", bad.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+        assert!(r.body.to_string().contains("not a duration"), "{bad}: {}", r.body);
+    }
+}
+
+/// A datasource deployed to keep nothing keeps nothing: a request that
+/// asks to cache its result there is refused, by `cache_ttl` or by a
+/// `cache_ttl` in its connection, and one that asks for none still runs.
+#[tokio::test]
+async fn a_datasource_that_keeps_nothing_refuses_a_request_to_cache() {
+    let s = server();
+    let file = sales("never-cache");
+    let mut files = fixture_files(CS, "one");
+    files.iter_mut().find(|(p, _)| p == "datasources.yml").unwrap().1 =
+        format!("dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  cache_ttl: 0\n  file: {}\n", file.display());
+    assert_eq!(s.deploy(CS, "main", archive_of(&files)).await.status, StatusCode::OK);
+    let run = format!("/projects/{CS}/branches/main/run");
+
+    for body in [
+        json!({ "expr": "category, revenue", "cache_ttl": "1h" }),
+        json!({ "expr": "category, revenue", "cache_ttl": -1 }),
+        json!({ "expr": "category, revenue", "connection": { "cache_ttl": "30m" } }),
+    ] {
+        let r = s.post(&run, body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.body);
+        assert!(r.body.to_string().contains("datasource dw keeps no results"), "{body}: {}", r.body);
+    }
+    for body in [json!({ "expr": "category, revenue" }), json!({ "expr": "category, revenue", "cache_ttl": 0 })] {
+        let (a, b) = (s.post(&run, body.clone()).await, s.post(&run, body.clone()).await);
+        assert_eq!((a.status, &a.body["cache"], &b.body["cache"]), (StatusCode::OK, &json!("miss"), &json!("miss")), "{body}: {}", a.body);
+        assert_ne!(a.body["id"], b.body["id"], "nothing is kept");
+    }
+}
+
 /// A plan is run: the rows come back with their types, the record says
 /// where they came from, an identical question is answered from what is
-/// stored, and a result is read again by its id, a page at a time or
-/// whole as Arrow.
+/// stored, and a result is read again by its id, a page at a time, or
+/// whole as NDJSON or CSV.
 #[tokio::test]
 async fn a_run_answers_with_rows_and_is_found_again() {
     let s = server();
@@ -1183,6 +1361,21 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     assert_eq!(a.body["columns"][0]["type"], "string");
     assert_eq!((&a.body["columns"][1]["type"], &a.body["columns"][1]["arrow_type"]), (&json!("decimal"), &json!("Decimal128(38, 2)")));
     assert_eq!(a.body["rows"], json!([["books", "30.50"], ["games", "5.25"], ["toys", "1.00"]]), "a decimal is a string, at its scale");
+    // Each column carries what the plan says of it: its field, its kind,
+    // and a format, here guessed from the type since nothing gave one.
+    assert_eq!(
+        (&a.body["columns"][0]["kind"], &a.body["columns"][0]["field_uid"]),
+        (&json!("dimension"), &json!("category")),
+        "{}",
+        a.body["columns"]
+    );
+    assert!(a.body["columns"][0].get("format").is_none(), "text is shown as it is: {}", a.body["columns"][0]);
+    assert_eq!(
+        (&a.body["columns"][1]["format"], &a.body["columns"][1]["format_source"]),
+        (&json!({ "type": "number", "precision": 2 }), &json!("default")),
+        "{}",
+        a.body["columns"][1]
+    );
     assert_eq!(
         (&a.body["project_uid"], &a.body["branch"], &a.body["datasource_uid"], &a.body["org_uid"]),
         (&json!(CS), &json!("main"), &json!("dw"), &json!("default"))
@@ -1190,6 +1383,7 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     assert_eq!((&a.body["tables"], &a.body["dirty"], &a.body["row_limit"]), (&json!(["sales"]), &json!(false), &Value::Null));
     assert!(a.body["sql"].as_str().unwrap().contains("sales T0"), "{}", a.body["sql"]);
     assert!(a.body["expires_at"].as_str() > a.body["finished_at"].as_str());
+    assert_eq!(a.body["cache_ttl"], 86_400, "a datasource that says nothing keeps a result a day");
     assert!(!String::from_utf8_lossy(&a.raw).contains("never-echoed"), "a credential is in no answer");
     let id = a.body["id"].as_str().unwrap().to_string();
 
@@ -1198,6 +1392,22 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     let again = s.post(&run, ask(json!({}))).await;
     assert_eq!((&again.body["cache"], again.body["id"].as_str()), (&json!("hit"), Some(id.as_str())));
     assert_eq!(again.body["rows"], a.body["rows"]);
+    assert!(again.body["cache_age_secs"].as_u64().is_some(), "a hit says how old it is: {}", again.body);
+    assert_eq!(again.body["columns"], a.body["columns"]);
+    // The same statement asked with another format is the same stored
+    // result, shown as this request says.
+    let mut spec = spec_of("category asc, revenue");
+    spec["projections"][1]["format"] = json!("currency:0");
+    let shown = s.post(&run, json!({ "spec": spec, "connection": { "file": file.to_str().unwrap(), "password": "never-echoed" } })).await;
+    assert_eq!((&shown.body["cache"], shown.body["id"].as_str()), (&json!("hit"), Some(id.as_str())), "{}", shown.body);
+    assert_eq!(
+        (&shown.body["columns"][1]["format"], &shown.body["columns"][1]["format_source"]),
+        (&json!({ "type": "currency", "precision": 0 }), &json!("projection"))
+    );
+    // Read again by its id, it is shown as the run that made it said.
+    let read = s.get(&format!("/results/{id}")).await;
+    assert_eq!(read.body["columns"], a.body["columns"], "{}", read.body);
+    assert!(read.body["cache_age_secs"].as_u64().is_some(), "{}", read.body);
     let fresh = s.post(&run, ask(json!({ "fresh": true }))).await;
     assert_eq!(fresh.body["cache"], "miss");
     assert_ne!(fresh.body["id"], a.body["id"]);
@@ -1214,12 +1424,60 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     assert!(page.body.get("cache").is_none(), "only a request to run says how it was met");
     let last = s.get(&format!("/results/{id}?offset=2")).await;
     assert_eq!((&last.body["rows"], &last.body["complete"]), (&json!([["toys", "1.00"]]), &json!(true)));
-    let arrow = s.send(Method::GET, &format!("/results/{id}"), &[("accept", "application/vnd.apache.arrow.stream")], None).await;
-    assert_eq!(arrow.status, StatusCode::OK);
-    assert_eq!(arrow.headers["content-type"], "application/vnd.apache.arrow.stream");
-    let read = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(arrow.raw), None).unwrap();
-    assert_eq!(read.schema().field(1).data_type().to_string(), "Decimal128(38, 2)");
-    assert_eq!(read.map(|b| b.unwrap().num_rows()).sum::<usize>(), 3);
+    // The whole of it as NDJSON: the record and its columns, then a row
+    // a line, the rows a page has.
+    let whole = |accept: &'static str, gzip: bool| {
+        let url = format!("/results/{id}");
+        let s = &s;
+        async move {
+            let mut headers = vec![("accept", accept)];
+            if gzip {
+                headers.push(("accept-encoding", "gzip"));
+            }
+            let got = s.send(Method::GET, &url, &headers, None).await;
+            assert_eq!(got.status, StatusCode::OK);
+            assert_eq!(got.headers.get("content-encoding").map(|v| v.to_str().unwrap()), gzip.then_some("gzip"));
+            let raw = if gzip {
+                let mut text = Vec::new();
+                std::io::Read::read_to_end(&mut flate2::read::MultiGzDecoder::new(&got.raw[..]), &mut text).unwrap();
+                text
+            } else {
+                got.raw.clone()
+            };
+            (got, String::from_utf8(raw).unwrap())
+        }
+    };
+    let (nd, text) = whole("application/x-ndjson", false).await;
+    assert_eq!(nd.headers["content-type"], "application/x-ndjson");
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!((&lines[0]["id"], &lines[0]["columns"][1]["arrow_type"]), (&json!(id), &json!("Decimal128(38, 2)")));
+    assert!(lines[0].get("rows").is_none(), "the rows follow the record");
+    assert_eq!(Value::Array(lines[1..].to_vec()), a.body["rows"]);
+    // Gzipped, the rows are the members as they are kept: the same text.
+    assert_eq!(whole("application/x-ndjson", true).await.1, text);
+    // CSV: a header, then every row.
+    let (csv, text) = whole("text/csv", false).await;
+    assert_eq!(csv.headers["content-type"], "text/csv");
+    assert_eq!(text, "Category,Revenue\nbooks,30.50\ngames,5.25\ntoys,1.00\n");
+    assert_eq!(whole("text/csv", true).await.1, text);
+    assert_eq!(csv.headers["vary"], "accept, accept-encoding");
+    // Arrow is not served: asked for alone, it is refused, not answered
+    // with a page of JSON a client would take for the whole result.
+    let at = format!("/results/{id}");
+    let arrow = s.send(Method::GET, &at, &[("accept", "application/vnd.apache.arrow.stream")], None).await;
+    assert_eq!((arrow.status, &arrow.body["error"]["class"]), (StatusCode::NOT_ACCEPTABLE, &json!("NotAcceptable")), "{}", arrow.body);
+    let either = s.send(Method::GET, &at, &[("accept", "application/vnd.apache.arrow.stream, application/json;q=0.5")], None).await;
+    assert_eq!((either.status, &either.body["rows"]), (StatusCode::OK, &a.body["rows"]), "with JSON beside it, JSON");
+    // Qualities decide, and a refused one is refused.
+    let refused = s.send(Method::GET, &at, &[("accept", "text/csv;q=0, application/json")], None).await;
+    assert_eq!(
+        (refused.headers["content-type"].to_str().unwrap(), refused.headers["vary"].to_str().unwrap()),
+        ("application/json", "accept")
+    );
+    let better = s.send(Method::GET, &at, &[("accept", "application/json;q=0.4, text/csv;q=0.9")], None).await;
+    assert_eq!(better.headers["content-type"], "text/csv");
+    let plain = s.send(Method::GET, &at, &[("accept", "text/csv"), ("accept-encoding", "gzip;Q=0, br")], None).await;
+    assert!(plain.headers.get("content-encoding").is_none() && plain.raw.starts_with(b"Category"), "gzip refused is not sent");
 
     // A table the result read has changed: it stops answering.
     let invalidate = |body: Value| s.post("/cache/invalidate", body);
@@ -1254,7 +1512,7 @@ async fn a_run_answers_with_rows_and_is_found_again() {
     );
     let none = s.get("/results/r-none").await;
     assert_eq!((none.status, none.class()), (StatusCode::NOT_FOUND, "NotFound"));
-    assert_eq!(s.send(Method::DELETE, "/results/r-none", &[], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(s.post("/jobs/r-none/cancel", json!({})).await.status, StatusCode::NOT_FOUND);
     // A request that plans to nothing is refused as `sql` refuses it.
     let bad = s.post(&run, json!({ "expr": "no_such_field", "connection": { "file": file.to_str().unwrap() } })).await;
     assert_eq!(bad.status, s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "expr": "no_such_field" })).await.status);
@@ -1277,8 +1535,8 @@ async fn a_run_is_answered_by_its_id_and_a_failure_is_recorded() {
     let done = s.get(&format!("/results/{id}?wait=20")).await;
     assert_eq!((done.status, &done.body["status"], &done.body["row_count"]), (StatusCode::OK, &json!("succeeded"), &json!(3)));
     // Over already: cancelling changes nothing and says how it ended.
-    let late = s.send(Method::DELETE, &format!("/results/{id}"), &[], None).await;
-    assert_eq!((late.status, &late.body["status"]), (StatusCode::OK, &json!("succeeded")));
+    let late = s.post(&format!("/jobs/{id}/cancel"), json!({})).await;
+    assert_eq!((late.status, &late.body["status"]), (StatusCode::ACCEPTED, &json!("succeeded")));
 
     // The warehouse is not there. The request is answered; the run failed.
     // (Asked fresh: the cache is found by the project and the statement
@@ -1289,6 +1547,10 @@ async fn a_run_is_answered_by_its_id_and_a_failure_is_recorded() {
     assert_eq!((failed.status, &failed.body["status"]), (StatusCode::OK, &json!("failed")), "{}", failed.body);
     assert!(failed.body["error"].as_str().unwrap().contains("absent.duckdb"), "{}", failed.body);
     assert!(failed.body.get("rows").is_none() && failed.body["expires_at"].is_null());
+    // Arrow alone is refused whether or not the run has rows to send.
+    let at = format!("/results/{}", failed.body["id"].as_str().unwrap());
+    let arrow = s.send(Method::GET, &at, &[("accept", "application/vnd.apache.arrow.stream")], None).await;
+    assert_eq!(arrow.status, StatusCode::NOT_ACCEPTABLE, "{}", arrow.body);
     // A failure does not answer the next request.
     let next = s.post(&run, json!({ "expr": "category, revenue", "connection": { "file": file.to_str().unwrap() } })).await;
     assert_eq!(
@@ -1315,6 +1577,8 @@ async fn a_default_limit_and_a_datasource_that_keeps_nothing() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: Some(2),
+        max_concurrent_queries: 40,
+        prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("limits");
@@ -1437,6 +1701,8 @@ async fn the_tools_that_run_are_offered_only_when_named() {
         deploying: std::sync::Mutex::new(()),
         runs: crate::open_runs(&data_dir, &crate::RunLimits::default()).unwrap(),
         default_sql_limit: None,
+        max_concurrent_queries: 40,
+        prep: None,
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("tools");
@@ -1462,6 +1728,13 @@ async fn the_tools_that_run_are_offered_only_when_named() {
     assert_eq!((rest["rows"].as_array().unwrap().len(), &rest["complete"]), (1, &json!(true)));
     let again = s.tool(&[], "run", json!({ "project": CS, "spec": spec })).await;
     assert_eq!(again.body["result"]["structuredContent"]["cache"], "hit");
+    assert!(again.body["result"]["structuredContent"]["cache_age_secs"].as_u64().is_some(), "{}", again.body);
+    // An agent is told a format the model or the query gave, by its
+    // type, and not one guessed from the column's type.
+    for c in again.body["result"]["structuredContent"]["columns"].as_array().unwrap() {
+        assert!(c.get("format_source").is_none() && c.get("display_type").is_none(), "{c}");
+        assert!(c.get("format").is_none(), "Revenue's is guessed, so not sent: {c}");
+    }
     // A tool reads every row it is handed, so it may ask for fewer.
     let many = s.tool(&[], "run", json!({ "project": CS, "spec": spec, "limit": 5000 })).await;
     assert_eq!(many.body["result"]["isError"], true, "{}", many.body);
@@ -1482,6 +1755,9 @@ async fn the_tools_that_run_are_offered_only_when_named() {
 #[tokio::test]
 async fn an_org_is_its_own_set_of_projects() {
     let s = server();
+    s.make_org("acme").await;
+    s.make_org("globex").await;
+    s.make_org("passing").await;
     assert_eq!(s.deploy(CS, "main", archive(CS, "plain")).await.status, StatusCode::OK);
     for org in ["acme", "globex"] {
         let a = s.deploy_to(org, CS, "main", archive(CS, org)).await;
@@ -1510,10 +1786,15 @@ async fn an_org_is_its_own_set_of_projects() {
     };
     assert_eq!(s.listing().await, ["customer-service/main"]);
     assert_eq!(listed(s.get("/orgs/acme/projects").await), ["billing/main", "customer-service/main"]);
-    assert_eq!(listed(s.get("/orgs/nobody/projects").await), Vec::<String>::new(), "an org with nothing deployed has nothing");
+    assert_eq!(listed(s.get("/orgs/passing/projects").await), Vec::<String>::new(), "an org with nothing deployed has nothing");
     assert_eq!(
         s.get("/orgs").await.body["orgs"],
-        json!([{ "org": "acme", "deployments": 2 }, { "org": "default", "deployments": 1 }, { "org": "globex", "deployments": 1 }])
+        json!([
+            { "org": "acme", "deployments": 2 },
+            { "org": "default", "deployments": 1 },
+            { "org": "globex", "deployments": 1 },
+            { "org": "passing", "deployments": 0 }
+        ])
     );
 
     // What one org has, another does not, and is told so by name.
@@ -1560,6 +1841,88 @@ async fn an_org_is_its_own_set_of_projects() {
     assert_eq!(keys, s.on_disk());
 }
 
+/// Only `POST /orgs` makes an org, and `DELETE /orgs/{org}` removes one
+/// only once it is empty. A deploy or a validation to an org
+/// nobody made is refused and leaves nothing behind, so an `org:` in
+/// project.yml that is mistyped, or changed to rename the org, makes
+/// no org; nothing else under the org's prefix answers either. An org
+/// is made once, `default` is there from the start, and a made org
+/// with nothing in it is still one after a restart.
+#[tokio::test]
+async fn only_the_create_endpoint_makes_an_org() {
+    let s = server();
+    let a = s.deploy_to("acme", CS, "main", archive(CS, "acme")).await;
+    assert_eq!((a.status, a.class()), (StatusCode::NOT_FOUND, "NotFound"), "{}", a.body);
+    assert!(a.error().contains("POST /orgs"), "{}", a.error());
+    let a = s
+        .send(
+            Method::POST,
+            &format!("/orgs/acme/projects/{CS}/branches/main/validate"),
+            &[],
+            Some(("application/gzip", archive(CS, "acme"))),
+        )
+        .await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.body);
+    for path in ["/orgs/acme/projects", "/orgs/acme/projects/shop/datasets"] {
+        assert_eq!(s.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert!(!s.data_dir.join("acme").exists(), "a refused deploy makes no directory");
+    assert_eq!(s.get("/orgs").await.body["orgs"], json!([{ "org": "default", "deployments": 0 }]));
+
+    // The default org needs no making, and cannot be made again.
+    assert_eq!(s.deploy(CS, "main", archive(CS, "plain")).await.status, StatusCode::OK);
+    assert_eq!(s.deploy_to("default", CS, "dev", archive(CS, "plain")).await.status, StatusCode::OK);
+    let a = s.post("/orgs", json!({ "org": "default" })).await;
+    assert_eq!((a.status, a.class()), (StatusCode::CONFLICT, "Conflict"), "{}", a.body);
+
+    // Made, it takes a deploy; made twice, it is told it exists.
+    let a = s.post("/orgs", json!({ "org": "acme" })).await;
+    assert_eq!((a.status, a.body.clone()), (StatusCode::CREATED, json!({ "org": "acme" })));
+    assert_eq!(s.post("/orgs", json!({ "org": "acme" })).await.status, StatusCode::CONFLICT);
+    assert_eq!(s.deploy_to("acme", CS, "main", archive(CS, "acme")).await.status, StatusCode::OK);
+
+    // A rename by project.yml is a deploy to an org nobody made.
+    let a = s.deploy_to("acme-renamed", CS, "main", archive(CS, "acme")).await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.body);
+    assert_eq!(s.on_disk(), ["acme/customer-service/main", "default/customer-service/dev", "default/customer-service/main"]);
+
+    // A name is checked as any org's is, and the body is only a name.
+    for bad in [json!({ "org": "Acme" }), json!({ "org": ".cache" }), json!({ "org": "lock" }), json!({ "org": "../x" })] {
+        let a = s.post("/orgs", bad.clone()).await;
+        assert_eq!((a.status, a.class()), (StatusCode::BAD_REQUEST, "Invalid"), "{bad}: {}", a.body);
+    }
+    assert_eq!(s.post("/orgs", json!({ "org": "x", "owner": "y" })).await.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // An org with nothing in it is one still, after a restart too.
+    s.make_org("globex").await;
+    let again = app_over(&s.data_dir);
+    reload(&again).unwrap();
+    let restarted = Server { router: router(again.clone()), app: again, data_dir: s.data_dir.clone() };
+    assert_eq!(restarted.get("/orgs/globex/projects").await.status, StatusCode::OK);
+    assert_eq!(
+        restarted.get("/orgs").await.body["orgs"],
+        json!([{ "org": "acme", "deployments": 1 }, { "org": "default", "deployments": 2 }, { "org": "globex", "deployments": 0 }])
+    );
+
+    // An org is removed only when empty, and default never is.
+    let a = restarted.send(Method::DELETE, "/orgs/acme", &[], None).await;
+    assert_eq!((a.status, a.class()), (StatusCode::CONFLICT, "Conflict"), "{}", a.body);
+    assert!(a.error().contains(CS), "it says what is in the way: {}", a.error());
+    let a = restarted.send(Method::DELETE, "/orgs/default", &[], None).await;
+    assert_eq!((a.status, a.class()), (StatusCode::CONFLICT, "Conflict"), "{}", a.body);
+    assert_eq!(restarted.send(Method::DELETE, "/orgs/nobody", &[], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(restarted.send(Method::DELETE, "/orgs/Bad.Name", &[], None).await.status, StatusCode::BAD_REQUEST);
+    let a = restarted.send(Method::DELETE, "/orgs/globex", &[], None).await;
+    assert_eq!((a.status, a.body.clone()), (StatusCode::OK, json!({ "removed": "globex" })));
+    assert!(!s.data_dir.join("globex").exists());
+    // Its projects removed, acme is empty and goes; a deploy to it is refused again.
+    assert_eq!(restarted.send(Method::DELETE, &format!("/orgs/acme/projects/{CS}"), &[], None).await.status, StatusCode::OK);
+    assert_eq!(restarted.send(Method::DELETE, "/orgs/acme", &[], None).await.status, StatusCode::OK);
+    assert_eq!(restarted.deploy_to("acme", CS, "main", archive(CS, "acme")).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(restarted.get("/orgs").await.body["orgs"], json!([{ "org": "default", "deployments": 2 }]));
+    std::mem::forget(restarted);
+}
+
 /// An org is what its directory is called. `default` renamed while the
 /// server is down is that org when it starts again, and what was
 /// deployed with no org is the new org's. A deployment laid out as
@@ -1598,6 +1961,7 @@ async fn a_renamed_directory_is_that_org_and_an_old_layout_is_said() {
 #[tokio::test]
 async fn an_orgs_agent_is_told_of_no_other_org() {
     let s = server();
+    s.make_org("acme").await;
     assert_eq!(s.deploy(CS, "main", archive(CS, "plain")).await.status, StatusCode::OK);
     assert_eq!(s.deploy(CS, "dev", archive(CS, "plain-dev")).await.status, StatusCode::OK);
     assert_eq!(s.deploy_to("acme", CS, "dev", archive(CS, "acme")).await.status, StatusCode::OK);
@@ -1622,8 +1986,9 @@ async fn an_orgs_agent_is_told_of_no_other_org() {
     // An org is not a tool's to name.
     let a = s.tool(&[], "fields", json!({ "project": CS, "org": "acme" })).await;
     assert!(a.body["error"].is_object(), "{}", a.body);
+    // Nor is there an endpoint for an org nobody made.
     let a = s.tool_of("nobody", "fields", json!({ "project": CS })).await;
-    assert_eq!(a.body["result"]["isError"], true, "{}", a.body);
+    assert_eq!((a.status, a.class()), (StatusCode::NOT_FOUND, "NotFound"), "{}", a.body);
 }
 
 /// A result is its org's alone. The same question in two orgs is two
@@ -1633,6 +1998,8 @@ async fn an_orgs_agent_is_told_of_no_other_org() {
 #[tokio::test]
 async fn a_result_is_its_orgs_alone() {
     let s = server();
+    s.make_org("acme").await;
+    s.make_org("globex").await;
     assert_eq!(s.deploy(CS, "main", archive(CS, "one")).await.status, StatusCode::OK);
     assert_eq!(s.deploy_to("acme", CS, "main", archive(CS, "one")).await.status, StatusCode::OK);
     let file = sales("orgs");
@@ -1654,7 +2021,7 @@ async fn a_result_is_its_orgs_alone() {
         let a = s.get(&path).await;
         assert_eq!((a.status, a.class()), (StatusCode::NOT_FOUND, "NotFound"), "{path}");
         assert_eq!(a.error().replace(&theirs, "X").replace(&ours, "X"), unknown.error().replace("r-none", "X"), "{path}");
-        let a = s.send(Method::DELETE, &path, &[], None).await;
+        let a = s.post(&format!("{}/cancel", path.replace("/results/", "/jobs/")), json!({})).await;
         assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}");
     }
     assert_eq!(s.get(&format!("/orgs/acme/results/{theirs}")).await.body["status"], "succeeded", "and it is still its org's to read");
@@ -1677,6 +2044,7 @@ async fn a_result_is_its_orgs_alone() {
 #[tokio::test]
 async fn a_datasources_credential_is_the_one_it_was_deployed_with() {
     let s = server();
+    s.make_org("acme").await;
     let file = sales("credentials");
     let entry = |extra: &str| {
         let mut files = fixture_files(CS, "one");
@@ -1739,7 +2107,15 @@ async fn a_datasources_credential_is_the_one_it_was_deployed_with() {
     {
         assert_eq!(connects(&s, "default", "main", elsewhere.clone()), (None, None), "{elsewhere}");
     }
-    assert_eq!(connects(&s, "default", "main", json!({ "schema": "marts", "query_timeout": 5 })), both());
+    assert_eq!(connects(&s, "default", "main", json!({ "schema": "marts", "query_wait_time": 5 })), both());
+    // The statement timeout is the datasource's: a request that sends
+    // one, longer or shorter, is refused and nothing runs.
+    for timeout in [json!(5), json!(10_800), json!("60")] {
+        let sent = json!({ "query_timeout": timeout }).as_object().cloned().unwrap();
+        let refused = crate::probe::connection_of(&s.app, ("default", CS, "main"), "dw", None, &sent, None).map(|_| ()).unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{timeout}");
+        assert!(refused.2.contains("query_timeout") && refused.2.contains("datasources.yml"), "{}", refused.2);
+    }
 
     // A deploy that carries none keeps it, and a restart finds it.
     let a = s.deploy(CS, "main", without.clone()).await;
@@ -1810,4 +2186,417 @@ async fn a_datasources_credential_is_the_one_it_was_deployed_with() {
     assert!(acme.join("secrets.json").exists());
     assert_eq!(s.send(Method::DELETE, &format!("/orgs/acme/projects/{CS}/branches/main"), &[], None).await.status, StatusCode::OK);
     assert!(!acme.exists());
+}
+
+// ------------------------------------------------------- a deploy told as it goes
+
+/// The lines of a streamed answer, each parsed.
+fn lines_of(a: &Answer) -> Vec<Value> {
+    String::from_utf8_lossy(&a.raw).lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}"))).collect()
+}
+
+fn events_of(lines: &[Value]) -> Vec<&str> {
+    lines.iter().map(|l| l["event"].as_str().unwrap()).collect()
+}
+
+const STREAM: (&str, &str) = ("accept", "application/x-ndjson");
+
+/// Asked for NDJSON, a deploy says each step as it is done, then the
+/// answer it would have given whole, and is made as one that was not
+/// streamed is.
+#[tokio::test]
+async fn a_deploy_streams_its_steps_when_asked() {
+    let s = server();
+    let path = format!("/projects/{CS}/branches/main/deploy");
+    let a = s.send(Method::POST, &path, &[STREAM], Some(("application/gzip", archive(CS, "one")))).await;
+    assert_eq!(a.status, StatusCode::OK);
+    assert_eq!(a.headers["content-type"], "application/x-ndjson");
+    let lines = lines_of(&a);
+    assert_eq!(events_of(&lines), ["unpacked", "loaded", "compiled", "test", "tested", "live", "done"], "{lines:?}");
+    assert_eq!(lines[2]["tables"], 1);
+    assert_eq!(lines[3]["name"], "smoke");
+    assert_eq!(lines[3]["status"], "passed");
+    assert!(lines.iter().take(6).all(|l| l["ms"].is_u64()), "{lines:?}");
+    let done = &lines[6]["result"];
+    let whole = s.deploy(CS, "main", archive(CS, "one")).await.body;
+    for k in ["project", "branch", "tables", "fields", "test_results", "validated_only", "credentials"] {
+        assert_eq!(done[k], whole[k], "{k}");
+    }
+    assert_eq!(s.listing().await, ["customer-service/main"]);
+
+    // A validation streams the same steps and makes nothing live.
+    let path = format!("/projects/{CS}/branches/other/validate");
+    let a = s
+        .send(
+            Method::POST,
+            &path,
+            &[("accept", "application/json, application/x-ndjson;q=0.9")],
+            Some(("application/gzip", archive(CS, "two"))),
+        )
+        .await;
+    let lines = lines_of(&a);
+    assert_eq!(events_of(&lines), ["unpacked", "loaded", "compiled", "test", "tested", "done"], "{lines:?}");
+    assert_eq!(lines[5]["result"]["validated_only"], true);
+    assert_eq!(s.listing().await, ["customer-service/main"]);
+
+    // Not asked, the answer is the one JSON object it always was.
+    let a = s.deploy(CS, "main", archive(CS, "one")).await;
+    assert!(a.headers["content-type"].to_str().unwrap().starts_with("application/json"));
+}
+
+/// What is refused before any work keeps its status on a stream; what
+/// is refused once the stream is open is its last line, with the status
+/// it would have had.
+#[tokio::test]
+async fn a_streamed_deploy_says_how_it_failed() {
+    let s = server();
+    let path = format!("/projects/{CS}/branches/main/deploy");
+    let a = s.send(Method::POST, &path, &[STREAM], Some(("application/gzip", Vec::new()))).await;
+    assert_eq!((a.status, a.class()), (StatusCode::BAD_REQUEST, "DeployError"), "{:?}", a.raw);
+    let a = s
+        .send(Method::POST, &format!("/projects/{CS}/branches/..%2Fx/deploy"), &[STREAM], Some(("application/gzip", archive(CS, "x"))))
+        .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{:?}", a.raw);
+
+    let mut files = fixture_files(CS, "broken");
+    files.retain(|(p, _)| p != "project.yml");
+    let a = s.send(Method::POST, &path, &[STREAM], Some(("application/gzip", archive_of(&files)))).await;
+    assert_eq!(a.status, StatusCode::OK);
+    let lines = lines_of(&a);
+    assert_eq!(events_of(&lines), ["unpacked", "error"], "{lines:?}");
+    assert_eq!(lines[1]["status"], 400);
+    assert_eq!(lines[1]["error"]["class"], "DeployError");
+    assert!(lines[1]["error"]["message"].as_str().unwrap().contains("project.yml"), "{lines:?}");
+    assert!(s.listing().await.is_empty());
+}
+
+/// A datasource's `max_concurrent_queries` is its own, from
+/// datasources.yml: a request cannot send one, and past it a run waits.
+/// A stop leaves what waits queued; the next start runs it, opened with
+/// the connection its request sent, kept sealed in between and gone once
+/// the job has ended.
+#[tokio::test]
+async fn a_queued_run_waits_out_its_datasources_cap_and_a_restart() {
+    let s = server();
+    let mut files = fixture_files(CS, "cap");
+    files.iter_mut().find(|(p, _)| p == "datasources.yml").unwrap().1 =
+        "dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  query_timeout: 5\n  max_concurrent_queries: 1\n".into();
+    assert_eq!(s.deploy(CS, "main", archive_of(&files)).await.status, StatusCode::OK);
+    let file = sales("cap");
+    let busy = sales("cap-busy");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let exec = format!("/projects/{CS}/branches/main/sql-exec");
+
+    let sent = json!({ "expr": "category, revenue", "connection": { "file": file.to_str().unwrap(), "max_concurrent_queries": 9 } });
+    let refused = s.post(&run, sent).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert!(refused.error().contains("max_concurrent_queries cannot be sent"), "{}", refused.error());
+
+    // One statement takes the datasource's one seat, for longer than
+    // the test waits.
+    let long = json!({ "datasource": "dw", "sql": "SELECT sum(i) FROM range(100000000000) t(i)", "wait": 0,
+        "connection": { "file": busy.to_str().unwrap() } });
+    let holding = s.post(&exec, long).await;
+    assert_eq!(holding.status, StatusCode::ACCEPTED, "{}", holding.body);
+    let holding = holding.body["id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while s.app.runs.get(&holding).unwrap().unwrap().status != zsql_exec::Status::Running {
+        assert!(std::time::Instant::now() < deadline, "the long statement never started");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let waiting = s.post(&run, json!({ "expr": "category, revenue", "wait": 0.5, "connection": { "file": file.to_str().unwrap() } })).await;
+    assert_eq!((waiting.status, &waiting.body["status"]), (StatusCode::ACCEPTED, &json!("queued")), "{}", waiting.body);
+    let id = waiting.body["id"].as_str().unwrap().to_string();
+    let raw = std::fs::read(s.data_dir.join(".cache/jobs.db")).unwrap();
+    assert!(!raw.windows(5).any(|w| w == b"sales"), "the connection it sent is sealed, not kept in the clear");
+
+    // The server stops: the statement it was running ends as lost, and
+    // the run that waited is still queued.
+    let runs = s.app.runs.clone();
+    tokio::task::spawn_blocking(move || runs.shutdown(std::time::Duration::from_millis(200))).await.unwrap();
+    assert_eq!(s.app.runs.get(&id).unwrap().unwrap().status, zsql_exec::Status::Queued);
+
+    // The next start runs it with the file its request named, which the
+    // deployed datasource does not have.
+    let again = app_over(&s.data_dir);
+    let restarted = Server { router: router(again.clone()), app: again, data_dir: s.data_dir.clone() };
+    let done = restarted.get(&format!("/results/{id}?wait=20")).await;
+    assert_eq!(
+        (done.status, &done.body["status"], &done.body["row_count"]),
+        (StatusCode::OK, &json!("succeeded"), &json!(3)),
+        "{}",
+        done.body
+    );
+    let lost = restarted.get(&format!("/results/{holding}")).await;
+    assert_eq!((&lost.body["status"], &lost.body["reason"]), (&json!("failed"), &json!("node_lost")), "{}", lost.body);
+    assert!(restarted.app.runs.jobs().secret(&id).unwrap().is_none(), "the sealed connection went with the job");
+    std::mem::forget(restarted);
+}
+
+/// The jobs of an org through their routes: a page newest first and the
+/// next, narrowed by type; counts with how requests were met; one job
+/// with its detail; a cancel, 202; the request log, with a failed
+/// request's body kept and its connection not; and the server's status.
+#[tokio::test]
+async fn the_jobs_and_the_request_log_through_their_routes() {
+    let s = server();
+    assert_eq!(s.deploy(CS, "main", archive(CS, "jobs")).await.status, StatusCode::OK);
+    let file = sales("jobs");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let ask = |expr: &str| json!({ "expr": expr, "connection": { "file": file.to_str().unwrap(), "password": "s3cret" } });
+    let first = s.post(&run, ask("category, revenue")).await;
+    assert_eq!(first.body["status"], "succeeded", "{}", first.body);
+    let hit = s.post(&run, ask("category, revenue")).await;
+    assert_eq!(hit.body["cache"], "hit");
+    for expr in ["category asc, revenue", "category desc, revenue"] {
+        assert_eq!(s.post(&run, ask(expr)).await.body["status"], "succeeded");
+    }
+    let refused = s.post(&run, ask("no_such_field")).await;
+    assert!(refused.status.is_client_error(), "{}", refused.body);
+
+    let page = s.get("/jobs?limit=2").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let jobs = page.body["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs[0]["queued_at"].as_str() >= jobs[1]["queued_at"].as_str(), "newest first");
+    let cursor = page.body["next_cursor"].as_i64().expect("a next page");
+    let next = s.get(&format!("/jobs?limit=2&cursor={cursor}")).await;
+    let next_jobs = next.body["jobs"].as_array().unwrap();
+    assert_eq!(next_jobs.len(), 1, "three jobs ran; the hit made none: {}", next.body);
+    assert!(next_jobs.iter().all(|j| !jobs.iter().any(|k| k["id"] == j["id"])), "no job twice");
+    assert_eq!(s.get("/jobs?type=sql").await.body["jobs"], json!([]));
+    assert_eq!(s.get("/jobs?type=nope").await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.get("/jobs?since=1h&status=succeeded").await.body["jobs"].as_array().unwrap().len(), 3);
+
+    let one = s.get(&format!("/jobs/{}", first.body["id"].as_str().unwrap())).await;
+    assert_eq!(
+        (one.status, &one.body["type"], &one.body["detail"]["row_count"]),
+        (StatusCode::OK, &json!("semantic"), &json!(3)),
+        "{}",
+        one.body
+    );
+    assert!(one.body["queue_ms"].is_i64() && one.body["run_ms"].is_i64(), "{}", one.body);
+    assert_eq!(s.get("/jobs/r-none").await.status, StatusCode::NOT_FOUND);
+    let done = s.post(&format!("/jobs/{}/cancel", first.body["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!((done.status, &done.body["status"], &done.body["cancellable"]), (StatusCode::ACCEPTED, &json!("succeeded"), &json!(false)));
+
+    // The request log is written behind the requests.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let logged = loop {
+        let r = s.get("/requests?limit=100").await;
+        if r.body["requests"].as_array().unwrap().len() >= 5 {
+            break r;
+        }
+        assert!(std::time::Instant::now() < deadline, "the requests were never logged: {}", r.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    let rows = logged.body["requests"].as_array().unwrap();
+    let outcomes: Vec<&str> = rows.iter().filter(|r| r["kind"] == "run").map(|r| r["outcome"].as_str().unwrap()).collect();
+    assert_eq!(outcomes.iter().filter(|o| **o == "started").count(), 3, "{outcomes:?}");
+    assert_eq!(outcomes.iter().filter(|o| **o == "hit").count(), 1, "{outcomes:?}");
+    let failed = rows.iter().find(|r| r["http_status"].as_u64().unwrap() >= 400).expect("the refused request");
+    assert!(failed["error"].as_str().is_some_and(|e| !e.is_empty()), "{failed}");
+    let body = failed["body"].as_str().unwrap();
+    assert!(body.contains("no_such_field") && !body.contains("s3cret") && !body.contains("connection"), "{body}");
+    assert!(s.data_dir.join(".cache/requests.db").exists(), "the log is a file of its own");
+    assert!(rows.iter().filter(|r| r["http_status"] == 200).all(|r| r.get("body").is_none()), "a success keeps no body");
+    let by_job = s.get(&format!("/requests?job_id={}", first.body["id"].as_str().unwrap())).await;
+    assert_eq!(by_job.body["requests"].as_array().unwrap().len(), 2, "the run and the hit it answered: {}", by_job.body);
+
+    let summary = s.get("/jobs/summary?since=1h").await;
+    assert_eq!(summary.body["semantic"]["succeeded"], 3, "{}", summary.body);
+    assert_eq!(summary.body["requests"]["by_outcome"]["hit"], 1, "{}", summary.body);
+    assert_eq!(summary.body["requests"]["cache_hit_ratio"], 0.25, "{}", summary.body);
+    assert!(summary.body["semantic"]["run_ms"]["p50"].is_i64(), "{}", summary.body);
+
+    // Another org sees none of it.
+    assert_eq!(s.post("/orgs", json!({ "org": "acme" })).await.status, StatusCode::CREATED);
+    assert_eq!(s.get("/orgs/acme/jobs").await.body["jobs"], json!([]));
+    assert_eq!(s.get(&format!("/orgs/acme/jobs/{}", first.body["id"].as_str().unwrap())).await.status, StatusCode::NOT_FOUND);
+
+    // A long refused request is kept only in part; a time that is not one
+    // is refused, not a crash.
+    let long = s.post(&run, ask(&format!("no_such_field_{}", "x".repeat(10_000)))).await;
+    assert!(long.status.is_client_error());
+    assert_eq!(s.get("/jobs?since=7%C3%A9").await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(s.get("/jobs?since=99999999999999d").await.status, StatusCode::BAD_REQUEST);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let r = s.get("/requests?limit=100").await;
+        let kept: Vec<&str> = r.body["requests"].as_array().unwrap().iter().filter_map(|r| r["body"].as_str()).collect();
+        if let Some(cut) = kept.iter().find(|b| b.len() > 4000) {
+            assert!(cut.ends_with("…(cut)") && cut.len() < 4200, "{cut}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the long request was never logged: {}", r.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let status = s.get("/status").await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert!(status.body["result_bytes"].as_u64().unwrap() > 0 && status.body["requests_dropped"] == 0, "{}", status.body);
+    assert_eq!(status.body["prep"]["at_once"], 4, "{}", status.body);
+}
+
+/// Two hundred requests waiting on one run read its record when it
+/// moves and once a second besides, not on a tick of their own each.
+#[tokio::test]
+async fn many_waiters_on_one_run_read_it_a_bounded_number_of_times() {
+    let s = server();
+    let mut files = fixture_files(CS, "waiters");
+    files.iter_mut().find(|(p, _)| p == "datasources.yml").unwrap().1 =
+        "dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  query_timeout: 4\n".into();
+    assert_eq!(s.deploy(CS, "main", archive_of(&files)).await.status, StatusCode::OK);
+    let busy = sales("waiters");
+    let long = json!({ "datasource": "dw", "sql": "SELECT sum(i) FROM range(100000000000) t(i)", "wait": 0,
+        "connection": { "file": busy.to_str().unwrap() } });
+    let holding = s.post(&format!("/projects/{CS}/branches/main/sql-exec"), long).await;
+    let id = holding.body["id"].as_str().unwrap().to_string();
+    let before = s.app.runs.jobs().reads();
+    let waiting: Vec<_> = (0..200)
+        .map(|_| {
+            let (router, path) = (s.router.clone(), format!("/results/{id}?wait=2"));
+            tokio::spawn(async move {
+                let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+                router.oneshot(req).await.unwrap().status()
+            })
+        })
+        .collect();
+    for w in waiting {
+        assert!(w.await.unwrap().is_success());
+    }
+    let reads = s.app.runs.jobs().reads() - before;
+    // Each waiter reads once as it starts and about once a second it
+    // waits; a poll every 5 to 200 ms would have read some fifteen times.
+    assert!(reads < 200 * 5, "{reads} reads for 200 waiters of two seconds");
+    s.app.runs.cancel(&id).unwrap();
+}
+
+/// Totals (docs/totals.md): a plan carries a statement per level; a run
+/// and the MCP tools refuse a spec that asks for them, rather than
+/// answering without them.
+#[tokio::test]
+async fn totals_are_planned_with_the_detail_limit() {
+    let s = server();
+    let a = s.deploy(CS, "main", archive(CS, "one")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    let spec = json!({ "projections": [{ "field": "category" }, { "field": "revenue" }], "totals": [[]] });
+
+    let a = s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "spec": spec })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    let level = &a.body["totals"][0];
+    assert_eq!(level["level"], json!([]));
+    assert!(level["sql"].as_str().unwrap().to_lowercase().contains("sum("), "{}", a.body);
+    assert_eq!(level["columns"].as_array().unwrap().len(), 1);
+    assert!(!level["sql"].as_str().unwrap().to_lowercase().contains("limit"), "no limit asked, none added: {}", a.body);
+
+    // A level takes the detail's row limit: it caps the level's rows,
+    // and a statement that plans the same is the same statement.
+    let mut limited = spec.clone();
+    limited["limit"] = json!(5);
+    let a = s.post(&format!("/projects/{CS}/branches/main/sql"), json!({ "spec": limited })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.error());
+    assert!(a.body["sql"].as_str().unwrap().to_lowercase().contains("limit 5"), "{}", a.body);
+    assert!(a.body["totals"][0]["sql"].as_str().unwrap().to_lowercase().contains("limit 5"), "{}", a.body);
+
+    let a = s.tool(&[], "sql", json!({ "project": CS, "spec": spec })).await;
+    assert!(a.body.to_string().contains("totals are not offered here"), "{}", a.body);
+}
+
+/// A run with totals is answered by a group: the detail and each level
+/// a job of its own, cached by its own SQL. The group's id (`g-`) is
+/// asked about for the whole set; a query that plans a level's
+/// statement shares that level's result; the same request again is
+/// answered whole from what is kept, under the same id.
+#[tokio::test]
+async fn a_run_with_totals_is_a_group_of_jobs() {
+    let s = server();
+    assert_eq!(s.deploy(CS, "main", archive(CS, "one")).await.status, StatusCode::OK);
+    let file = sales("totals");
+    let connection = json!({ "file": file.to_str().unwrap() });
+    let run = format!("/projects/{CS}/branches/main/run");
+    let mut spec = spec_of("category asc, revenue");
+    spec["totals"] = json!([[]]);
+
+    let a = s.post(&run, json!({ "spec": spec, "connection": connection })).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let group = a.body["id"].as_str().unwrap().to_string();
+    assert!(group.starts_with("g-"), "{}", a.body);
+    assert_eq!(a.body["status"], "succeeded");
+    let detail = &a.body["detail"];
+    assert_eq!((&detail["cache"], &detail["row_count"], &detail["limit_applied"]), (&json!("miss"), &json!(3), &json!(false)));
+    assert_eq!(detail["rows"], json!([["books", "30.50"], ["games", "5.25"], ["toys", "1.00"]]));
+    let level = &a.body["totals"][0];
+    assert_eq!((&level["level"], &level["status"], &level["cache"]), (&json!([]), &json!("succeeded"), &json!("miss")), "{}", level);
+    assert_eq!(level["rows"], json!([["36.75"]]), "{}", level);
+    assert_eq!(level["columns"].as_array().unwrap().len(), 1);
+    let level_id = level["id"].as_str().unwrap().to_string();
+    assert_ne!(level_id, detail["id"].as_str().unwrap());
+
+    // Asked again by the group's id, the whole set.
+    let read = s.get(&format!("/results/{group}")).await;
+    assert_eq!((read.status, &read.body["id"]), (StatusCode::OK, &json!(group)));
+    assert_eq!((&read.body["detail"]["rows"], &read.body["totals"][0]["rows"]), (&detail["rows"], &level["rows"]));
+    // A level is a result like any other, by its own id too.
+    let alone = s.get(&format!("/results/{level_id}")).await;
+    assert_eq!(alone.body["rows"], json!([["36.75"]]));
+
+    // A query of its own that plans the level's statement is answered by
+    // the level's result; a plain run of the detail by the detail's.
+    let total = s.post(&run, json!({ "spec": spec_of("revenue"), "connection": connection })).await;
+    assert_eq!((&total.body["cache"], &total.body["id"]), (&json!("hit"), &json!(level_id)), "{}", total.body);
+    let plain = s.post(&run, json!({ "spec": spec_of("category asc, revenue"), "connection": connection })).await;
+    assert_eq!((&plain.body["cache"], &plain.body["id"]), (&json!("hit"), &detail["id"]), "{}", plain.body);
+    assert!(plain.body.get("totals").is_none(), "a plain run's answer is as it was: {}", plain.body);
+
+    // The same request again: every part kept, the same group.
+    let again = s.post(&run, json!({ "spec": spec, "connection": connection })).await;
+    assert_eq!(
+        (&again.body["id"], &again.body["detail"]["cache"], &again.body["totals"][0]["cache"]),
+        (&json!(group), &json!("hit"), &json!("hit"))
+    );
+
+    // Not waited for: 202 and the group's id, asked about until done.
+    let b = s.post(&run, json!({ "spec": spec, "connection": connection, "fresh": true, "wait": 0 })).await;
+    assert_eq!(b.status, StatusCode::ACCEPTED, "{}", b.body);
+    let later = b.body["id"].as_str().unwrap().to_string();
+    assert!(later.starts_with("g-") && later != group, "{}", b.body);
+    assert_eq!(b.body["status"], "running");
+    assert!(b.body["totals"][0]["id"].is_string());
+    let done = s.get(&format!("/results/{later}?wait=20")).await;
+    assert_eq!((done.status, &done.body["status"]), (StatusCode::OK, &json!("succeeded")), "{}", done.body);
+    assert_eq!(done.body["totals"][0]["rows"], json!([["36.75"]]));
+    // Over already: a cancel of the group changes nothing.
+    let late = s.post(&format!("/jobs/{later}/cancel"), json!({})).await;
+    assert_eq!((late.status, &late.body["status"]), (StatusCode::ACCEPTED, &json!("succeeded")), "{}", late.body);
+    assert_eq!(late.body["parts"].as_array().unwrap().len(), 2);
+
+    // Streamed, the detail, with the group's id in a header.
+    let csv = s.send(Method::GET, &format!("/results/{group}"), &[("accept", "text/csv")], None).await;
+    assert_eq!(csv.status, StatusCode::OK);
+    assert_eq!(csv.headers.get("zsql-group-id").and_then(|v| v.to_str().ok()), Some(group.as_str()));
+    assert!(String::from_utf8_lossy(&csv.raw).contains("books"));
+
+    // A limit the detail reaches: the totals cover more than it shows.
+    let mut limited = spec.clone();
+    limited["limit"] = json!(2);
+    let c = s.post(&run, json!({ "spec": limited, "connection": connection })).await;
+    assert_eq!((&c.body["detail"]["row_count"], &c.body["detail"]["limit_applied"]), (&json!(2), &json!(true)), "{}", c.body);
+    assert_eq!((&c.body["totals"][0]["rows"], &c.body["totals"][0]["limit_applied"]), (&json!([["36.75"]]), &json!(false)));
+
+    // A credential for each datasource, by its uid: each statement is
+    // opened with the one for where it runs, and one for a datasource
+    // nothing runs on is not used. No connection at all runs on what
+    // was deployed.
+    let by_uid = json!({ "dw": connection, "elsewhere": { "password": "unused" } });
+    let d = s.post(&run, json!({ "spec": spec, "connections": by_uid, "fresh": true })).await;
+    assert_eq!((d.status, &d.body["status"]), (StatusCode::OK, &json!("succeeded")), "{}", d.body);
+    assert_eq!(d.body["totals"][0]["rows"], json!([["36.75"]]));
+    let bad = s.post(&run, json!({ "spec": spec, "connections": { "dw": "file" } })).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{}", bad.body);
+    assert!(bad.error().contains("connections.dw is an object"), "{}", bad.error());
+
+    // Another org does not find it.
+    let other = s.get(&format!("/orgs/acme/results/{group}")).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND, "{}", other.body);
 }

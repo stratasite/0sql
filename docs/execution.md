@@ -36,7 +36,9 @@ Two kinds of run:
 | `POST /projects/{uid}/branches/{branch}/run` | a semantic run |
 | `POST /projects/{uid}/branches/{branch}/sql-exec` | one SQL statement on a named datasource, never cached |
 | `GET /results/{id}` | the record, and a page of rows once it has them |
-| `DELETE /results/{id}` | cancel |
+| `POST /jobs/{id}/cancel` | cancel, for everyone waiting on it: 202 |
+| `GET /jobs`, `/jobs/summary`, `/jobs/{id}` | every job of the org, any kind: a page, counts, one |
+| `GET /requests` | the request log |
 | `POST /cache/invalidate` | mark results dirty by datasource and tables |
 
 Each is also served under `/orgs/{org}`, for that org; without the
@@ -85,11 +87,17 @@ what that means. The rules are the same for both kinds of run.
 
 ## A run
 
-1. The record is written first (`queued`), before anything else.
-2. It takes one of `ZSQL_CONCURRENT_RUNS` seats, or waits. More than
-   `ZSQL_QUEUE_MAX` waiting is refused as busy.
-3. The statement runs for no longer than the datasource's
-   `query_timeout`, then is cancelled. The timeout covers the whole
+1. The job is written first (`queued`), before anything else, in the
+   server's jobs file (`.cache/jobs.db`, `docs/run-lifecycle.md`). The
+   queue is that table: nothing waits in memory.
+2. A worker claims it when one of `ZSQL_CONCURRENT_RUNS` seats is free
+   and its datasource has fewer than `max_concurrent_queries` (40 unless
+   `datasources.yml` or `ZSQL_MAX_CONCURRENT_QUERIES` says) running.
+   Nothing caps the queue: its deadline does.
+3. The deadline is `queued_at` plus the datasource's `query_timeout`:
+   time queued counts. A job still queued at its deadline ends
+   `failed`, reason `timeout`, without running; one claimed late is
+   given only what is left, as its warehouse timeout. The timeout covers the whole
    read, the fetch of its rows included, on every transport. That is
    not yet true of all of them: the paged REST adapters put only the
    statement under it, and MySQL has only the server's limit. Making
@@ -117,22 +125,21 @@ the default.
 
 ## The record
 
-One row per run, in Postgres when `ZSQL_DB` is set (with
-`ZSQL_DB_USER` and `ZSQL_DB_PASSWORD`) and kept locally otherwise. The
-application creates the table; the server never does. A reference DDL
-ships in this repository, and at startup the server checks the table
-and its columns and says what is missing.
-
-No ORM: `tokio-postgres`, already in the build, with `deadpool-postgres`
-for the pool, every statement in one module, behind a `Registry` trait
-with a Postgres and a local implementation.
+One job per run, in the server's own SQLite file, `.cache/jobs.db`,
+which the server makes and migrates; the lifecycle every kind of job
+shares is in `jobs`, what only a statement has in `results`
+(`docs/run-lifecycle.md`). The record a request is answered with joins
+the two. The Postgres table below, `ZSQL_DB` and its `Registry` are
+clustered mode's, which this build does not offer.
 
 | column | |
 |---|---|
 | `id` | unique, made by the server |
 | `type` | `semantic`, `sql` |
 | `status` | `queued`, `running`, `succeeded`, `failed`, `cancelled` |
-| `error` | |
+| `reason` | why it ended so: `source_error`, `timeout`, `node_lost`, `store_error`, `disk_full`, `internal`, `cancelled` |
+| `error` | the same, in prose |
+| `attempts` | how many times a worker took it: 1, or 2 after a restart |
 | `row_count` | rows returned; rows affected for a write |
 | `cache_key` | empty for `sql` |
 | `dirty` | set by invalidation |
@@ -144,15 +151,17 @@ with a Postgres and a local implementation.
 | `row_limit` | the row limit in the SQL (`limit` is a reserved word) |
 | `hostname` | the node running it |
 | `object_store_path` | empty when the result is local only |
-| `created_at`, `queued_at`, `started_at`, `finished_at`, `updated_at`, `cancelled_at`, `expires_at` | |
+| `created_at`, `queued_at`, `started_at`, `finished_at`, `updated_at`, `cancelled_at`, `deadline_at`, `expires_at` | |
 
 A credential is never in it.
 
-**A run nobody is running.** A node refreshes `updated_at` on its runs
-every 10 s. A run that is `queued` or `running` and has not been
-refreshed for 60 s is marked `failed` by whichever node's cleanup sees
-it, with the message that the server restarted and killed in-progress
-queries. A restart keeps every record and reruns nothing.
+**A run nobody is running.** What was queued when the server stopped
+is still queued when it starts. What was running is queued again once
+if it is semantic, inside its deadline and on its first attempt;
+anything else ends `failed`, reason `node_lost`. A stop (SIGTERM) does
+the same for what it was running, a few seconds after it stops taking
+requests. A worker's last word counts only under the attempt it took
+the job as, so a job ended otherwise stays as that left it.
 
 ## The cache
 
@@ -173,45 +182,30 @@ queries. A restart keeps every record and reruns nothing.
   system writing the column, stops it answering; the next request runs
   again.
 - **Cleanup** runs every `ZSQL_CACHE_SWEEP_SECS`: expired and dirty
-  results are deleted from the object store and from local disk, and
-  abandoned runs are marked failed. Each node cleans its own disk.
+  results are deleted from disk, and jobs and requests past
+  `ZSQL_JOB_RETENTION` are forgotten. A job recorded running that no
+  worker here holds is ended within a minute (`docs/run-lifecycle.md`).
 
 ## Where a result is kept
 
-One interface, the `object_store` crate's, over two places.
+On the server's own disk, under `.cache/results/`. Clustered mode, which
+would keep results in an object store every server reads, is a later
+upgrade (`docs/clustering.md`); a server set up with `ZSQL_OBJECT_STORE`
+refuses to start.
 
-- **With `ZSQL_OBJECT_STORE`:** a result is written to local disk as
-  it arrives, uploaded under `cache/` when complete, and only then
-  marked `succeeded` with its path. A node asked for a result it does
-  not hold downloads it and serves later hits from disk. **If the
-  upload fails the run fails**, the local file is removed, and the
-  error says the result was produced and could not be stored, names
-  the store and the path, and gives the store's own message: an
-  operator who configured a store meant it to be used.
-- **Without it:** everything is local, under the same `cache/` prefix
-  in the data directory.
-
-`cache/` leaves the rest of the store free for model backups and
-whatever comes later.
-
-**Local space.** The local result directory may take
-`ZSQL_LOCAL_CACHE_MAX_PERCENT` of the disk (60). The object store has
-no limit. When local space runs out: with an object store the least
-recently used local copies are removed, since they are only copies;
-without one the run fails with a disk-full error that recommends
-configuring an object store.
-
-**The store's credentials have their own names.** Athena falls back to
-the `AWS_*` variables and BigQuery to `GOOGLE_APPLICATION_CREDENTIALS`,
-so storage credentials under those names would quietly become a
-warehouse login. The store's options are `ZSQL_OBJECT_STORE_<OPTION>`
-(`ZSQL_OBJECT_STORE_AWS_ACCESS_KEY_ID`, and so on), handed to the store
-by name and never read from the ambient variables. A machine's own
-role is ambient by nature and still serves both.
+**Local space.** Results may take `ZSQL_LOCAL_CACHE_MAX_PERCENT` of the
+disk (60). The server counts what they take as each lands and is swept,
+and walks the directory only when the count says the share is full.
+When it is, what no longer answers is cleared away first; if that is not
+enough, the run fails with a disk-full error that says to raise the
+share, give the data directory more disk, or keep results for less time
+(`cache_ttl`).
 
 ## The answer
 
-JSON unless the request's `Accept` asks for Arrow.
+JSON, unless the request's `Accept` prefers `application/x-ndjson` or
+`text/csv`. Arrow is not served: asked for alone, it is refused with
+406 (`docs/cache-format.md`).
 
 ```json
 {
@@ -225,22 +219,27 @@ Values are typed: numbers, booleans, `null`, strings; a decimal as a
 string, since a JSON number loses digits; dates and timestamps as ISO
 strings; arrays and structs as JSON arrays and objects. JSON is paged
 with `offset` and `limit`, 10,000 rows a page by default and 100,000 at
-most. Arrow is the whole result as a stream.
+most. NDJSON is the whole result: the record and its columns on the
+first line, then a row a line. CSV is the whole result too: a header of
+the column names, then a row a line, a null an empty field. Either is
+gzipped when the request's `Accept-Encoding` takes gzip, and NDJSON's
+rows are then the stored gzip members, sent as they are on disk.
 
 ## What an operator sets
 
 | | where | default |
 |---|---|---|
-| `ZSQL_DB`, `ZSQL_DB_USER`, `ZSQL_DB_PASSWORD` | server | unset: records are local |
-| `ZSQL_OBJECT_STORE`, `ZSQL_OBJECT_STORE_<OPTION>` | server | unset: results are local |
 | `ZSQL_CONCURRENT_RUNS` | server | 100 |
-| `ZSQL_QUEUE_MAX` | server | 5,000 |
+| `ZSQL_MAX_CONCURRENT_QUERIES` | server | 40 a datasource, when `max_concurrent_queries` does not say |
+| `ZSQL_JOB_RETENTION` | server | 30 days |
+| `ZSQL_SECRET_KEY` | server | unset: a key file in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | server | unset: no limit |
 | `ZSQL_LOCAL_CACHE_MAX_PERCENT` | server | 60 |
 | `ZSQL_CACHE_SWEEP_SECS` | server | 300 |
 | `ZSQL_POOL_IDLE_SECS` | server | 60 |
 | `ZSQL_POOL_MAX` | server | 200, across all datasources |
-| `query_timeout` | datasource | as today |
+| `query_timeout` | datasource | 15 minutes, time queued included |
+| `max_concurrent_queries` | datasource | the server's, 40 |
 | `query_wait_time` | datasource | 10 |
 | `cache_ttl` | datasource | as today; 0 is no cache |
 
@@ -258,8 +257,8 @@ exposed on the old understanding.
 
 - **Go inside a long-lived server**: `docs/exec-layer.md` has the note.
 - **The `object_store` crate's option names**, against its
-  documentation, and reading an Arrow file from a store without
-  fetching all of it.
+  documentation, and reading a result's members from a store by range,
+  without fetching all of it (`docs/cache-format.md`).
 - **Cancellation** on the transports that only time out today.
 - **Which adapters restrict a connection to reads**, beyond DuckDB and
   ClickHouse, which were checked.
@@ -328,7 +327,8 @@ exposed on the old understanding.
    every transport; the record and the `Registry` trait with its local
    implementation; `run`, `GET` and `DELETE /results/{id}`;
    seats and the queue; `query_timeout`, `query_wait_time`, attach;
-   typed JSON, Arrow and paging.
+   typed JSON, Arrow and paging (Arrow since dropped from the answer;
+   `docs/cache-format.md`).
 3. **Postgres. Done, 2026-11-24.** `ops/zsql_results.sql` is the
    table; a second node joins a run in flight through its unique
    index; a result another node made is found in the table and, until
@@ -336,7 +336,9 @@ exposed on the old understanding.
    rows. What was asked for:
    The registry over `ZSQL_DB`, the reference DDL, the
    startup check, the refresh and abandoned runs.
-4. **The object store. Done, 2026-11-24.** What was asked for:
+   Since switched off with clustered mode (2026-12-01): the server keeps
+   its jobs in `.cache/jobs.db` (`docs/run-lifecycle.md`).
+4. **The object store. Done, 2026-11-24, switched off 2026-12-01.** What was asked for:
    Upload and download, the local percentage and
    eviction, cleanup, `tables`, `dirty` and the invalidation endpoint.
 5. **Connections. Done, 2026-11-24.** A connection says how far it

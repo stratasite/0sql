@@ -112,6 +112,15 @@ pub(crate) struct Target {
 impl Target {
     /// What the branch is called on the server: `project/branch`, with
     /// the org in front when it is not the default one.
+    /// What the project is called on the server: `project`, with the
+    /// org in front when it is not the default one.
+    pub(crate) fn project_name(&self) -> String {
+        match self.org.as_deref().filter(|o| *o != crate::remote::DEFAULT_ORG) {
+            Some(org) => format!("{org}/{}", self.uid),
+            None => self.uid.clone(),
+        }
+    }
+
     pub(crate) fn name(&self) -> String {
         match self.org.as_deref().filter(|o| *o != crate::remote::DEFAULT_ORG) {
             Some(org) => format!("{org}/{}/{}", self.uid, self.branch),
@@ -336,6 +345,9 @@ pub(crate) enum Command {
         /// Run it even when a result within its TTL is stored, and replace that result.
         #[arg(long)]
         fresh: bool,
+        /// How long this result answers, over the datasource's cache_ttl: seconds, or 10s, 30m, 1h, 10d; 0 keeps nothing, -1 never expires.
+        #[arg(long, allow_hyphen_values = true, value_parser = parse_ttl)]
+        ttl: Option<zsql_datasource::CacheTtl>,
         /// Statement timeout in seconds for this run.
         #[arg(long)]
         timeout: Option<u64>,
@@ -491,12 +503,15 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// Remove a deployed branch from the server.
+    /// Remove a deployed branch from the server, or with --all-branches the whole project.
     #[command(display_order = 35, alias = "remove")]
     Undeploy {
-        /// Confirm: this removes the branch from the server.
+        /// Confirm: this removes the branch, or the project, from the server.
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Remove the whole project: every branch of it on the server.
+        #[arg(long, conflicts_with = "branch")]
+        all_branches: bool,
         #[command(flatten)]
         remote: Remote,
     },
@@ -748,6 +763,9 @@ impl QueryArgs {
             }
             println!("{}", show::datasource_line(&v));
             println!("{}", v["sql"].as_str().unwrap_or(""));
+            for level in v["totals"].as_array().into_iter().flatten() {
+                show::print_level(level);
+            }
             if side.origin() == "local" {
                 eprintln!("-- planned here in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
             }
@@ -765,6 +783,11 @@ pub(crate) fn read_json(path: Option<PathBuf>) -> Result<Option<Value>> {
         }
         None => None,
     })
+}
+
+/// `--ttl` as `cache_ttl` is written.
+fn parse_ttl(s: &str) -> Result<zsql_datasource::CacheTtl, String> {
+    zsql_datasource::CacheTtl::parse(s)
 }
 
 #[cfg(test)]
@@ -854,6 +877,7 @@ mod tests {
             limit: None,
             all: false,
             fresh: false,
+            ttl: None,
             timeout: None,
             format: Some("json".into()),
             out: None,

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{Access, Error, Result};
+use crate::{Access, CacheTtl, Error, Result};
 
 // ------------------------------------------------------------------ sslmode
 
@@ -89,6 +89,9 @@ pub struct Connection {
     /// Seconds. The same key the planner reads for its own purposes, used
     /// here as the statement timeout.
     pub query_timeout: Option<i64>,
+    /// How many of this datasource's statements a server runs at once;
+    /// the rest wait their turn. The server's default when not said.
+    pub max_concurrent_queries: Option<i64>,
     /// How much TLS to insist on. `verify-full` unless said otherwise.
     pub sslmode: SslMode,
     /// A PEM file of certificates to trust in addition to the platform's:
@@ -128,9 +131,10 @@ pub struct Connection {
     pub output_location: Option<String>,
     /// A named profile in the AWS shared credentials file.
     pub profile: Option<String>,
-    /// Seconds a stored result from this datasource answers for; `0`
-    /// keeps nothing. Read by `zsql run`, ignored by the loader.
-    pub cache_ttl: Option<i64>,
+    /// How long a stored result from this datasource answers: seconds,
+    /// or `10s`, `30m`, `1h`, `10d`; `0` keeps nothing and `-1` never
+    /// expires. Read by whatever runs statements, ignored by the loader.
+    pub cache_ttl: Option<CacheTtl>,
     /// Seconds a request for a run waits for its rows before it is
     /// answered with the run's id instead. Ten when not said. Read by a
     /// server that runs statements, ignored by the loader.
@@ -138,6 +142,12 @@ pub struct Connection {
     /// How far the connection is trusted with a statement. Not a key of
     /// `datasources.yml`: whoever opens the connection says.
     pub access: Access,
+}
+
+/// A timeout as `query_timeout` holds one: whole seconds, rounded up, at
+/// least one.
+pub fn timeout_secs(timeout: std::time::Duration) -> i64 {
+    (timeout.as_millis().div_ceil(1000) as i64).clamp(1, LONGEST_TIMEOUT)
 }
 
 impl Connection {
@@ -180,6 +190,7 @@ impl Connection {
             url: s("url").map(|u| u.trim_end_matches('/').to_string()),
             file: s("file").map(PathBuf::from),
             query_timeout: i("query_timeout"),
+            max_concurrent_queries: i("max_concurrent_queries"),
             sslmode: match s("sslmode").or_else(|| s("ssl_mode")) {
                 Some(m) => SslMode::parse(&m)?,
                 None => SslMode::default(),
@@ -199,7 +210,10 @@ impl Connection {
             workgroup: s("workgroup"),
             output_location: s("output_location").or_else(|| s("s3_output_location")),
             profile: s("profile"),
-            cache_ttl: i("cache_ttl"),
+            cache_ttl: match d.get("cache_ttl").filter(|v| !v.is_null()) {
+                Some(v) => Some(CacheTtl::from_yaml(v).map_err(|e| Error::CacheTtl(uid.trim().to_lowercase(), e))?),
+                None => None,
+            },
             query_wait_time: i("query_wait_time"),
             access: Access::default(),
         })
@@ -244,17 +258,41 @@ impl Connection {
         std::time::Duration::from_secs(self.query_wait_time.filter(|s| *s >= 0).unwrap_or(10) as u64)
     }
 
-    /// The statement timeout, from `query_timeout` or a default that is
-    /// generous for a catalog read and short of any warehouse's own.
+    /// The statement timeout: `query_timeout` as the datasource sets it,
+    /// or fifteen minutes when it sets none. There is no ceiling of the
+    /// server's own; the only bound is [`LONGEST_TIMEOUT`], the most a
+    /// warehouse here can be told and a millisecond count can hold.
     pub fn timeout(&self) -> std::time::Duration {
-        let secs = self.query_timeout.filter(|s| *s > 0).unwrap_or(60);
-        std::time::Duration::from_secs(secs.min(3600) as u64)
+        let secs = self.query_timeout.filter(|s| *s > 0).unwrap_or(DEFAULT_TIMEOUT);
+        std::time::Duration::from_secs(secs.min(LONGEST_TIMEOUT) as u64)
+    }
+
+    /// This connection for a catalog read, a sample or a connection
+    /// test: the datasource's own timeout when it sets one, and
+    /// otherwise [`CATALOG_TIMEOUT`], not the fifteen minutes a run gets.
+    pub fn for_catalog(&self) -> Connection {
+        let mut conn = self.clone();
+        conn.query_timeout = conn.query_timeout.filter(|s| *s > 0).or(Some(CATALOG_TIMEOUT));
+        conn
     }
 }
 
+/// The statement timeout, in seconds, of a datasource that sets none.
+pub const DEFAULT_TIMEOUT: i64 = 15 * 60;
+
+/// The statement timeout, in seconds, of a catalog read or a sample on a
+/// datasource that sets none.
+pub const CATALOG_TIMEOUT: i64 = 60;
+
+/// The longest statement timeout, in seconds: `i32::MAX` milliseconds,
+/// about 24.8 days. Postgres's `statement_timeout` and SQLite's busy
+/// timeout are 32-bit millisecond counts, so this is the most every
+/// transport can be told; a longer one is held to it.
+pub const LONGEST_TIMEOUT: i64 = i32::MAX as i64 / 1000;
+
 /// Every key [`Connection::from_value`] reads, aliases included, for a
 /// caller that refuses a key it would otherwise read past.
-pub const CONNECTION_KEYS: [&str; 37] = [
+pub const CONNECTION_KEYS: [&str; 38] = [
     "adapter",
     "host",
     "port",
@@ -265,6 +303,7 @@ pub const CONNECTION_KEYS: [&str; 37] = [
     "url",
     "file",
     "query_timeout",
+    "max_concurrent_queries",
     "sslmode",
     "ssl_mode",
     "ca_file",
@@ -294,8 +333,9 @@ pub const CONNECTION_KEYS: [&str; 37] = [
     "query_wait_time",
 ];
 
-/// The settings that are numbers; every other one is text.
-pub const NUMBERS: [&str; 4] = ["port", "query_timeout", "cache_ttl", "query_wait_time"];
+/// The settings that are numbers; every other one is text. `cache_ttl`
+/// is neither: a number of seconds, or text with a unit.
+pub const NUMBERS: [&str; 4] = ["port", "query_timeout", "query_wait_time", "max_concurrent_queries"];
 
 /// The settings with more than one spelling, the one read first first.
 pub const ALIASES: [&[&str]; 9] = [

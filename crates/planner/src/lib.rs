@@ -6,6 +6,7 @@
 //! plan is refused with [`Error::Unimplemented`] rather than planned
 //! wrong, so the golden scoreboard stays honest.
 
+pub mod columns;
 pub mod dag;
 pub mod lift;
 pub mod profile;
@@ -13,6 +14,7 @@ pub mod pruner;
 pub mod resolved;
 pub mod resolver;
 pub mod sql;
+pub mod totals;
 pub mod universe;
 pub mod visitors;
 
@@ -30,9 +32,41 @@ pub struct Plan {
     pub datasource: String,
     pub datasource_uid: String,
     pub adapter: String,
+    /// The statement's result columns in SELECT order, with how a client
+    /// shows each one.
+    pub columns: Vec<columns::Column>,
     /// The plan explained: phase timings and the node graph. Asked for
     /// with [`Planner::plan_query_explained`].
     pub explain: Option<Explain>,
+    /// One plan per total level the query asked for; see docs/totals.md.
+    pub totals: Vec<LevelPlan>,
+}
+
+/// A total level planned: a statement of its own. Like the detail's, its
+/// `sql` carries no limit; the detail's row limit is added to it with
+/// [`LevelPlan::with_limit`], capping how many level rows come back, never
+/// which rows a total covers.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LevelPlan {
+    /// The dimensions the level keeps, as the spec names them.
+    pub level: Vec<String>,
+    pub sql: String,
+    #[serde(skip)]
+    pub root_at: usize,
+    /// A level may resolve somewhere other than its detail: with fewer
+    /// dimensions, a smaller table can answer it.
+    pub datasource: String,
+    pub datasource_uid: String,
+    pub adapter: String,
+    pub columns: Vec<columns::Column>,
+    /// The detail's columns the level leaves out, because they cannot be
+    /// computed without a dimension it drops.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub absent: Vec<String>,
+    /// The detail's filters the level does not apply: those that involve
+    /// a measure, which are tested at the grain the level changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dropped_filters: Vec<serde_json::Value>,
 }
 
 /// What a query can take on: see [`Planner::explore`].
@@ -102,6 +136,16 @@ pub struct ExplainNode {
 pub struct ExplainStrategy {
     pub node: usize,
     pub kind: String,
+}
+
+impl LevelPlan {
+    /// The level with the detail's row limit in its statement.
+    pub fn with_limit(mut self, limit: Option<u64>, dialect: &zsql_dialect::Dialect) -> Result<Self> {
+        if let Some(n) = limit {
+            self.sql = dialect.apply_limit(&self.sql, self.root_at, &n.to_string())?;
+        }
+        Ok(self)
+    }
 }
 
 impl Plan {
@@ -285,7 +329,33 @@ impl<'a> Planner<'a> {
 
     /// As `plan_query`; with `explain` the plan also carries every
     /// node's alias and the identity string it hashes from.
-    pub fn plan_query_explained(&self, query: zsql_spec::Query, principal: Option<&SecurityContext>, explain: bool) -> Result<Plan> {
+    pub fn plan_query_explained(&self, mut query: zsql_spec::Query, principal: Option<&SecurityContext>, explain: bool) -> Result<Plan> {
+        let levels = std::mem::take(&mut query.totals);
+        if levels.is_empty() {
+            return self.plan_one(query, principal, explain);
+        }
+        let aggregates = self.dialects.base().map_err(|e| Error::Resolution(e.to_string()))?.aggregate_functions();
+        let derived = levels.iter().map(|l| totals::level_query(self.semantic, &aggregates, &query, l)).collect::<Result<Vec<_>>>()?;
+        let mut plan = self.plan_one(query, principal, explain)?;
+        for (level, d) in levels.into_iter().zip(derived) {
+            let p = self.plan_one(d.query, principal, false)?;
+            plan.totals.push(LevelPlan {
+                level: level.names,
+                sql: p.sql,
+                root_at: p.root_at,
+                datasource: p.datasource,
+                datasource_uid: p.datasource_uid,
+                adapter: p.adapter,
+                columns: p.columns,
+                absent: d.absent,
+                dropped_filters: d.dropped_filters,
+            });
+        }
+        Ok(plan)
+    }
+
+    /// One statement: the detail, or a level made into a query.
+    fn plan_one(&self, query: zsql_spec::Query, principal: Option<&SecurityContext>, explain: bool) -> Result<Plan> {
         // A calculation that is a measure on dimensions is planned as one:
         // a synthetic field laid over the model for this query alone.
         if let Some(lifted) = self.lift(&query)? {
@@ -354,6 +424,7 @@ fn run_plan<'a>(
     phase!("temporal", visitors::temporal::run(&mut graph, semantic, rquery)?);
     phase!("top_n", visitors::top_n::run(&mut graph, semantic, universes, dialects, rquery)?);
     phase!("segment", visitors::segment::run(&mut graph, semantic, universes, dialects, rquery)?);
+    phase!("comparison", visitors::comparison::run(&mut graph, rquery)?);
     if let Some(user) = principal {
         phase!("security", visitors::security::run(&mut graph, semantic, user)?);
     }
@@ -362,14 +433,17 @@ fn run_plan<'a>(
     phase!("sql", visitors::sql::run(&graph, semantic, rquery)?);
     let (sql, root_at) = phase!("final_query", visitors::final_query::to_sql(&graph)?);
     let explain = explain.then(|| Explain { nodes: explain_nodes(&graph), phases });
+    let columns = columns::of(&graph);
 
     Ok(Plan {
         sql,
         root_at,
+        columns,
         datasource: graph.datasource.name.clone(),
         datasource_uid: graph.datasource.uid.clone(),
         adapter: graph.datasource.adapter.clone(),
         explain,
+        totals: vec![],
     })
 }
 

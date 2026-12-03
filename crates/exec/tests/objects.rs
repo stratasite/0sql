@@ -6,11 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use zsql_exec::{run_cache_key, How, Kind, Limits, Local, Objects, Record, Registry, Runs, Status, Submit, DEFAULT_ORG};
+use zsql_exec::{run_cache_key, How, Jobs, Kind, Limits, Objects, Record, Runs, SecretKey, Status, Submit, DEFAULT_ORG};
 
 struct Cluster {
     root: PathBuf,
-    registry: Arc<dyn Registry>,
 }
 
 impl Cluster {
@@ -24,9 +23,7 @@ impl Cluster {
         for i in 0..2_000 {
             insert.execute((i, format!("row {i}"))).unwrap();
         }
-        // One set of records for every node, as a shared database is.
-        let registry: Arc<dyn Registry> = Arc::new(Local::open(&root.join("records")).unwrap());
-        Cluster { root, registry }
+        Cluster { root }
     }
 
     fn store(&self) -> Arc<Objects> {
@@ -34,7 +31,9 @@ impl Cluster {
     }
 
     fn node(&self, name: &str, objects: Option<Arc<Objects>>, limits: impl FnOnce(Limits) -> Limits) -> Runs {
-        Runs::open(&self.root.join(name), self.registry.clone(), objects, limits(Limits::of(name))).unwrap()
+        // One jobs file for every node, as a shared database would be.
+        let jobs = Arc::new(Jobs::open(&self.root.join("jobs.db"), SecretKey::parse(&"ab".repeat(32)).unwrap()).unwrap());
+        Runs::open(&self.root.join(name), jobs, objects, limits(Limits::of(name))).unwrap()
     }
 
     fn submit(&self, sql: &str, tables: &[&str], ttl: u64) -> Submit {
@@ -48,14 +47,20 @@ impl Cluster {
             sql: sql.into(),
             spec: None,
             expr: None,
+            presentation: None,
             row_limit: None,
             tables: tables.iter().map(|t| t.to_string()).collect(),
             cache_key: Some(run_cache_key(DEFAULT_ORG, "shop", sql)),
-            cache_ttl: Duration::from_secs(ttl),
+            cache_ttl: zsql_datasource::CacheTtl::For(Duration::from_secs(ttl)),
             fresh: false,
+            timeout: Duration::from_secs(600),
+            max_concurrent: None,
+            priority: 0,
+            parent_id: None,
+            secret: None,
             pool_key: None,
             close_first: None,
-            open: Box::new(move || {
+            open: Box::new(move |_| {
                 let conn =
                     zsql_datasource::Connection { uid: "wh".into(), adapter: "sqlite".into(), file: Some(file), ..Default::default() };
                 zsql_datasource::open(&conn, zsql_datasource::Secrets::default())
@@ -88,7 +93,7 @@ fn a_result_goes_to_the_store_and_another_node_reads_it_from_there() {
     let made = ran(&a, cluster.submit("SELECT id, name FROM t ORDER BY id", &["t"], 3600));
     assert_eq!(made.status, Status::Succeeded, "{made:?}");
     let key = made.object_store_path.clone().expect("it says where it is in the store");
-    assert!(key.ends_with(&format!("cache/{}/rows.arrow", made.id)), "under cache/, by its id: {key}");
+    assert!(key.ends_with(&format!("cache/{}/rows.jsonl.gz", made.id)), "under cache/, by its id: {key}");
     assert!(cluster.in_store(&made).exists());
 
     // The other node finds it, though it holds none of its rows, and
@@ -175,7 +180,7 @@ fn a_full_disk_evicts_copies_when_there_is_a_store_and_refuses_when_there_is_not
     let first = ran(&a, cluster.submit("SELECT id FROM t WHERE id < 100", &["t"], 3600));
     let second = ran(&a, cluster.submit("SELECT id FROM t WHERE id < 200", &["t"], 3600));
     assert_eq!((first.status, second.status), (Status::Succeeded, Status::Succeeded));
-    let local = |r: &Record| cluster.root.join("node-a").join("r-").join(&r.id).join("rows.arrow");
+    let local = |r: &Record| cluster.root.join("node-a").join("r-").join(&r.id).join("rows.jsonl.gz");
     assert!(!local(&first).exists() && local(&second).exists(), "the older copy went to make room for the newer");
     assert_eq!(zsql_exec::page(&a.rows(&first).unwrap(), 0, 1_000).unwrap().num_rows(), 100, "and comes back from the store");
 
@@ -187,10 +192,7 @@ fn a_full_disk_evicts_copies_when_there_is_a_store_and_refuses_when_there_is_not
     let refused = ran(&b, alone.submit("SELECT id FROM t WHERE id < 200", &["t"], 3600));
     assert_eq!(refused.status, Status::Failed);
     let why = refused.error.unwrap();
-    assert!(
-        why.contains("disk is full of results") && why.contains("ZSQL_OBJECT_STORE") && why.contains("ZSQL_LOCAL_CACHE_MAX_PERCENT"),
-        "{why}"
-    );
+    assert!(why.contains("disk is full of results") && why.contains("cache_ttl") && why.contains("ZSQL_LOCAL_CACHE_MAX_PERCENT"), "{why}");
     assert!(b.rows(&kept).is_ok(), "what was there still answers");
     // Once that one has had its time, there is room again.
     b.invalidate(DEFAULT_ORG, None, "wh", &["t".into()]).unwrap();
@@ -211,7 +213,10 @@ fn an_option_the_store_does_not_have_is_refused_by_name() {
         ],
     )
     .unwrap();
-    assert_eq!(s3.key_of("r-1"), "prefix/cache/r-1/rows.arrow", "under the store's own prefix, then cache/");
+    assert_eq!(s3.key_of("r-1"), "prefix/cache/r-1/rows.jsonl.gz", "under the store's own prefix, then cache/");
+    assert_eq!(Objects::layout_key("prefix/cache/r-1/rows.jsonl.gz").as_deref(), Some("prefix/cache/r-1/rows.json"));
+    assert_eq!(Objects::layout_key("prefix/cache/r-1/xrows.jsonl.gz"), None, "only a file of that name");
+    assert_eq!(Objects::layout_key("cache/r-1/rows.arrow"), None, "an earlier build's rows have none");
     assert!(Objects::open("file:///tmp/zsql-none", &[("aws_region".into(), "x".into())]).is_err(), "a directory takes no options");
     assert!(Objects::open("not a url", &[]).is_err());
 }

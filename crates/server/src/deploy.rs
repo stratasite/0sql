@@ -1,15 +1,16 @@
 //! A project archive in, a model out: unpacked within limits, loaded,
 //! tested, written beside the branch and swapped in whole. And the
-//! removal of a branch, which takes the same lock.
+//! removal of a branch, which takes the same lock, and the making of
+//! an org, which is the one thing a deploy may never do.
 
-use crate::error::{not_found, ApiError, Org, Params, Search};
+use crate::error::{not_found, ApiError, Input, Org, Params, Search};
 use crate::guard::Held;
-use crate::names::{check_branch, check_uid};
+use crate::names::{check_branch, check_org, check_uid};
 use crate::{blocking, lock, write, Shared};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Extension, State};
-use axum::http::StatusCode;
-use axum::response::Json;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,13 +22,10 @@ pub(crate) async fn deploy(
     Org(org): Org,
     Params((uid, branch)): Params<(String, String)>,
     Search(q): Search<DeployQuery>,
+    headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    blocking(move || {
-        let _held = held;
-        deploy_or_validate(app, org, uid, branch, body, Some(q))
-    })
-    .await
+) -> Result<Response, ApiError> {
+    answer(app, held, Asked { org, uid, branch, body, keep: Some(q) }, wants_stream(&headers)).await
 }
 
 pub(crate) async fn validate(
@@ -35,13 +33,87 @@ pub(crate) async fn validate(
     held: Option<Extension<Held>>,
     Org(org): Org,
     Params((uid, branch)): Params<(String, String)>,
+    headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    blocking(move || {
+) -> Result<Response, ApiError> {
+    answer(app, held, Asked { org, uid, branch, body, keep: None }, wants_stream(&headers)).await
+}
+
+/// The media type of a deploy told as it goes: one JSON object a line.
+pub(crate) const NDJSON: &str = "application/x-ndjson";
+
+/// Whether the caller asked to be told each step as it is done.
+fn wants_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|v| v.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case(NDJSON)))
+}
+
+/// What a deploy or a validation was asked to do.
+struct Asked {
+    org: String,
+    uid: String,
+    branch: String,
+    body: Bytes,
+    /// How a deploy is kept; without it this is a validation.
+    keep: Option<DeployQuery>,
+}
+
+/// The whole answer at the end, or, when `stream`, a line for each step
+/// as it is done and the answer as the last line.
+///
+/// A stream's status is 200 once the first line is sent, so a refusal
+/// after that is a line of its own: `{"event":"error","status":...,
+/// "error":{"class","message"}}`. What can be refused before any work is
+/// refused with its status either way. A caller that goes away does not
+/// stop the deploy: it runs to its end, made or not, as one whose answer
+/// was never read would.
+async fn answer(app: Shared, held: Option<Extension<Held>>, asked: Asked, stream: bool) -> Result<Response, ApiError> {
+    if !stream {
+        return blocking(move || {
+            let _held = held;
+            deploy_or_validate(app, asked, &mut |_| {})
+        })
+        .await
+        .map(|v| Json(v).into_response());
+    }
+    precheck(&asked.body, &asked.uid, &asked.branch)?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
+    tokio::task::spawn_blocking(move || {
         let _held = held;
-        deploy_or_validate(app, org, uid, branch, body, None)
-    })
-    .await
+        let send = |v: Value| {
+            let mut line = serde_json::to_vec(&v).unwrap_or_default();
+            line.push(b'\n');
+            // Nobody reading is no reason to stop half way.
+            let _ = tx.blocking_send(Ok(line));
+        };
+        let last = match deploy_or_validate(app, asked, &mut |event| send(event)) {
+            Ok(v) => json!({ "event": "done", "result": v }),
+            Err(ApiError(status, class, message)) => {
+                json!({ "event": "error", "status": status.as_u16(), "error": { "class": class, "message": message } })
+            }
+        };
+        send(last);
+    });
+    let mut response = Response::new(Body::from_stream(crate::exec::Chunks(rx)));
+    response.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(NDJSON));
+    // A proxy that buffers would hold every line to the end.
+    response.headers_mut().insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    Ok(response)
+}
+
+/// What is refused before an archive is unpacked: answered without doing
+/// work, and, on a stream, with its status rather than a line.
+fn precheck(body: &[u8], uid: &str, branch: &str) -> Result<(), ApiError> {
+    if body.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "DeployError", "the body must be a tar.gz of the project directory".into()));
+    }
+    check_uid(uid)?;
+    check_branch(branch)?;
+    Ok(())
 }
 
 /// How a deploy is to treat what the branch already has.
@@ -56,23 +128,20 @@ pub(crate) struct DeployQuery {
 }
 
 /// `keep` is how a deploy is kept; without it this is a validation,
-/// which keeps nothing.
-fn deploy_or_validate(
-    app: Shared,
-    org: String,
-    uid: String,
-    branch: String,
-    body: Bytes,
-    keep: Option<DeployQuery>,
-) -> Result<Json<Value>, ApiError> {
+/// which keeps nothing. `on` is told each step as it is done, with the
+/// milliseconds since the start: `unpacked`, `loaded`, `compiled`, a
+/// `test` for each test and `tested`, then, for a deploy, `kept` when
+/// there is an object store, and `live`.
+fn deploy_or_validate(app: Shared, asked: Asked, on: &mut dyn FnMut(Value)) -> Result<Value, ApiError> {
+    let Asked { org, uid, branch, body, keep } = asked;
     let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, "DeployError", m);
-    if body.is_empty() {
-        return Err(bad("the body must be a tar.gz of the project directory".into()));
-    }
-    // Before the archive is unpacked: a bad name is answered without
-    // doing work.
-    check_uid(&uid)?;
-    check_branch(&branch)?;
+    let started = std::time::Instant::now();
+    let mut step = |event: &str, mut v: Value| {
+        v["event"] = json!(event);
+        v["ms"] = json!(started.elapsed().as_millis() as u64);
+        on(v);
+    };
+    precheck(&body, &uid, &branch)?;
     // Named by a counter, not the clock: two deploys in one process at
     // the same instant must not share a directory, and the second to
     // unpack into a shared one would be refused for files that exist.
@@ -97,13 +166,22 @@ fn deploy_or_validate(
     // server unpacked it.
     let work_prefix = format!("{}/", work.display());
     let result = (|| -> Result<Value, ApiError> {
-        unpack_archive(&body, &work).map_err(|m| bad(m.replace(&work_prefix, "")))?;
+        let entries = unpack_archive(&body, &work).map_err(|m| bad(m.replace(&work_prefix, "")))?;
+        step("unpacked", json!({ "bytes": body.len(), "entries": entries }));
         let root = project_root(&work).ok_or_else(|| bad("the archive holds no project.yml".into()))?;
         let loaded = zsql_core::load(&root, Trust::Untrusted, app.dialects).map_err(|e| bad(e.to_string().replace(&work_prefix, "")))?;
+        step("loaded", json!({}));
         let mut deployed =
             Model::from_loaded(&uid, &branch, loaded, app.dialects).map_err(|e| bad(e.to_string().replace(&work_prefix, "")))?;
         let mut out = deployed.summary();
-        out["test_results"] = deployed.run_tests()?;
+        let counts = ["tables", "fields", "joins", "paths", "policies", "values", "tests"];
+        step("compiled", Value::Object(counts.iter().map(|k| (k.to_string(), out[*k].clone())).collect()));
+        let tested = deployed.run_tests()?;
+        for r in tested["results"].as_array().into_iter().flatten() {
+            step("test", json!({ "name": r["name"], "status": r["status"] }));
+        }
+        step("tested", json!({ "passed": tested["passed"], "failed": tested["failed"] }));
+        out["test_results"] = tested;
         out["validated_only"] = Value::Bool(keep.is_none());
         // What is kept in the object store is made ready outside
         // the lock, since zipping a project is the slow half and
@@ -189,7 +267,7 @@ fn deploy_or_validate(
                         Err(e) => return Err(unkept(e.to_string())),
                     }
                 };
-                let _ = path;
+                step("kept", json!({ "archive": path }));
                 kept = Some((objects, key));
             }
             if let Err(e) = swap_in(&staged, &live) {
@@ -206,10 +284,11 @@ fn deploy_or_validate(
             }
             write(&app.models).insert(crate::key(&org, &uid, &branch), deployed);
             tracing::info!("deployed {org}/{uid}/{branch}");
+            step("live", json!({}));
         }
         Ok(out)
     })();
-    result.map(Json)
+    result
 }
 
 /// A directory removed when this is dropped.
@@ -258,7 +337,7 @@ impl<R: std::io::Read> std::io::Read for Capped<R> {
 /// directory, or to anything on the host, would be read as part of the
 /// project and shown back in the model or its errors. The CLI never
 /// writes one.
-fn unpack_archive(body: &[u8], work: &std::path::Path) -> Result<(), String> {
+fn unpack_archive(body: &[u8], work: &std::path::Path) -> Result<usize, String> {
     let tripped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let decoder = Capped { inner: flate2::read::GzDecoder::new(body), left: UNPACKED_LIMIT, tripped: tripped.clone() };
     let mut archive = tar::Archive::new(decoder);
@@ -289,7 +368,7 @@ fn unpack_archive(body: &[u8], work: &std::path::Path) -> Result<(), String> {
             return Err(format!("the archive holds {path}, which would land outside the project; only paths inside it are deployed"));
         }
     }
-    Ok(())
+    Ok(n)
 }
 
 /// The directory holding project.yml: the archive root, or its single top folder.
@@ -313,15 +392,142 @@ pub(crate) async fn remove(
         // would otherwise swap its directory in between the removal of
         // the model and of the files.
         let _writing = lock(&app.deploying);
-        let removed = write(&app.models).remove(&crate::key(&org, &uid, &branch)).is_some();
-        if !removed {
+        let loaded = write(&app.models).remove(&crate::key(&org, &uid, &branch)).is_some();
+        // A branch on disk that would not load at startup is removed
+        // too: it is not served, but it is still the branch's files.
+        let dir = app.dir(&org, &uid, &branch);
+        let on_disk = dir.is_dir();
+        if !loaded && !on_disk {
             return Err(not_found(&org, &uid, &branch));
         }
-        let _ = std::fs::remove_dir_all(app.dir(&org, &uid, &branch));
+        if on_disk {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", format!("could not remove {uid}/{branch}: {e}")))?;
+        }
         tracing::info!("removed {org}/{uid}/{branch}");
         // Named as the log names it, with the org when it is not the default.
         let within = if org == crate::names::DEFAULT_ORG { String::new() } else { format!("{org}/") };
         Ok(Json(json!({ "removed": format!("{within}{uid}/{branch}") })))
+    })
+    .await
+}
+
+/// A whole project: every branch of it, loaded or not, and its
+/// directory. A branch that was on disk but would not load at startup
+/// goes too, since it is the project's all the same. What the object
+/// store keeps of past deploys stays, as it does for one branch: that
+/// is history, and its own store's to expire.
+pub(crate) async fn remove_project(
+    State(app): State<Shared>,
+    Org(org): Org,
+    Params((uid,)): Params<(String,)>,
+) -> Result<Json<Value>, ApiError> {
+    check_uid(&uid)?;
+    blocking(move || {
+        // Under the deploy lock, as for a branch: a deploy in flight
+        // would otherwise swap a branch back in under the removal.
+        let _writing = lock(&app.deploying);
+        let prefix = crate::key(&org, &uid, "");
+        let mut branches: Vec<String> = {
+            let mut models = write(&app.models);
+            let keys: Vec<String> = models.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+            keys.iter().filter_map(|k| models.remove(k).map(|m| m.branch.clone())).collect()
+        };
+        let dir = app.data_dir.join(&org).join(&uid);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if e.path().is_dir() && !name.starts_with('.') && !branches.contains(&name) {
+                    branches.push(name);
+                }
+            }
+        }
+        let existed = dir.exists();
+        if branches.is_empty() && !existed {
+            let within = if org == crate::names::DEFAULT_ORG { String::new() } else { format!(" in org {org}") };
+            return Err(ApiError(StatusCode::NOT_FOUND, "NotFound", format!("no deployment for project {uid}{within}")));
+        }
+        // Its datasets go with it, through data prep's own delete, which
+        // is what removes everything else a dataset has; the directory
+        // removal below would take their files anyway.
+        let datasets = match &app.prep {
+            Some(prep) => prep.delete_project(&org, &uid)?,
+            None => Vec::new(),
+        };
+        if existed {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", format!("could not remove {uid}: {e}")))?;
+        }
+        branches.sort();
+        tracing::info!("removed {org}/{uid}, its branches {} and {} dataset(s)", branches.join(", "), datasets.len());
+        let within = if org == crate::names::DEFAULT_ORG { String::new() } else { format!("{org}/") };
+        Ok(Json(json!({ "removed": format!("{within}{uid}"), "branches": branches, "datasets": datasets })))
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewOrg {
+    org: String,
+}
+
+/// `POST /orgs`: make an org. Its folder made by hand is one too, but a
+/// deploy never makes one. A deploy
+/// to an org nobody made is refused, so an `org:` in project.yml that
+/// is mistyped or changed cannot make one, nor move a project to a new
+/// name. Made once: an org that exists, `default` among them, is a 409.
+pub(crate) async fn create_org(State(app): State<Shared>, Input(new): Input<NewOrg>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let org = new.org;
+    check_org(&org)?;
+    blocking(move || {
+        let taken = || ApiError(StatusCode::CONFLICT, "Conflict", format!("org {org} exists already"));
+        if app.has_org(&org) {
+            return Err(taken());
+        }
+        // Not create_dir_all: of two asking at once, one makes it and
+        // the other is told it exists.
+        match std::fs::create_dir(app.data_dir.join(&org)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken()),
+            Err(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", format!("could not make org {org}: {e}"))),
+        }
+        tracing::info!("made org {org}");
+        Ok((StatusCode::CREATED, Json(json!({ "org": org }))))
+    })
+    .await
+}
+
+/// `DELETE /orgs/{org}`: an org, only once it is empty. Its projects
+/// are removed first, each by its own route, so nothing of an org goes
+/// with it by accident. `default` is never removed: startup would only
+/// make it again.
+pub(crate) async fn delete_org(State(app): State<Shared>, Org(org): Org) -> Result<Json<Value>, ApiError> {
+    if org == crate::names::DEFAULT_ORG {
+        return Err(ApiError(StatusCode::CONFLICT, "Conflict", format!("org {org} is always there and cannot be removed")));
+    }
+    blocking(move || {
+        // Under the deploy lock: a deploy in flight would otherwise
+        // write a branch into the directory as it goes.
+        let _writing = lock(&app.deploying);
+        let dir = app.data_dir.join(&org);
+        let internal =
+            |e: std::io::Error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", format!("could not remove org {org}: {e}"));
+        let mut held: Vec<String> =
+            std::fs::read_dir(&dir).map_err(internal)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        if !held.is_empty() {
+            held.sort();
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "Conflict",
+                format!("org {org} is not empty: it holds {}; remove its projects first", held.join(", ")),
+            ));
+        }
+        // remove_dir, not remove_dir_all: what lands in it after the
+        // look above is refused by the filesystem, not taken with it.
+        std::fs::remove_dir(&dir).map_err(internal)?;
+        tracing::info!("removed org {org}");
+        Ok(Json(json!({ "removed": org })))
     })
     .await
 }

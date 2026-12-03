@@ -69,6 +69,7 @@ fn process_table<'a>(
     let mut final_calc = (*q.static_calc(semantic, &mp.alias, &sql)).clone_shallow();
     final_calc.set_source(Some(mp.proj.clone()));
     final_calc.def.decorators = other_decorators(mp);
+    final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
     Ok(())
@@ -115,6 +116,7 @@ fn process_calculation<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q
     let mut final_calc = (*q.static_calc(semantic, &mp.alias, &sql)).clone_shallow();
     final_calc.set_source(Some(mp.proj.clone()));
     final_calc.def.decorators = other_decorators(mp);
+    final_calc.def.order_by = mp.proj.def.order_by;
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
     Ok(())
 }
@@ -254,8 +256,16 @@ fn denominator_filters<'a>(c: &Decorator, q: &ResolvedQuery<'a>, measure: &Field
     if !c.bool("ignore_partition_filters", true) {
         return filters;
     }
-    let dim_uids: Vec<String> = q.projections.iter().filter(|p| p.is_dimension()).filter_map(|p| p.def.field_uid.clone()).collect();
-    let denom_uids: Vec<String> = denominator_dimensions(c, q).iter().filter_map(|p| p.def.field_uid.clone()).collect();
-    let ignorable: Vec<&String> = dim_uids.iter().filter(|u| !denom_uids.contains(u)).collect();
-    filters.into_iter().filter(|f| f.is_date() || !ignorable.contains(&&f.def.field_uid)).collect()
+    // A total level is handed the detail's answer (see `crate::totals`):
+    // which filters to ignore depends on what is projected, and a level
+    // projects less.
+    let ignorable: Vec<String> = if c.is_null(crate::totals::IGNORE_FILTER_REFS) {
+        let dim_uids: Vec<String> = q.projections.iter().filter(|p| p.is_dimension()).filter_map(|p| p.def.field_uid.clone()).collect();
+        let denom_uids: Vec<String> = denominator_dimensions(c, q).iter().filter_map(|p| p.def.field_uid.clone()).collect();
+        dim_uids.into_iter().filter(|u| !denom_uids.contains(u)).collect()
+    } else {
+        c.strs(crate::totals::IGNORE_FILTER_REFS)
+    };
+    let ignorable: Vec<&String> = ignorable.iter().collect();
+    filters.into_iter().filter(|f| f.is_date() || f.fields().all(|x| !ignorable.contains(&&x.uid))).collect()
 }

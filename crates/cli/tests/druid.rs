@@ -69,8 +69,8 @@ fn project(name: &str, url: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 /// Druid takes no CTE, so measures of two tables merge as subqueries
-/// under one full join; and a range of days starts at the first day's
-/// midnight, where only the end is carried to the last second of its day.
+/// under one full join; and a range of days on a timestamp is half-open,
+/// from the first day's midnight to the midnight after the last day.
 #[test]
 fn druid_is_planned_as_subqueries_and_a_range_starts_at_its_first_day() {
     let (root, home, project) = project("plan", "http://127.0.0.1:9");
@@ -82,7 +82,7 @@ fn druid_is_planned_as_subqueries_and_a_range_starts_at_its_first_day() {
     let (ok, out, err) =
         run(zsql(&home, &project).args(["sql", "--expr", "Posted At, Total Views, Posted At between 2024-01-01 and 2024-01-02"]));
     assert!(ok, "{out}{err}");
-    assert!(out.contains("BETWEEN '2024-01-01' AND TIMESTAMP '2024-01-02 23:59:59'"), "{out}");
+    assert!(out.contains(r#""__time" >= '2024-01-01' AND T0."__time" < '2024-01-03'"#), "{out}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

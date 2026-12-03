@@ -188,3 +188,411 @@ fn refusals_carry_their_class() {
     let e = model.sql(SqlRequest { spec: None, expr: Some("no such field at all".into()), context: None }, &unlimited).unwrap_err();
     assert_eq!(e.kind, Kind::Unprocessable, "{e}");
 }
+
+/// A project whose fields say how they are shown: a format, a display
+/// type, both, or neither.
+fn presented(root: &std::path::Path, fields: &str) -> Result<Model, crate::LoadError> {
+    let _ = std::fs::remove_dir_all(root);
+    std::fs::create_dir_all(root.join("models")).unwrap();
+    std::fs::write(root.join("project.yml"), "name: P\nuid: p\n").unwrap();
+    std::fs::write(root.join("datasources.yml"), "wh:\n  adapter: postgres\n").unwrap();
+    std::fs::write(
+        root.join("models/tbl.accounts.yml"),
+        format!("name: Accounts\nphysical_name: accounts\ndatasource: wh\ncost: 1\nfields:\n{fields}"),
+    )
+    .unwrap();
+    Model::from_dir(root, crate::Trust::Owned, dialects())
+}
+
+const PRESENTED: &str = "  - type: dimension
+    name: Account Id
+    data_type: integer
+    hidden: true
+    expression: id
+  - type: dimension
+    name: Account Name
+    data_type: string
+    display_type: { type: link, href: 'https://crm.example.com/{{value}}' }
+    expression: name
+  - type: dimension
+    name: Signed Up
+    data_type: date
+    format: date:short
+    expression: signed_up
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    format: currency:2
+    expression: sum(revenue)
+  - type: measure
+    name: Accounts
+    data_type: integer
+    expression: count(*)
+";
+
+fn columns_of(model: &Model, spec: Value) -> Vec<Value> {
+    let r = model.sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited).expect("plans");
+    serde_json::to_value(&r).unwrap()["columns"].as_array().cloned().unwrap()
+}
+
+#[test]
+fn columns_carry_the_fields_format_and_display_type() {
+    let root = std::env::temp_dir().join(format!("zsql-presented-{}", std::process::id()));
+    let model = presented(&root, PRESENTED).expect("loads");
+    let cols = columns_of(&model, json!({ "projections": [{ "field": "Account Name" }, { "field": "Revenue" }, { "field": "Accounts" }] }));
+    assert_eq!(cols.len(), 3);
+    assert_eq!(cols[0]["name"], "Account Name");
+    assert_eq!(cols[0]["kind"], "dimension");
+    assert_eq!(cols[0]["data_type"], "string");
+    assert_eq!(cols[0]["display_type"], json!({ "type": "link", "href": "https://crm.example.com/{{value}}" }));
+    assert_eq!(cols[1]["format"], json!({ "type": "currency", "precision": 2 }));
+    assert_eq!(cols[1]["format_source"], "field");
+    // A count with no format of its own is given a whole number's.
+    assert_eq!((&cols[2]["format"], &cols[2]["format_source"]), (&json!({ "type": "number", "precision": 0 }), &json!("default")));
+    assert!(cols[2].get("display_type").is_none(), "{}", cols[2]);
+    // Text has none to guess.
+    assert!(cols[0].get("format").is_none() && cols[0].get("format_source").is_none(), "{}", cols[0]);
+
+    // fields() says the same of the field.
+    let f = model.fields("Revenue", false);
+    assert_eq!(f["fields"][0]["format"], json!({ "type": "currency", "precision": 2 }));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_projection_overrides_and_reads_other_columns() {
+    let root = std::env::temp_dir().join(format!("zsql-presented-over-{}", std::process::id()));
+    let model = presented(&root, PRESENTED).expect("loads");
+    let cols = columns_of(
+        &model,
+        json!({ "projections": [
+            { "field": "Account Id", "hidden": true },
+            { "field": "Account Name", "display_type": { "type": "link", "href": "https://crm.example.com/accounts/{{account id}}" } },
+            { "field": "Revenue", "format": "raw" },
+            { "field": "Accounts", "format": "number:0", "display_type": "default" },
+        ] }),
+    );
+    assert_eq!(cols[0]["hidden"], true);
+    // The slot is spelled as the column it reads.
+    assert_eq!(cols[1]["display_type"]["href"], "https://crm.example.com/accounts/{{Account Id}}");
+    assert!(cols[2].get("format").is_none() && cols[2].get("format_source").is_none(), "raw clears the field's: {}", cols[2]);
+    assert_eq!((&cols[3]["format"], &cols[3]["format_source"]), (&json!({ "type": "number", "precision": 0 }), &json!("projection")));
+
+    // `none` clears a field's display type.
+    let cols = columns_of(&model, json!({ "projections": [{ "field": "Account Name", "display_type": "none" }] }));
+    assert!(cols[0].get("display_type").is_none(), "{}", cols[0]);
+
+    // A slot naming a column the query does not carry is refused.
+    let e = model
+        .sql(
+            SqlRequest {
+                spec: Some(json!({ "projections": [{ "field": "Account Name", "display_type": { "type": "link", "href": "/a/{{Account Id}}" } }] })),
+                expr: None,
+                context: None,
+            },
+            &unlimited,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not a column of this query"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_decorator_that_changes_the_value_changes_how_it_shows() {
+    let root = std::env::temp_dir().join(format!("zsql-presented-dec-{}", std::process::id()));
+    let model = presented(&root, PRESENTED).expect("loads");
+    let cols = columns_of(
+        &model,
+        json!({ "projections": [
+            { "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "month" }] },
+            { "field": "Signed Up", "alias": "Weekday", "decorators": [{ "type": "extract", "extract": "day_name" }] },
+            { "field": "Revenue" },
+            { "field": "Revenue", "decorators": [{ "type": "contribute" }] },
+        ] }),
+    );
+    // A month keeps the date's format and says its grain.
+    assert_eq!(cols[0]["grain"], "month");
+    assert_eq!(cols[0]["format"]["type"], "date");
+    // A weekday is not a date.
+    assert_eq!(cols[1]["extract"], "day_name");
+    assert!(cols[1].get("format").is_none() && cols[1].get("data_type").is_none(), "{}", cols[1]);
+    // A share of the total is a percent, not money: the decorator's
+    // format over the field's.
+    assert_eq!((&cols[3]["format"], &cols[3]["format_source"]), (&json!({ "type": "percent", "precision": 1 }), &json!("decorator")));
+    assert_eq!((cols[3]["field_uid"].as_str(), cols[3].get("hidden")), (Some("revenue"), None), "{}", cols[3]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_column_nothing_formats_is_given_one_from_its_type() {
+    let root = std::env::temp_dir().join(format!("zsql-presented-guess-{}", std::process::id()));
+    let fields = "  - type: dimension
+    name: Account Id
+    data_type: integer
+    expression: id
+  - type: dimension
+    name: Signed Up
+    data_type: date
+    expression: signed_up
+  - type: dimension
+    name: Last Seen
+    data_type: date_time
+    expression: last_seen
+  - type: dimension
+    name: Active
+    data_type: boolean
+    expression: active
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+  - type: measure
+    name: Accounts
+    data_type: integer
+    expression: count(*)
+";
+    let model = presented(&root, fields).expect("loads");
+    let cols = columns_of(
+        &model,
+        json!({ "projections": [
+            { "field": "Account Id" },
+            { "field": "Signed Up" },
+            { "field": "Signed Up", "alias": "Month", "decorators": [{ "type": "truncate", "grain": "month" }] },
+            { "field": "Signed Up", "alias": "Quarter", "decorators": [{ "type": "truncate", "grain": "quarter" }] },
+            { "field": "Signed Up", "alias": "Year", "decorators": [{ "type": "truncate", "grain": "year" }] },
+            { "field": "Last Seen" },
+            { "field": "Active" },
+            { "field": "Revenue" },
+            { "field": "Accounts" },
+            { "field": "Revenue", "alias": "Place", "decorators": [{ "type": "window", "function": "rank", "mode": "running" }] },
+            { "field": "Revenue", "alias": "Share", "format": "percent:3", "decorators": [{ "type": "contribute" }] },
+        ] }),
+    );
+    let format = |i: usize| cols[i].get("format").cloned();
+    // An integer dimension is likely an id or a year: left alone.
+    assert_eq!(format(0), None, "{}", cols[0]);
+    assert_eq!(format(1), Some(json!({ "type": "date", "pattern": "%b %d, %Y" })));
+    assert_eq!(format(2), Some(json!({ "type": "date", "pattern": "%b %Y" })));
+    assert_eq!(format(3), Some(json!({ "type": "date", "pattern": "%Y Q%{quarter}" })));
+    assert_eq!(format(4), Some(json!({ "type": "date", "pattern": "%Y" })));
+    assert_eq!(format(5), Some(json!({ "type": "datetime", "pattern": "%b %d, %Y %I:%M %p" })));
+    assert_eq!(format(6), None, "{}", cols[6]);
+    assert_eq!(format(7), Some(json!({ "type": "number", "precision": 2 })));
+    assert_eq!(format(8), Some(json!({ "type": "number", "precision": 0 })));
+    for i in [1, 2, 5, 7, 8] {
+        assert_eq!(cols[i]["format_source"], "default", "{}", cols[i]);
+    }
+    // A rank counts rows: a whole number, said by the decorator.
+    assert_eq!((format(9), &cols[9]["format_source"]), (Some(json!({ "type": "number", "precision": 0 })), &json!("decorator")));
+    // The projection's own over the decorator's.
+    assert_eq!((format(10), &cols[10]["format_source"]), (Some(json!({ "type": "percent", "precision": 3 })), &json!("projection")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_loader_refuses_what_a_client_could_not_show() {
+    let root = std::env::temp_dir().join(format!("zsql-presented-bad-{}", std::process::id()));
+    let field = |extra: &str| format!("  - type: dimension\n    name: Name\n    data_type: string\n{extra}    expression: name\n");
+    for (extra, says) in [
+        ("    format: nope\n", "not a format"),
+        ("    format: 'html:<b>{{value}}</b>'\n", "display_type: html"),
+        ("    format: { type: javascript, function: 'x => x' }\n", "not supported"),
+        ("    format: { type: template, template: '/a/{{Other}}' }\n", "reads only {{value}}"),
+        ("    display_type: sparkle\n", "x-"),
+    ] {
+        let e = presented(&root, &field(extra)).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(says), "{extra}: {e}");
+    }
+    let e = presented(
+        &root,
+        "  - type: measure\n    name: N\n    data_type: integer\n    display_type: transcript\n    expression: count(*)\n",
+    )
+    .err()
+    .map(|e| e.to_string())
+    .unwrap_or_default();
+    assert!(e.contains("renders text"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Across every golden case, the columns a plan reports are the ones its
+/// final SELECT names, each once and in order.
+#[test]
+fn every_planned_column_is_one_the_statement_selects() {
+    let fx = Fixtures::open(Fixtures::default_root());
+    let d = dialects();
+    let mut models: std::collections::HashMap<String, Model> = Default::default();
+    let mut checked = 0;
+    for cases in fx.cases().expect("golden cases").into_values() {
+        for case in cases {
+            let model = models
+                .entry(case.universe.clone())
+                .or_insert_with(|| Model::build("g", &case.universe, fx.snapshot(&case.universe).expect("snapshot"), d).expect("universe"));
+            let req = SqlRequest { spec: Some(case.spec.clone()), expr: None, context: case.context.clone() };
+            let Ok(p) = model.plan_request(req, false, &unlimited) else { continue };
+            let root = &p.plan.sql[p.plan.root_at..];
+            let mut from = 0;
+            for c in &p.plan.columns {
+                let at = root[from..].find(&format!(" AS {}", quoted(&c.name))).map(|i| i + from);
+                assert!(at.is_some(), "{}: column {:?} is not selected, in order, by\n{root}", case.id, c.name);
+                from = at.unwrap() + 1;
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "only {checked} cases planned");
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// A period comparison plans its comparison rows under the same date
+/// filters a period earlier, each keeping its predicate: so a range
+/// written as `>=` and `<=`, or a relative one, compares every period,
+/// not the first alone.
+#[test]
+fn a_comparison_shifts_each_date_filter_and_keeps_its_predicate() {
+    let root = std::env::temp_dir().join(format!("zsql-compare-{}", std::process::id()));
+    let fields = "  - type: dimension
+    name: Signed Up
+    data_type: date
+    expression: signed_up
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+";
+    let model = presented(&root, fields).expect("loads");
+    let plan = |filters: Value| {
+        let spec = json!({
+            "projections": [
+                { "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "month" }] },
+                { "field": "Revenue" },
+                { "field": "Revenue", "decorators": [{ "type": "temporalize", "transform": "year_over_year" }] },
+            ],
+            "filters": filters,
+        });
+        model
+            .sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited)
+            .map(|r| serde_json::to_value(&r).unwrap()["sql"].as_str().unwrap().to_string())
+    };
+    let date = |predicate: &str, value: &str| json!({ "field": "Signed Up", "predicate": predicate, "value": value });
+
+    // A range written as two bounds: each bound moves back a year.
+    let sql = plan(json!([date("greater_than_or_equal_to", "2024-01-01"), date("less_than_or_equal_to", "2024-12-31")])).unwrap();
+    for held in [">= '2024-01-01'", "<= '2024-12-31'", ">= '2023-01-01'", "<= '2023-12-31'"] {
+        assert!(sql.contains(held), "{held} in:\n{sql}");
+    }
+    assert!(!sql.contains("BETWEEN"), "no bound becomes a one-period window:\n{sql}");
+
+    // Nothing widens to the month the rows are grouped by: a bound cut
+    // short stays cut short a year back, so the months compare like for
+    // like.
+    let sql = plan(json!([date("greater_than", "2024-03-15"), date("less_than", "2024-09-15")])).unwrap();
+    assert!(sql.contains("> '2024-03-15'") && sql.contains("< '2024-09-15'"), "{sql}");
+    assert!(sql.contains("> '2023-03-15'") && sql.contains("< '2023-09-15'"), "{sql}");
+    // An exact date keeps its predicate.
+    let sql = plan(json!([date("equals", "2024-02-29")])).unwrap();
+    assert!(sql.contains("= '2023-02-28'"), "the last day of a shorter month:\n{sql}");
+
+    // between moves both ends, as it did.
+    let sql = plan(json!([{ "field": "Signed Up", "predicate": "between", "value": "2024-01-01", "value_end": "2024-06-30" }])).unwrap();
+    assert!(sql.contains("'2023-01-01'") && sql.contains("'2023-06-30'"), "{sql}");
+
+    // A relative bound is a date by now, and moves the same way.
+    let sql = plan(json!([date("greater_than_or_equal_to", "5q")])).unwrap();
+    let ours = shifted_quarters();
+    assert!(sql.contains(&format!(">= '{}'", ours.0)) && sql.contains(&format!(">= '{}'", ours.1)), "{ours:?}\n{sql}");
+
+    // A test of null is the same a year earlier.
+    let sql = plan(json!([{ "field": "Signed Up", "predicate": "is_not_null" }])).unwrap();
+    assert_eq!(sql.matches("IS NOT NULL").count(), 2, "{sql}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Where `5q` starts now, and a year before: what the planner's relative
+/// dates make of it.
+fn shifted_quarters() -> (String, String) {
+    // A quarter's first day, so a year earlier is the year less one.
+    use zsql_planner::sql::dates::{period, WeekStart};
+    let a = period("5q", WeekStart::Monday).unwrap().start.format("%Y-%m-%d").to_string();
+    let year: i32 = a[..4].parse().unwrap();
+    (a.clone(), format!("{}{}", year - 1, &a[4..]))
+}
+
+#[test]
+fn a_decorated_measure_keeps_its_sort() {
+    let root = std::env::temp_dir().join(format!("zsql-decorated-sort-{}", std::process::id()));
+    let model = presented(&root, PRESENTED).expect("loads");
+    let sql = |p: Value| {
+        let r = model.sql(SqlRequest { spec: Some(json!({ "projections": p })), expr: None, context: None }, &unlimited).expect("plans");
+        serde_json::to_value(&r).unwrap()["sql"].as_str().unwrap().to_string()
+    };
+    for (what, p) in [
+        (
+            "share",
+            json!([{ "field": "Account Name" }, { "field": "Revenue", "decorators": [{ "type": "contribute" }], "order_by": "desc" }]),
+        ),
+        (
+            "calc share",
+            json!([{ "field": "Account Name" }, { "calculation": true, "sql": "[Revenue] / [Accounts]", "alias": "Per", "decorators": [{ "type": "contribute" }], "order_by": "desc" }]),
+        ),
+        (
+            "prior year",
+            json!([
+                { "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "month" }] },
+                { "field": "Revenue" },
+                { "field": "Revenue", "alias": "Last Year", "decorators": [{ "type": "temporalize", "transform": "year_over_year" }], "order_by": "desc" },
+            ]),
+        ),
+    ] {
+        let s = sql(p);
+        assert!(s.contains("ORDER BY") && s.trim_end().ends_with(" desc"), "{what}: {s}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A datasource's `week_start_day` decides where relative weeks start and
+/// how week truncation is written; a query's `db_settings` still wins.
+#[test]
+fn a_datasource_names_where_its_weeks_start() {
+    let root = std::env::temp_dir().join(format!("zsql-week-start-{}", std::process::id()));
+    let fields = "  - type: dimension\n    name: Signed Up\n    data_type: date\n    expression: signed_up\n  - type: measure\n    name: Revenue\n    data_type: decimal\n    expression: sum(revenue)\n";
+    let model = presented(&root, fields).expect("loads");
+    let plan = |model: &Model, extra: Value| {
+        let mut spec = json!({
+            "projections": [{ "field": "Signed Up", "decorators": [{ "type": "truncate", "grain": "week" }] }, { "field": "Revenue" }],
+            "filters": [{ "field": "Signed Up", "predicate": "equals", "value": "1w" }],
+        });
+        spec.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        // A Wednesday, so the two weeks start a day apart.
+        let wednesday = zsql_planner::sql::dates::parse_fixed("2026-12-02 14:30:00").unwrap();
+        let r = zsql_planner::sql::dates::with_now(wednesday, || {
+            model.sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited).expect("plans")
+        });
+        serde_json::to_value(&r).unwrap()["sql"].as_str().unwrap().to_string()
+    };
+    let monday = plan(&model, json!({}));
+    assert!(monday.contains("BETWEEN '2026-11-23'::DATE AND '2026-11-29'::DATE"), "{monday}");
+    assert!(!monday.contains("+ INTERVAL '1 DAY'"), "Postgres weeks start Monday as they are:\n{monday}");
+
+    std::fs::write(root.join("datasources.yml"), "wh:\n  adapter: postgres\n  week_start_day: sunday\n").unwrap();
+    let model = Model::from_dir(&root, crate::Trust::Owned, dialects()).expect("loads");
+    let sunday = plan(&model, json!({}));
+    assert!(sunday.contains("DATE_TRUNC('WEEK', T0.\"signed_up\" + INTERVAL '1 DAY') - INTERVAL '1 DAY'"), "{sunday}");
+    // Last week moves with it: it starts the day before.
+    let first = |sql: &str| sql.split("BETWEEN '").nth(1).unwrap()[..10].to_string();
+    let (m, s) = (first(&monday), first(&sunday));
+    let day = |d: &str| zsql_planner::sql::dates::parse_fixed(d).unwrap();
+    assert_eq!((day(&m) - day(&s)).num_days(), 1, "{monday}\n{sunday}");
+
+    let back = plan(&model, json!({ "db_settings": { "week_start_day": "monday" } }));
+    assert_eq!(first(&back), m, "the query's setting wins:\n{back}");
+
+    std::fs::write(root.join("datasources.yml"), "wh:\n  adapter: postgres\n  week_start_day: friday\n").unwrap();
+    let err = Model::from_dir(&root, crate::Trust::Owned, dialects()).err().expect("refused").to_string();
+    assert!(err.contains("week_start_day 'friday' should be sunday or monday"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

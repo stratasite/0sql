@@ -5,12 +5,15 @@ use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zsql_core::{Model, SqlRequest};
-use zsql_datasource::{Batches, Source};
+use zsql_datasource::{Batches, CacheTtl, Source};
 
 /// Rows a run keeps when the question did not bound itself.
 pub const DEFAULT_CAP: u64 = 10_000;
 /// How long a result answers for a datasource that says nothing.
-pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 3600);
+pub const DEFAULT_TTL: CacheTtl = CacheTtl::DEFAULT;
+/// When a result that never expires stops answering: the last day an
+/// RFC 3339 timestamp can say, so every lookup by time still holds.
+pub const NEVER_EXPIRES: &str = "9999-12-31T00:00:00Z";
 
 /// Opens the datasource the planner named. The command line reads
 /// `datasources.yml` and `.zsql`; a server would bring its own.
@@ -18,8 +21,9 @@ pub trait Connector {
     fn open(&self, datasource_uid: &str) -> zsql_datasource::Result<Box<dyn Source>>;
     /// Who the connection is, for the key: never a secret.
     fn identity(&self, datasource_uid: &str) -> Option<String>;
-    /// How long a result from this datasource answers, when it says.
-    fn cache_ttl(&self, datasource_uid: &str) -> Option<Duration>;
+    /// How long a result from this datasource answers, when it says;
+    /// an entry that cannot be read is an error, not a default.
+    fn cache_ttl(&self, datasource_uid: &str) -> zsql_datasource::Result<Option<CacheTtl>>;
 }
 
 /// How many rows a run keeps.
@@ -38,6 +42,9 @@ pub struct RunRequest {
     pub fresh: bool,
     /// Keep nothing: run and answer, write no result.
     pub store: bool,
+    /// How long this result answers, over the datasource's: a stored
+    /// result older than this does not answer it either.
+    pub cache_ttl: Option<CacheTtl>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +87,13 @@ impl Engine {
         let context_digest = req.query.context.as_ref().map(|c| sha256(&serde_json::to_string(c).unwrap_or_default()));
         let planned = model.plan_request(req.query, false, &zsql_core::unlimited).map_err(|e| Error::Plan(e.to_string()))?;
         let plan_us = t0.elapsed().as_micros();
+        // One statement runs here; a run with totals is a server's.
+        if !planned.plan.totals.is_empty() {
+            return Err(Error::Plan(
+                "totals are run by a server (POST .../run); here `zsql sql` prints each level's statement to run as a query of its own"
+                    .into(),
+            ));
+        }
         let dialect = model.dialects.get(&planned.plan.adapter).map_err(|e| Error::Plan(e.to_string()))?;
 
         // The user's limit is the question's; the cap is this side's.
@@ -96,13 +110,14 @@ impl Engine {
         let adapter = planned.plan.adapter.clone();
         let identity = connector.identity(&datasource_uid);
         let key = cache_key(&datasource_uid, &adapter, identity.as_deref(), &sql, context_digest.as_deref());
-        let ttl = connector.cache_ttl(&datasource_uid).unwrap_or(DEFAULT_TTL);
+        let ttl = CacheTtl::resolve(req.cache_ttl, &datasource_uid, connector.cache_ttl(&datasource_uid)?).map_err(Error::Refused)?;
 
-        // The cache: a committed result under this key, within its TTL.
+        // The cache: a committed result under this key, within its own
+        // TTL and within this request's.
         if let (Some(store), false) = (&self.store, req.fresh) {
-            if ttl.as_secs() > 0 {
+            if ttl.keeps() {
                 if let Some(stored) = store.lookup(&key)? {
-                    if !stored.expired() {
+                    if !stored.expired() && ttl.answers(stored.age()) {
                         tracing::debug!(datasource = %datasource_uid, age_secs = stored.age().as_secs(), "answered from a stored result");
                         let batches = stored.batches()?;
                         return Ok(Outcome {
@@ -147,13 +162,41 @@ impl Engine {
         }
 
         let s = model.semantic().snapshot();
+        // The plan names the statement's columns in SELECT order; a
+        // column the transport reports under that name at that place is
+        // the plan's. Anything else is matched to the model by name, as
+        // a column of a statement written by hand would be.
+        let planned_columns = &planned.plan.columns;
         let columns: Vec<Column> = batches
             .schema
             .fields()
             .iter()
-            .map(|column| {
+            .enumerate()
+            .map(|(i, column)| {
                 let name = column.name();
                 let arrow_type = Some(column.data_type().to_string());
+                if let Some(c) = planned_columns.get(i).filter(|c| c.name.eq_ignore_ascii_case(name)) {
+                    return Column {
+                        name: name.clone(),
+                        data_type: c.data_type.clone(),
+                        source: if c.data_type.is_none() {
+                            "unknown"
+                        } else if c.calculation {
+                            "calculation"
+                        } else {
+                            "model"
+                        }
+                        .into(),
+                        arrow_type,
+                        field_uid: c.field_uid.clone(),
+                        grain: c.grain.clone(),
+                        extract: c.extract.clone(),
+                        format: c.format.clone(),
+                        format_source: c.format_source.map(str::to_string),
+                        display_type: c.display_type.clone(),
+                        hidden: c.hidden,
+                    };
+                }
                 match s.fields.iter().find(|f| f.name.eq_ignore_ascii_case(name) || f.uid.eq_ignore_ascii_case(name)) {
                     Some(f) => Column {
                         name: name.clone(),
@@ -161,8 +204,9 @@ impl Engine {
                         source: "model".into(),
                         arrow_type,
                         field_uid: Some(f.uid.clone()),
+                        ..Default::default()
                     },
-                    None => Column { name: name.clone(), data_type: None, source: "unknown".into(), arrow_type, field_uid: None },
+                    None => Column { name: name.clone(), source: "unknown".into(), arrow_type, ..Default::default() },
                 }
             })
             .collect();
@@ -197,7 +241,7 @@ impl Engine {
             columns: columns.clone(),
             rows_format: ROWS_FORMAT.into(),
             timings: Timings { plan_us, connect_ms, run_ms },
-            cache_ttl_secs: ttl.as_secs(),
+            cache_ttl_secs: ttl.secs(),
             lineage: Lineage {
                 lineage_format: 1,
                 items: planned.items.clone(),
@@ -227,6 +271,20 @@ impl Engine {
 /// does not keeps its cache). Secrets are never in it.
 pub fn cache_key(datasource_uid: &str, adapter: &str, identity: Option<&str>, sql: &str, context_digest: Option<&str>) -> String {
     sha256(&format!("{datasource_uid}\n{adapter}\n{}\n{sql}\n{}", identity.unwrap_or(""), context_digest.unwrap_or("")))
+}
+
+/// This machine's name, as it calls itself.
+pub fn hostname() -> String {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the buffer is ours and its length is what is passed; the
+    // name is read back only up to the first NUL.
+    let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
+    let name: String = if named { buffer.iter().take_while(|b| **b != 0).map(|b| *b as char).collect() } else { String::new() };
+    if name.is_empty() {
+        "localhost".to_string()
+    } else {
+        name
+    }
 }
 
 /// The SHA-256 of a text, in hex: for a key made of things that should
@@ -262,7 +320,7 @@ fn civil_time(secs: u64) -> (i64, u32, u32, u64, u64, u64) {
 }
 
 /// The inverse, for a manifest's own timestamp; `None` if it is not one.
-pub(crate) fn parse_rfc3339(s: &str) -> Option<u64> {
+pub fn parse_rfc3339(s: &str) -> Option<u64> {
     let (date, time) = s.split_once('T')?;
     let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);
