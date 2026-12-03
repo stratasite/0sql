@@ -207,23 +207,30 @@ pub fn print_tables(v: &Value) {
 }
 
 pub fn print_values(v: &Value) {
-    if let Some(r) = v.get("range") {
+    let name = v["name"].as_str().or(v["field"].as_str()).unwrap_or("");
+    // A read that started the sample and did not wait it out.
+    if v["status"] == "sampling" {
         println!(
-            "{:<40} {} .. {}  (distinct {})",
-            v["uid"].as_str().unwrap_or(""),
-            r["min"].as_str().unwrap_or(""),
-            r["max"].as_str().unwrap_or(""),
-            v["distinct"]
+            "{name:<40} is being sampled (job {}): ask again in a moment",
+            v["job"]["id"].as_str().or(v["job"].as_str()).unwrap_or("")
         );
         return;
     }
     let values = v["values"].as_array().cloned().unwrap_or_default();
-    println!("{:<40} {} of {} values", v["uid"].as_str().unwrap_or(""), values.len(), v["distinct"]);
-    for x in values.iter().take(20) {
-        println!("    {:<60} {}", x["v"].as_str().unwrap_or(""), x["n"]);
+    let (offset, matched) = (v["offset"].as_u64().unwrap_or(0), v["matched"].as_u64().unwrap_or(values.len() as u64));
+    let range = if values.is_empty() { "none".to_string() } else { format!("{}-{}", offset + 1, offset + values.len() as u64) };
+    let whole = if v["complete"] == true { "every value" } else { "the most frequent" };
+    let stale = if v["status"] == "stale" { ", stale" } else { "" };
+    println!("{name:<40} {range} of {matched} ({whole}; sampled {}{stale})", v["sampled_at"].as_str().unwrap_or("?"));
+    for x in &values {
+        let value = x[0].as_str().map_or_else(|| x[0].to_string(), str::to_string);
+        match x[1].as_i64() {
+            Some(n) => println!("    {value:<60} {n}"),
+            None => println!("    {value}"),
+        }
     }
-    if values.len() > 20 {
-        println!("    ... {} more", values.len() - 20);
+    if let Some(next) = v["next_offset"].as_u64() {
+        println!("    ... more: --offset {next}");
     }
 }
 

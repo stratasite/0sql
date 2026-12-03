@@ -353,15 +353,25 @@ rather than repeating it.
 Budgets, server-side, on the machine `docs/admission.md` measured on, held
 by a bench beside `crates/exec/examples/cache_bench.rs`:
 
-| Read | Budget |
-|---|---|
-| first page, loaded | 50 µs |
-| any other page, loaded | 100 µs |
-| prefix search over 20,000 values | 100 µs |
-| substring search over 20,000 values | 1 ms |
-| cold load, 1,000 values | 2 ms |
-| cold load, 20,000 values | 15 ms |
-| `GET .../samples` for a branch of 2,000 dimensions | 2 ms |
+| Read | Budget | Measured |
+|---|---|---|
+| first page, loaded | 50 µs | 0.1 µs |
+| any other page, loaded | 100 µs | 0.4 µs |
+| prefix search over 20,000 values | 100 µs | 4.2 µs |
+| substring search over 20,000 values | 1 ms | 0.39 ms |
+| cold load, 1,000 values | 2 ms | 0.32 ms |
+| cold load, 20,000 values | 15 ms | 6.4 ms |
+| `GET .../samples` for a branch of 2,000 dimensions | 2 ms | 0.88 ms |
+
+Measured 2026-12-03 on the build machine, release build, medians:
+`cargo run --release -p zsql-exec --example sample_bench` for the first
+six, which exits non-zero when one is over; the list by the server test
+`the_samples_of_a_wide_branch_are_listed_from_memory`, through the
+router. The page and search numbers are the work on the rows alone; a
+whole `GET .../values/{dim}` for a first page, through the router with
+the dimension resolved and the envelope written, took 6.7 µs in the same
+test. The list's first call on a branch plans every statement (0.33 s
+for the 2,000), once for the life of the deployed model.
 
 The cold numbers are estimates from the cache format's own measurements
 (a 1000-row member unpacks in about 0.4 ms) plus the sort, and are the
@@ -937,3 +947,14 @@ Choices the plan did not settle, each taken the conservative way.
    keeps it past that for readers of the sample.
 7. **`GET /jobs/{id}` does not take a `g-` id**, as it does not for a
    run's group; `/results/g-...` and `/jobs/g-.../cancel` do.
+8. **The list of a branch's samples says `values` and `complete` only
+   for a sample whose rows are in memory.** The stored row count has
+   the null group and the row past the cut in it, so it is not shown in
+   their place.
+9. **Which job is reading a key, and how its last one failed, are kept
+   in memory**, for the keys this server has asked for: `pending_job`
+   and `last_error` begin empty after a restart, and the jobs list has
+   the rest.
+10. **Reads are counted in memory and written to `samples` once a
+    minute**, so `reads` and `last_read_at` in `GET /samples` can trail
+    by that much, and a crash loses the last minute of them.

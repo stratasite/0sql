@@ -831,7 +831,7 @@ fn shape_of(headers: &HeaderMap) -> Result<Shape, ApiError> {
 
 /// Whether the request takes a gzipped body: `gzip` or `*` with a
 /// quality above zero.
-fn takes_gzip(headers: &HeaderMap) -> bool {
+pub(crate) fn takes_gzip(headers: &HeaderMap) -> bool {
     let codings = weighted(headers, header::ACCEPT_ENCODING);
     match codings.iter().find(|(c, _)| c == "gzip").or_else(|| codings.iter().find(|(c, _)| c == "*")) {
         Some((_, q)) => *q > 0.0,
@@ -897,7 +897,7 @@ async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)
     }
 }
 
-fn gzipped(bytes: &[u8]) -> zsql_exec::Result<Vec<u8>> {
+pub(crate) fn gzipped(bytes: &[u8]) -> zsql_exec::Result<Vec<u8>> {
     use std::io::Write;
     let io = |e| zsql_exec::Error::Io("the response".into(), e);
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());

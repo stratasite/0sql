@@ -48,6 +48,10 @@ fn app_over(data_dir: &std::path::Path) -> Shared {
 }
 
 fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
+    app_sampling(data_dir, limits, crate::samples::SampleSettings::default())
+}
+
+fn app_sampling(data_dir: &std::path::Path, limits: &crate::RunLimits, samples: crate::samples::SampleSettings) -> Shared {
     let dialects: &'static Dialects = Box::leak(Box::new(Dialects::builtin()));
     let runs = crate::open_runs(data_dir, limits).unwrap();
     let app = Arc::new(App {
@@ -61,11 +65,12 @@ fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
         default_sql_limit: None,
         max_concurrent_queries: limits.max_concurrent_queries,
         prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir), runs.jobs().clone()).unwrap())),
-        samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
+        samples: crate::samples::Samples::new(samples),
     });
     // As a server does once its models are loaded.
     reload(&app).unwrap();
     app.runs.resolve_with(crate::exec::resolver(&app)).unwrap();
+    crate::samples::start(&app);
     crate::datasets::start_worker(&app);
     app
 }

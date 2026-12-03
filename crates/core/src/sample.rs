@@ -38,9 +38,17 @@ pub struct SampleStatement {
     /// How many values the sample keeps; `None` for a `sample_sql`,
     /// which says for itself.
     pub sample_size: Option<i64>,
+    /// What its result is found by, worked out once by whoever keeps
+    /// results: a model is one project's, so the statement has one.
+    key: std::sync::OnceLock<String>,
 }
 
 impl SampleStatement {
+    /// The key its result is found by: `make`s it the first time.
+    pub fn key(&self, make: impl FnOnce() -> String) -> &str {
+        self.key.get_or_init(make)
+    }
+
     /// How its rows are read into a sample.
     pub fn shape(&self) -> Shape {
         match self.sample_size {
@@ -147,6 +155,7 @@ impl Model {
                 sql: own.clone(),
                 own_sql: true,
                 sample_size: None,
+                key: std::sync::OnceLock::new(),
             });
         }
         // Through the planner, like any other query: the dimension, a
@@ -176,6 +185,7 @@ impl Model {
             sql,
             own_sql: false,
             sample_size: Some(size),
+            key: std::sync::OnceLock::new(),
         })
     }
 

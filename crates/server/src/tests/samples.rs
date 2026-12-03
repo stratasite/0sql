@@ -233,3 +233,339 @@ async fn a_sample_sql_is_run_exactly_as_written() {
         .await;
     assert_eq!(left.body["rows"], json!([[23]]), "nothing was deleted: {}", left.body);
 }
+
+/// A server whose samples are held under `settings`.
+fn server_sampling(settings: crate::samples::SampleSettings) -> Server {
+    let data_dir = std::env::temp_dir().join(format!("zsqld-tests-{}-{}", std::process::id(), nanos()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let app = app_sampling(&data_dir, &crate::RunLimits::default(), settings);
+    Server { router: router(app.clone()), app, data_dir }
+}
+
+async fn sampled(s: &Server, body: Value) -> Answer {
+    let a = s.post(&format!("/projects/{SHOP}/branches/main/sample"), body).await;
+    assert_eq!((a.status, &a.body["status"]), (StatusCode::OK, &json!("succeeded")), "{}", a.body);
+    a
+}
+
+/// What `values` holds, as the names in order.
+fn names(a: &Answer) -> Vec<String> {
+    a.body["values"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no values: {}", a.body))
+        .iter()
+        .map(|v| v[0].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A read is always a page: of the sample in its own order, or of what
+/// a term keeps, best match first; with what the rows say of the
+/// column, an `ETag`, and gzip to a reader that takes it.
+#[tokio::test]
+async fn values_are_read_a_page_at_a_time() {
+    let s = server();
+    let file = orders("read");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    let base = format!("/projects/{SHOP}/branches/main/values");
+    sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+
+    let a = s.get(&format!("{base}/Status")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body["values"], json!([["open", 8], ["paid", 6], ["shipped", 4], ["held", 2], ["New York", 1]]), "{}", a.body);
+    assert_eq!((&a.body["field"], &a.body["name"], &a.body["status"]), (&json!("status"), &json!("Status"), &json!("fresh")));
+    assert_eq!(
+        (&a.body["complete"], &a.body["distinct"], &a.body["nulls"], &a.body["rows"]),
+        (&json!(true), &json!(5), &json!(2), &json!(21))
+    );
+    assert_eq!(
+        (&a.body["total"], &a.body["matched"], &a.body["offset"], &a.body["limit"], &a.body["next_offset"]),
+        (&json!(5), &json!(5), &json!(0), &json!(100), &Value::Null)
+    );
+    assert_eq!(
+        (&a.body["datasource"], &a.body["tables"], &a.body["sample_size"], &a.body["own_sql"]),
+        (&json!("dw"), &json!(["orders"]), &json!(1000), &json!(false))
+    );
+    assert!(a.body["sample"].as_str().unwrap().starts_with("s-") && a.body.get("stale_because").is_none(), "{}", a.body);
+    let (sampled_at, expires_at) = (a.body["sampled_at"].as_str().unwrap(), a.body["expires_at"].as_str().unwrap());
+    let secs = |t: &str| zsql_exec::parse_rfc3339(t).unwrap();
+    assert_eq!(secs(expires_at) - secs(sampled_at), 7 * 86_400, "a week from when the rows were read, unless said");
+
+    // By uid, by name in any case, by a part of either that is one
+    // dimension's alone.
+    for dim in ["status", "STATUS", "stat"] {
+        assert_eq!(s.get(&format!("{base}/{dim}")).await.body["values"], a.body["values"], "{dim}");
+    }
+
+    // Pages cover the sample once, in its order.
+    let mut seen = Vec::new();
+    let mut offset = Some(0);
+    while let Some(at) = offset {
+        let page = s.get(&format!("{base}/Status?limit=2&offset={at}")).await;
+        assert_eq!((page.status, &page.body["limit"], &page.body["total"]), (StatusCode::OK, &json!(2), &json!(5)), "{}", page.body);
+        seen.extend(names(&page));
+        offset = page.body["next_offset"].as_u64();
+    }
+    assert_eq!(seen, ["open", "paid", "shipped", "held", "New York"]);
+    let past = s.get(&format!("{base}/Status?offset=99")).await;
+    assert_eq!((&past.body["values"], &past.body["next_offset"]), (&json!([]), &Value::Null), "{}", past.body);
+
+    // A term keeps what holds it, the best match first.
+    let o = s.get(&format!("{base}/Status?q=O")).await;
+    assert_eq!((names(&o), &o.body["matched"], &o.body["total"]), (vec!["open".to_string(), "New York".to_string()], &json!(2), &json!(5)));
+    assert_eq!(names(&s.get(&format!("{base}/Status?q=york")).await), ["New York"], "a word that starts with it");
+    assert_eq!(names(&s.get(&format!("{base}/Status?q=s&match=prefix")).await), ["shipped"]);
+    assert_eq!(names(&s.get(&format!("{base}/Status?q=p&limit=1")).await), ["paid"]);
+    assert_eq!(s.get(&format!("{base}/Status?q=p&limit=1")).await.body["next_offset"], 1, "open and shipped hold a p too");
+    assert_eq!(s.get(&format!("{base}/Status?q=zzz")).await.body["values"], json!([]));
+
+    // An ETag on every answer, and nothing sent to a reader that has it.
+    let etag = a.headers["etag"].to_str().unwrap().to_string();
+    let same = s.send(Method::GET, &format!("{base}/Status"), &[("if-none-match", &etag)], None).await;
+    assert_eq!((same.status, same.raw.len()), (StatusCode::NOT_MODIFIED, 0));
+    assert_ne!(s.get(&format!("{base}/Status?limit=2")).await.headers["etag"], a.headers["etag"], "another page is another thing");
+
+    // Gzip to a reader that takes it: the same body.
+    let zipped = s.send(Method::GET, &format!("{base}/Status"), &[("accept-encoding", "gzip")], None).await;
+    assert_eq!(zipped.headers["content-encoding"], "gzip");
+    let mut plain = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::MultiGzDecoder::new(&zipped.raw[..]), &mut plain).unwrap();
+    assert_eq!(plain, a.raw);
+
+    // What is not a read of a sample.
+    for (path, status, class) in [
+        ("Note", StatusCode::NOT_FOUND, "NotSampled"),
+        ("nothing-like-it", StatusCode::NOT_FOUND, "NotFound"),
+        ("t", StatusCode::BAD_REQUEST, "Ambiguous"),
+        ("Status?limit=0", StatusCode::BAD_REQUEST, "Invalid"),
+        ("Status?limit=10001", StatusCode::BAD_REQUEST, "Invalid"),
+        ("Status?match=fuzzy", StatusCode::BAD_REQUEST, "Invalid"),
+        ("Status?expiry=30m", StatusCode::BAD_REQUEST, "Invalid"),
+        ("Status?sample_size=0", StatusCode::BAD_REQUEST, "Invalid"),
+    ] {
+        let r = s.get(&format!("{base}/{path}")).await;
+        assert_eq!((r.status, r.class()), (status, class), "{path}: {}", r.body);
+    }
+    assert_eq!(s.get(&format!("{base}/Note")).await.error(), "sampling is not enabled for Note: set enable_sampling: true in the model");
+
+    // The expiry a reader asks under is the one it is judged by.
+    assert_eq!(s.get(&format!("{base}/Status?expiry=never")).await.body["expires_at"], Value::Null);
+
+    // The sample at another size is another sample.
+    sampled(&s, json!({ "fields": ["Status"], "sample_size": 2, "wait": 20 })).await;
+    let small = s.get(&format!("{base}/Status?sample_size=2")).await;
+    assert_eq!(
+        (names(&small), &small.body["complete"], &small.body["distinct"], &small.body["nulls"]),
+        (vec!["open".to_string(), "paid".to_string()], &json!(false), &Value::Null, &Value::Null),
+        "{}",
+        small.body
+    );
+    assert_eq!(small.body["rows"], 14, "the rows its two values account for");
+    assert_ne!(small.body["sample"], a.body["sample"]);
+
+    // The MCP tool reads the same sample.
+    let tool = s.tool(&[], "values", json!({ "project": SHOP, "dimension": "Status", "q": "pai" })).await;
+    assert_eq!(tool.body["result"]["structuredContent"]["values"], json!([["paid", 6]]), "{}", tool.body);
+}
+
+/// Samples in memory stay under their cap: the one read longest ago is
+/// let go, read again from its result when it is next asked for, and
+/// an answer being written when its rows are let go is still whole.
+#[tokio::test]
+async fn samples_in_memory_stay_under_a_cap() {
+    let base = format!("/projects/{SHOP}/branches/main/values");
+    let loaded = |s: &Server| crate::samples::Samples::status(&s.app.samples);
+    // What each takes, from a server with room for both.
+    let roomy = server();
+    let file = orders("sizes");
+    assert_eq!(roomy.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    sampled(&roomy, json!({ "fields": ["Status", "Region"], "wait": 20 })).await;
+    assert_eq!(roomy.get(&format!("{base}/Status")).await.status, StatusCode::OK);
+    let status_bytes = loaded(&roomy)["bytes"].as_u64().unwrap();
+    assert_eq!(roomy.get(&format!("{base}/Region")).await.status, StatusCode::OK);
+    let both = loaded(&roomy)["bytes"].as_u64().unwrap();
+    assert_eq!((&loaded(&roomy)["loaded"], &loaded(&roomy)["evictions"]), (&json!(2), &json!(0)), "{}", loaded(&roomy));
+    assert!(status_bytes > 0 && both > status_bytes);
+
+    // Room for either, not for both.
+    let cap = status_bytes.max(both - status_bytes);
+    let s = server_sampling(crate::samples::SampleSettings { memory: cap, ..Default::default() });
+    let file = orders("cap");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    sampled(&s, json!({ "fields": ["Status", "Region"], "wait": 20 })).await;
+
+    let status = s.get(&format!("{base}/Status")).await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!((&loaded(&s)["loaded"], &loaded(&s)["cold_loads"], &loaded(&s)["evictions"]), (&json!(1), &json!(1), &json!(0)));
+
+    // A page of Status in hand, as a response being written is.
+    let read = crate::samples::Read::page("", None, None, (100, 10_000)).ok().unwrap();
+    let crate::samples::Found::Page(held) = crate::samples::found(&s.app, ("default", SHOP, "main"), "Status", &read).await.ok().unwrap()
+    else {
+        panic!("Status has a sample")
+    };
+
+    let region = s.get(&format!("{base}/Region")).await;
+    assert_eq!(names(&region), ["North", "South", "East"], "{}", region.body);
+    assert_eq!((&loaded(&s)["loaded"], &loaded(&s)["evictions"]), (&json!(1), &json!(1)), "Status was let go for Region: {}", loaded(&s));
+    assert!(loaded(&s)["bytes"].as_u64().unwrap() <= cap && loaded(&s)["max_bytes"] == cap, "{}", loaded(&s));
+    assert_eq!(held.json(), status.raw, "the page in hand is whole though its rows were let go");
+
+    // Read again from its result, the same.
+    let again = s.get(&format!("{base}/Status")).await;
+    assert_eq!(again.raw, status.raw);
+    assert_eq!((&loaded(&s)["cold_loads"], &loaded(&s)["evictions"]), (&json!(3), &json!(2)), "{}", loaded(&s));
+    assert_eq!(s.get("/status").await.body["samples"]["loaded"], 1);
+
+    // A sample larger than the whole cap is answered from its file
+    // each time, and never held.
+    let tiny = server_sampling(crate::samples::SampleSettings { memory: 1, ..Default::default() });
+    let file = orders("tiny");
+    assert_eq!(tiny.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    sampled(&tiny, json!({ "fields": ["Status"], "wait": 20 })).await;
+    for _ in 0..2 {
+        assert_eq!(names(&tiny.get(&format!("{base}/Status")).await), names(&status));
+    }
+    assert_eq!(
+        (&loaded(&tiny)["loaded"], &loaded(&tiny)["bytes"], &loaded(&tiny)["cold_loads"]),
+        (&json!(0), &json!(0), &json!(2)),
+        "{}",
+        loaded(&tiny)
+    );
+
+    // Rows nothing reads for a while are let go too, and the reads are
+    // written down.
+    let quiet = server_sampling(crate::samples::SampleSettings { idle: std::time::Duration::ZERO, ..Default::default() });
+    let file = orders("quiet");
+    assert_eq!(quiet.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    let made = sampled(&quiet, json!({ "fields": ["Status"], "wait": 20 })).await;
+    for _ in 0..3 {
+        assert_eq!(quiet.get(&format!("{base}/Status")).await.status, StatusCode::OK);
+    }
+    assert_eq!(loaded(&quiet)["loaded"], 1);
+    quiet.app.samples.tend(&quiet.app.runs);
+    assert_eq!(loaded(&quiet)["loaded"], 0);
+    let listed = quiet.get("/samples").await;
+    assert_eq!(
+        (&listed.body["samples"][0]["reads"], &listed.body["samples"][0]["sample"]),
+        (&json!(3), &made.body["samples"][0]["sample"]),
+        "{}",
+        listed.body
+    );
+    assert_eq!(names(&quiet.get(&format!("{base}/Status")).await).len(), 5);
+}
+
+/// The samples of a branch, one for each dimension the model marks,
+/// and the samples of an org by the tables they read.
+#[tokio::test]
+async fn samples_are_listed_by_branch_and_by_table() {
+    let s = server();
+    let file = orders("list");
+    assert_eq!(
+        s.deploy(SHOP, "main", project(SHOP, &file, "    sample_expiry: daily\n", "  sample_expiry: monthly\n")).await.status,
+        StatusCode::OK
+    );
+    let list = format!("/projects/{SHOP}/branches/main/samples");
+
+    let none = s.get(&list).await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    let entries = none.body["samples"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "Status and Region; Note is not marked: {}", none.body);
+    assert!(entries.iter().all(|e| e["status"] == "missing" && e["own_sql"] == false && e["pending_job"].is_null()), "{}", none.body);
+    assert_eq!(s.get("/samples").await.body["samples"], json!([]));
+
+    let made = sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+    let some = s.get(&list).await;
+    let status = some.body["samples"].as_array().unwrap().iter().find(|e| e["field"] == "status").unwrap();
+    assert_eq!(
+        (&status["status"], &status["expiry"], &status["expiry_from"]),
+        (&json!("fresh"), &json!("daily"), &json!("field")),
+        "{status}"
+    );
+    assert_eq!((&status["sample"], &status["job"]), (&made.body["samples"][0]["sample"], &made.body["samples"][0]["job"]), "{status}");
+    assert_eq!((&status["datasource"], &status["tables"], &status["values"]), (&json!("dw"), &json!(["orders"]), &Value::Null), "{status}");
+    assert!(status["bytes"].as_u64().unwrap() > 0 && status["sampled_at"].is_string() && status["expires_at"].is_string(), "{status}");
+    let region = some.body["samples"].as_array().unwrap().iter().find(|e| e["field"] == "region").unwrap();
+    assert_eq!(
+        (&region["status"], &region["expiry"], &region["expiry_from"]),
+        (&json!("missing"), &json!("monthly"), &json!("datasource")),
+        "{region}"
+    );
+    // Once its rows have been read, the list says what they hold.
+    assert_eq!(s.get(&format!("/projects/{SHOP}/branches/main/values/Status")).await.status, StatusCode::OK);
+    let read = s.get(&format!("{list}?status=fresh")).await;
+    assert_eq!(read.body["samples"].as_array().unwrap().len(), 1, "{}", read.body);
+    assert_eq!((&read.body["samples"][0]["values"], &read.body["samples"][0]["complete"]), (&json!(5), &json!(true)), "{}", read.body);
+    assert_eq!(s.get(&format!("{list}?status=missing&q=REG")).await.body["samples"][0]["field"], "region");
+    assert_eq!(s.get(&format!("{list}?status=stale")).await.body["samples"], json!([]));
+    assert_eq!(s.get(&format!("{list}?status=gone")).await.status, StatusCode::BAD_REQUEST);
+
+    // The org's samples: what a table feeds.
+    let org = s.get("/samples?table=ORDERS&datasource=dw").await;
+    assert_eq!(org.status, StatusCode::OK, "{}", org.body);
+    let one = &org.body["samples"][0];
+    assert_eq!(
+        (&one["sample"], &one["project"], &one["tables"]),
+        (&made.body["samples"][0]["sample"], &json!(SHOP), &json!(["orders"])),
+        "{one}"
+    );
+    assert_eq!(one["fields"], json!([{ "project": SHOP, "branch": "main", "field": "status" }]), "{one}");
+    assert!(one["bytes"].as_u64().unwrap() > 0 && one["invalidated"] == false, "{one}");
+    assert_eq!(s.get("/samples?table=customers").await.body["samples"], json!([]));
+    assert_eq!(s.get(&format!("/samples?project={SHOP}")).await.body["samples"].as_array().unwrap().len(), 1);
+    assert_eq!(s.get("/samples?project=other").await.body["samples"], json!([]));
+    // Another org sees none of it.
+    assert_eq!(s.post("/orgs", json!({ "org": "acme" })).await.status, StatusCode::CREATED);
+    assert_eq!(s.get("/orgs/acme/samples").await.body["samples"], json!([]));
+}
+
+/// The list of a branch's samples is answered from what is known
+/// already: for a model of two thousand sampled dimensions the second
+/// call plans nothing and looks nothing up. The time is printed; the
+/// bound here is loose because a test build is not what a server runs.
+#[tokio::test]
+async fn the_samples_of_a_wide_branch_are_listed_from_memory() {
+    let s = server();
+    let file = orders("wide");
+    let mut fields = String::new();
+    for i in 0..2000 {
+        fields.push_str(&format!(
+            "  - type: dimension\n    name: Status {i}\n    data_type: string\n    enable_sampling: true\n    expression:\n      sql: status || '{i}'\n"
+        ));
+    }
+    let archive = archive_of(&[
+        ("project.yml".into(), "name: Wide\nuid: wide\nproduction_branch: main\n".into()),
+        ("datasources.yml".into(), format!("dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  file: {}\n", file.display())),
+        ("models/tbl.orders.yml".into(), format!("name: Orders\nphysical_name: orders\ndatasource: dw\ncost: 10\nfields:\n{fields}")),
+    ]);
+    assert_eq!(s.deploy("wide", "main", archive).await.status, StatusCode::OK);
+    let first = std::time::Instant::now();
+    let a = s.get("/projects/wide/branches/main/samples").await;
+    let first = first.elapsed();
+    assert_eq!((a.status, a.body["total"].as_u64()), (StatusCode::OK, Some(2000)), "{}", a.error());
+    // The server's part alone: the answer's bytes, not their parsing.
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..9 {
+        let request = Request::builder().uri("/projects/wide/branches/main/samples").body(Body::empty()).unwrap();
+        let at = std::time::Instant::now();
+        let response = s.router.clone().oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 16 << 20).await.unwrap();
+        best = best.min(at.elapsed());
+        assert!(bytes.len() > 2000 * 100);
+    }
+    println!("samples of 2,000 dimensions: first {first:?}, then {best:?}");
+    assert!(best < std::time::Duration::from_millis(250), "listing 2,000 samples took {best:?}");
+
+    // And a read of one of them, through the router, once it is in
+    // memory: the whole of what a dropdown's request costs here.
+    let made = s.post("/projects/wide/branches/main/sample", json!({ "fields": ["Status 7"], "wait": 20 })).await;
+    assert_eq!(made.body["status"], "succeeded", "{}", made.body);
+    let mut times = Vec::new();
+    for _ in 0..201 {
+        let at = std::time::Instant::now();
+        let page = s.get("/projects/wide/branches/main/values/status-7").await;
+        times.push(at.elapsed());
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    }
+    times.sort();
+    println!("a first page through the router: {:?}", times[times.len() / 2]);
+}

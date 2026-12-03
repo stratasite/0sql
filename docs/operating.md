@@ -549,6 +549,8 @@ same thing. The ones an operator sets:
 | `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | the row limit a run is given when its request has none; unset, which is no limit |
 | `ZSQL_SAMPLE_SQL` | `off` refuses to run a model's own `sample_sql`: a field that has one is not sampled, and says so; on by default. Samples, `docs/sampling.md` |
+| `ZSQL_SAMPLE_MEMORY` | the most memory the values of samples may take: a share of what is free when the server starts (`10%`, the default) or a size (`512m`, `2g`). Past it, the sample read longest ago is let go and read from disk when next asked for |
+| `ZSQL_SAMPLE_IDLE` | how long a sample nothing reads stays in memory: seconds, or `30m`, `1h`; an hour |
 | `ZSQL_DATASETS` | `off` turns datasets (data prep, `docs/ingestion.md`) off; on by default |
 | `ZSQL_DATASET_MAX_ROWS`, `ZSQL_DATASET_MAX_BYTES` | the most rows and bytes a snapshot or a dataset's output holds, bytes counted as the zstd Parquet file kept; a million and 256 MB |
 | `ZSQL_PREP_MEMORY`, `ZSQL_PREP_THREADS` | the memory limit and threads of each data prep engine; `1GB` and 2 |
@@ -713,3 +715,13 @@ fill memory, and a process killed for memory restarts into
 the same reload. Size the machine for the branches it serves, or set
 `MemoryMax` and watch the journal. Lazy loading with an LRU is the open
 design here.
+
+The values of sampled dimensions are the other thing held, and they are
+capped: `ZSQL_SAMPLE_MEMORY`, a tenth of the memory free at start unless
+it says otherwise. A sample is about twice the text of its values, 60 KB
+for a thousand of them. Past the cap the one read longest ago is let
+go, and comes back from its result on disk at the next read, in a
+millisecond or two. `GET /status` says under `samples` how many are in
+memory, their bytes against the cap, and how often one was let go
+(`evictions`) or read back (`cold_loads`): evictions that keep climbing
+on a busy server mean the cap is too small for what its dropdowns read.

@@ -43,7 +43,7 @@ use crate::admission::Class;
 use crate::error::{ApiError, Org};
 use crate::guard::{busy, Held};
 use crate::names::check_uid;
-use crate::reads::{explain_of, explore_of, fields_of, projects_of, sql_of, tables_of, values_of, FieldsQuery};
+use crate::reads::{explain_of, explore_of, fields_of, projects_of, sql_of, tables_of, FieldsQuery};
 use crate::{App, Shared};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -429,6 +429,11 @@ struct FieldsArgs {
     hidden: bool,
 }
 
+/// Values on a page of the `values` tool when it does not say, and the
+/// most it may ask: less than the route's, since a tool's answer is
+/// read by a model.
+const VALUES_PAGE: (usize, usize) = (50, 1000);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ValuesArgs {
@@ -629,8 +634,11 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
         }
         "values" => {
             let a: ValuesArgs = args(arguments)?;
-            branch_for(app, org, &a.project, a.branch)
-                .and_then(|b| values_of(app, org, &a.project, &b, &a.dimension, a.q.as_deref().unwrap_or("")))
+            let read = crate::samples::Read::page(a.q.as_deref().unwrap_or(""), None, None, VALUES_PAGE);
+            match (branch_for(app, org, &a.project, a.branch), read) {
+                (Ok(b), Ok(read)) => crate::samples::values_for_tool(app, (org, &a.project, &b), &a.dimension, &read).await,
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
         }
         "explore" => {
             let a: QueryArgs = args(arguments)?;

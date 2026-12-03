@@ -34,7 +34,7 @@ mod runs;
 mod store;
 
 pub use engine::{cache_key, sha256, CacheStatus, Connector, Engine, Limit, Outcome, RunRequest, DEFAULT_CAP, DEFAULT_TTL, NEVER_EXPIRES};
-pub use engine::{hostname, parse_rfc3339};
+pub use engine::{hostname, parse_rfc3339, rfc3339};
 pub use error::{Error, Result};
 pub use jobs::{now_ms, Group, JobFilter, JobRow, Jobs, NewPrep, PrepRow, SampleEntry, SampleRow, SecretKey, MAX_ATTEMPTS};
 pub use lines::rows_file;

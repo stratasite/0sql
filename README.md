@@ -184,6 +184,15 @@ context and returns the statement, the datasource and the dialect.
 `explain` adds how it was planned, `explore` says what the query can
 still take on, and `fields`, `tables` and `values` read the catalog.
 
+**Sample.** A dimension the model marks `enable_sampling` has its
+values read from the warehouse by the server, and kept: the values and
+how many rows have each, most frequent first. `POST .../sample` names
+the dimensions to read; `GET .../values/{dim}` answers a page of them,
+searched with `q`, from memory. A sample is a result like any other, so
+it is found in `/jobs`, invalidated by table with the rest, and shared
+by every branch of a project that plans the same statement.
+`docs/sampling.md` is the whole design.
+
 **Run.** `POST .../run` plans the same request and runs it.
 
 1. The run is recorded before anything else, as `queued`.

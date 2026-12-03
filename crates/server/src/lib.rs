@@ -37,7 +37,9 @@
 //! GET  /projects/{uid}/branches/{branch}               summary and warnings
 //! GET  /projects/{uid}/branches/{branch}/fields        ?q=text&hidden=true
 //! GET  /projects/{uid}/branches/{branch}/tables        ?q=text
-//! GET  /projects/{uid}/branches/{branch}/values/{dim}  ?q=text
+//! GET  /projects/{uid}/branches/{branch}/values/{dim}  ?q=text&match=&limit=&offset=&sample_size=&expiry=: a page of a dimension's sampled values
+//! GET  /projects/{uid}/branches/{branch}/samples       ?status=&q=: each dimension the model marks, and how its sample stands
+//! GET  /samples                                        ?table=&datasource=&project=: the org's samples, and the fields each feeds
 //! GET  /projects/{uid}/branches/{branch}/datasources   ?q=text
 //! POST /projects/{uid}/branches/{branch}/datasources/{ds}/tables          {"connection": {...}}  ?q=&schema=&catalog=&limit=&offset=
 //! POST /projects/{uid}/branches/{branch}/datasources/{ds}/tables/{table}  {"connection": {...}}  ?schema=&catalog=
@@ -100,7 +102,7 @@ mod samples;
 pub use admission::AdmissionCounts;
 pub use mcp::Settings as McpSettings;
 pub use run::{run, run_blocking, serve, Config, RunLimits};
-pub use samples::SampleSettings;
+pub use samples::{memory_of as sample_memory, SampleSettings};
 pub use zsql_prep::Settings as PrepSettings;
 
 use crate::admission::Admission;

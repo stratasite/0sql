@@ -50,9 +50,10 @@ impl Catalog {
     }
 }
 
-/// The sampled values of a `values` answer, as text.
+/// The sampled values of a `values` answer, as text: each is a
+/// `[value, n]` row.
 pub fn values_of(answer: &Value) -> Vec<String> {
-    answer["values"].as_array().into_iter().flatten().filter_map(|x| x["v"].as_str().or_else(|| x.as_str()).map(str::to_string)).collect()
+    answer["values"].as_array().into_iter().flatten().filter_map(|x| x[0].as_str().map(str::to_string)).collect()
 }
 
 impl<S: crate::side::Side> Lookup for Rc<RefCell<S>> {
