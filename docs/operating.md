@@ -549,6 +549,9 @@ same thing. The ones an operator sets:
 | `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | the row limit a run is given when its request has none; unset, which is no limit |
 | `ZSQL_SAMPLE_SQL` | `off` refuses to run a model's own `sample_sql`: a field that has one is not sampled, and says so; on by default. Samples, `docs/sampling.md` |
+| `ZSQL_IDLE_WORK` | `off` stops the server sampling when nobody asked: stale samples are served until a request or a read refreshes them, and nothing is sampled ahead; on by default |
+| `ZSQL_IDLE_PRESAMPLING` | `off` stops only the sampling ahead: a dimension's first sample then comes from a request or its first read, and stale ones are still refreshed; on by default |
+| `ZSQL_IDLE_MAX` | the most statements idle work runs at once on one datasource; 4 |
 | `ZSQL_AUTOSAMPLE` | `off`: a read of a dimension that has no sample is told so (404 `NoSample`) and starts none; on by default. One datasource is turned off with `autosample: false` in its entry, one request with `?autosample=false` |
 | `ZSQL_SAMPLE_KEEP` | how long a sample nothing reads is kept: seconds, or `12h`, `30d`; 30 days. Past it the sample is one no longer, and its result goes as any other does |
 | `ZSQL_SAMPLE_MEMORY` | the most memory the values of samples may take: a share of what is free when the server starts (`10%`, the default) or a size (`512m`, `2g`). Past it, the sample read longest ago is let go and read from disk when next asked for |
@@ -727,3 +730,26 @@ millisecond or two. `GET /status` says under `samples` how many are in
 memory, their bytes against the cap, and how often one was let go
 (`evictions`) or read back (`cold_loads`): evictions that keep climbing
 on a busy server mean the cap is too small for what its dropdowns read.
+
+## Idle work
+
+With nobody asking, the server reads again the samples that have gone
+stale and, unless `ZSQL_IDLE_PRESAMPLING=off`, samples the dimensions a
+deploy marks that have never had a sample. It does this only on capacity
+nothing else is using: at most half of a datasource's idle seats, never
+its last one, at most `ZSQL_IDLE_MAX` statements at once, and nothing
+while a caller's statement is queued or has just had to wait. It starts
+at one statement a datasource and adds one each time a sample comes back
+as quickly as before; one that is slow, times out or is refused halves
+it, and at none the datasource is left alone for a minute, then longer.
+Its jobs are `sample` jobs at the lowest priority, listed by
+`GET /jobs?type=sample&origin=presample` and `&origin=refresh`.
+
+`GET /status` says under `idle`, for each datasource, how many
+statements it may run now (`window`), what the load allows (`limit`)
+and which rule set that (`limited_by`: `idle_share`, `max_window`,
+`queued`, `hold` or `busy_workers`), how many samples are `stale` and
+`missing`, and until when it is `resting_until`. What a first deploy of
+a large model costs the warehouse is one statement for each sampled
+dimension, once: a redeploy of the same model, or another branch of it,
+costs none. `docs/sampling.md` has every number it goes by.

@@ -45,6 +45,7 @@ fn server_over(data_dir: &std::path::Path) -> Shared {
         max_concurrent_queries: 40,
         prep: None,
         samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
+        idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
     })
 }
 

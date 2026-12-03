@@ -971,3 +971,29 @@ Choices the plan did not settle, each taken the conservative way.
 14. **A read does not wait on a seat it cannot have.** With every run
     seat taken, the read answers 503 with `Retry-After` as any refused
     request does, and starts nothing.
+15. **Whether a caller's job waited too long is read for the whole
+    server**, not for each datasource: one job of priority 0 or 1 that
+    waited past `wait_threshold` holds idle work on every datasource
+    for `hold`. Wider than planned, and on the cautious side.
+16. **Whether the server is busy is the statements running against
+    `ZSQL_CONCURRENT_RUNS`**, read from `jobs`, not the worker count.
+17. **A window is kept at 1 or more unless the datasource is resting.**
+    A busy moment sets what may start to the limit, down to none, but
+    does not shut the window: with room again one job starts, and the
+    window grows from there. Only an idle job that does badly takes it
+    to none, which is the rest.
+18. **"Most reads since sampled" is most reads**: the `samples` table
+    counts every read of a key, and the stale line is ordered by that
+    count, then by the latest read.
+19. **A run time under a second is not compared with the last.** A
+    statement that takes milliseconds is twice as slow by chance, and
+    would halve the window for nothing.
+20. **A sample that cannot be asked for at all**, as on a datasource
+    deployed without a credential, backs its key off like a failure
+    but does not shrink the window: the warehouse said nothing.
+21. **A model counts as deployed when this server loaded it**, so
+    after a restart every model is within `presample_lead` and its
+    missing samples go ahead of refreshes for an hour.
+22. **A sample dropped after `ZSQL_SAMPLE_KEEP` is not refreshed
+    either**: while its result still answers a run it is served, and
+    once that is gone a read brings it back.

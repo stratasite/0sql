@@ -91,6 +91,7 @@ mod deploy;
 mod error;
 mod exec;
 mod guard;
+mod idle;
 mod jobs;
 mod mcp;
 mod names;
@@ -100,6 +101,7 @@ mod run;
 mod samples;
 
 pub use admission::AdmissionCounts;
+pub use idle::IdleSettings;
 pub use mcp::Settings as McpSettings;
 pub use run::{run, run_blocking, serve, Config, RunLimits};
 pub use samples::{memory_of as sample_memory, SampleSettings};
@@ -156,6 +158,8 @@ pub(crate) struct App {
     prep: Option<Arc<zsql_prep::Prep>>,
     /// Dimension samples: how they are made and served.
     samples: samples::Samples,
+    /// The sampling nobody is waiting for.
+    idle: idle::Idle,
 }
 
 /// A deployment's key in the models map. None of the three names can

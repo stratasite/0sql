@@ -275,6 +275,7 @@ pub(crate) async fn status(State(app): State<Shared>) -> Result<Json<Value>, Api
             "jobs": runs.jobs().totals().map_err(internal)?,
             "requests_dropped": runs.requests_dropped(),
             "samples": app.samples.status(),
+            "idle": app.idle.status(),
         })))
     })
     .await

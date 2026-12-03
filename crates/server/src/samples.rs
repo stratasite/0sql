@@ -185,6 +185,9 @@ pub(crate) struct Ask<'a> {
     pub(crate) priority: u8,
     /// What the datasource is opened with, over what was deployed.
     pub(crate) sent: &'a Map<String, Value>,
+    /// The most the job may take, its time queued included, when that
+    /// is less than the datasource's own timeout.
+    pub(crate) within: Option<Duration>,
 }
 
 /// Hands one sample's statement to the runs: answered by the sample
@@ -217,7 +220,7 @@ pub(crate) fn submit(
             cache_key: Some(zsql_exec::run_cache_key(org, uid, &statement.sql)),
             cache_ttl: ttl,
             fresh: ask.fresh,
-            timeout: conn.timeout(),
+            timeout: ask.within.map_or(conn.timeout(), |within| conn.timeout().min(within)),
             max_concurrent: Some(crate::exec::cap_of(app, &conn)),
             priority: ask.priority,
             parent_id: None,
@@ -288,6 +291,7 @@ fn asked(app: &Shared, scope: (&str, &str, &str), req: &SampleRequest) -> Result
                     fresh: req.fresh,
                     priority: 0,
                     sent: &sent,
+                    within: None,
                 };
                 let (record, how, _) = submit(app, scope, &model, &statement, ask)?;
                 app.samples.expect(&app.runs, &key, &record);
@@ -447,6 +451,9 @@ pub(crate) struct Head {
     /// Set when its result may have changed underneath: looked up
     /// again before it is next served.
     verify: AtomicBool,
+    /// When a read was first answered from it stale, in milliseconds;
+    /// 0 until one is. Idle work refreshes these first.
+    pub(crate) flagged: AtomicI64,
 }
 
 /// Why the last sample job for a key failed, and how often in a row.
@@ -535,6 +542,7 @@ impl Samples {
             used: AtomicI64::new(now_ms()),
             reads: AtomicU64::new(0),
             verify: AtomicBool::new(false),
+            flagged: AtomicI64::new(0),
         })))
     }
 
@@ -671,7 +679,7 @@ impl Samples {
     /// have ended, and the samples been told, between its being handed
     /// over and this: it is looked at once more, so nothing is left
     /// waiting on a job that is over.
-    fn expect(&self, runs: &zsql_exec::Runs, key: &str, record: &Record) {
+    pub(crate) fn expect(&self, runs: &zsql_exec::Runs, key: &str, record: &Record) {
         if record.status.is_final() {
             return;
         }
@@ -919,7 +927,7 @@ pub(crate) fn target(
 }
 
 /// Why a sample is stale for a reader, when it is.
-fn stale_because(head: &Head, expiry: SampleExpiry, now_secs: i64) -> Option<&'static str> {
+pub(crate) fn stale_because(head: &Head, expiry: SampleExpiry, now_secs: i64) -> Option<&'static str> {
     if head.record.dirty {
         Some("invalidated")
     } else if expiry.expired(head.sampled_at, now_secs) {
@@ -1027,6 +1035,10 @@ fn page_of(target: &Target, head: &Head, body: Arc<Body>, read: &Read, now_secs:
     let first = !searching && read.offset == 0 && read.limit == PAGE;
     let end = read.offset.min(matched) + count;
     let stale = stale_because(head, target.expiry, now_secs);
+    if stale.is_some() {
+        // Somebody is looking at an old list: first in the idle line.
+        let _ = head.flagged.compare_exchange(0, now_ms(), Ordering::Relaxed, Ordering::Relaxed);
+    }
     let meta = Meta {
         field: &target.field_uid,
         name: &target.field_name,
@@ -1171,7 +1183,7 @@ pub(crate) async fn read(app: &Shared, (org, uid, branch): (&str, &str, &str), d
         blocking(move || {
             // A read has no body, so no credential of its own: the one
             // the datasource was deployed with.
-            let ask = Ask { origin: "read", expiry, stale_ok: true, fresh: false, priority: 0, sent: &Map::new() };
+            let ask = Ask { origin: "read", expiry, stale_ok: true, fresh: false, priority: 0, sent: &Map::new(), within: None };
             let (record, _, conn) = submit(&app, (&org, &uid, &branch), &model, &statement, ask)?;
             app.samples.expect(&app.runs, &key, &record);
             Ok((record, conn.wait().min(READ_WAIT_MAX)))

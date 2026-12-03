@@ -225,6 +225,8 @@ pub struct Config {
     pub datasets: Option<zsql_prep::Settings>,
     /// How dimensions are sampled.
     pub samples: crate::samples::SampleSettings,
+    /// Idle work: refreshing stale samples and sampling ahead.
+    pub idle: crate::idle::IdleSettings,
 }
 
 /// What bounds the statements a server runs.
@@ -285,6 +287,7 @@ impl Config {
             runs: RunLimits::default(),
             datasets: Some(zsql_prep::Settings::defaults(&data_dir)),
             samples: crate::samples::SampleSettings::default(),
+            idle: crate::idle::IdleSettings::default(),
             data_dir,
         }
     }
@@ -338,12 +341,14 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
         max_concurrent_queries: config.runs.max_concurrent_queries,
         prep,
         samples: crate::samples::Samples::new(config.samples.clone()),
+        idle: crate::idle::Idle::new(config.idle.clone()),
     });
     let (n, skipped) = reload(&app)?;
     // Jobs queued before a restart run once there is a model to open
     // their datasources from.
     app.runs.resolve_with(crate::exec::resolver(&app))?;
     crate::samples::start(&app);
+    crate::idle::start(&app);
     crate::datasets::start_worker(&app);
     tracing::info!("{n} deployment(s) loaded from {}", app.data_dir.display());
     if !skipped.is_empty() {

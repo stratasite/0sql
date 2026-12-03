@@ -408,6 +408,7 @@ async fn datasets_can_be_turned_off() {
         max_concurrent_queries: 40,
         prep: None,
         samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
+        idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let a = s.call(Method::GET, &format!("/projects/{CS}/datasets")).await;
@@ -437,6 +438,7 @@ async fn a_pull_past_the_row_cap_is_refused() {
         max_concurrent_queries: 40,
         prep: Some(Arc::new(zsql_prep::Prep::open(&data_dir, settings, runs.jobs().clone()).unwrap())),
         samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
+        idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
     });
     crate::datasets::start_worker(&app);
     let s = Server { router: router(app.clone()), app, data_dir };

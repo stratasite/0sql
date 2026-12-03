@@ -150,6 +150,22 @@ impl ServeArgs {
         if let Some(v) = var("ZSQL_SAMPLE_IDLE") {
             cfg.samples.idle = span(&v, "ZSQL_SAMPLE_IDLE")?;
         }
+        // Idle work: on unless turned off, pre-sampling with it.
+        for (name, on) in [("ZSQL_IDLE_WORK", &mut cfg.idle.on), ("ZSQL_IDLE_PRESAMPLING", &mut cfg.idle.presampling)] {
+            match var(name).as_deref().map(str::trim) {
+                Some("off" | "0" | "false" | "no") => *on = false,
+                Some("on" | "1" | "true" | "yes") | None => {}
+                Some(other) => bail!("{name} is on or off; it is {other}"),
+            }
+        }
+        if let Some(v) = var("ZSQL_IDLE_MAX") {
+            cfg.idle.max_window = v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| anyhow::anyhow!("ZSQL_IDLE_MAX is a number, 1 or more; it is {v}"))?;
+        }
         // Data prep: on unless turned off, and bounded.
         match var("ZSQL_DATASETS").as_deref().map(str::trim) {
             Some("off" | "0" | "false" | "no") => cfg.datasets = None,

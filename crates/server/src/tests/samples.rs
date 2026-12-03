@@ -728,3 +728,150 @@ async fn a_sample_nothing_reads_is_dropped() {
     s.app.samples.tend(&s.app.runs);
     assert_eq!(s.get("/samples").await.body["samples"], json!([]), "its mark is gone");
 }
+
+/// Waits for a job to end.
+async fn ended(s: &Server, job: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let row = s.get(&format!("/jobs/{job}")).await;
+        if ["succeeded", "failed", "cancelled"].contains(&row.body["status"].as_str().unwrap_or("")) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "the job never ended: {}", row.body);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// One tick of idle work, and the jobs it started once they have ended.
+async fn tick(s: &Server) -> Vec<String> {
+    let app = s.app.clone();
+    let started = tokio::task::spawn_blocking(move || app.idle.tick(&app)).await.unwrap();
+    for job in &started {
+        ended(s, job).await;
+    }
+    started
+}
+
+/// With nobody asking, the dimensions a deploy marks are sampled one
+/// at a time at first, more at once as the warehouse keeps up; then
+/// there is nothing left to do. A stale sample is read again, and what
+/// nobody reads is not brought back.
+#[tokio::test]
+async fn idle_work_samples_ahead_and_refreshes_what_is_stale() {
+    let s = server();
+    let file = orders("idle");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+
+    let first = tick(&s).await;
+    assert_eq!(first.len(), 1, "the window starts at one");
+    let second = tick(&s).await;
+    assert_eq!(second.len(), 1, "the other dimension");
+    assert_eq!(tick(&s).await, Vec::<String>::new(), "every marked dimension has its sample");
+    let jobs = s.get("/jobs?type=sample&origin=presample").await;
+    let listed = jobs.body["jobs"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{}", jobs.body);
+    let detail = s.get(&format!("/jobs/{}", first[0])).await;
+    assert_eq!((&detail.body["origin"], &detail.body["status"]), (&json!("presample"), &json!("succeeded")), "{}", detail.body);
+    // A read finds them there, and starts nothing.
+    let read = s.get(&format!("/projects/{SHOP}/branches/main/values/Status?autosample=false")).await;
+    assert_eq!((read.status, names(&read).len()), (StatusCode::OK, 5), "{}", read.body);
+
+    // The same model as another branch costs nothing: the samples are
+    // the project's.
+    assert_eq!(s.deploy(SHOP, "dev", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    assert_eq!(tick(&s).await, Vec::<String>::new());
+
+    // Invalidated, both are stale: read again, two at once now that the
+    // window has grown, the one being read first.
+    assert_eq!(s.post("/cache/invalidate", json!({ "datasource": "dw", "tables": ["orders"] })).await.status, StatusCode::OK);
+    let region = s.get(&format!("/projects/{SHOP}/branches/main/values/Region")).await;
+    assert_eq!(region.body["status"], "stale", "{}", region.body);
+    let refreshed = tick(&s).await;
+    assert_eq!(refreshed.len(), 2, "{:?}", s.get("/status").await.body["idle"]);
+    let detail = s.get(&format!("/jobs/{}", refreshed[0])).await;
+    assert_eq!(detail.body["origin"], "refresh", "{}", detail.body);
+    let which = s.get(&format!("/results/{}", refreshed[0])).await;
+    assert!(which.body["sql"].as_str().unwrap().contains("region"), "the flagged one went first: {}", which.body["sql"]);
+    assert_eq!(s.get(&format!("/projects/{SHOP}/branches/main/values/Region")).await.body["status"], "fresh");
+    assert_eq!(tick(&s).await, Vec::<String>::new());
+
+    let status = s.get("/status").await;
+    let idle = &status.body["idle"];
+    assert_eq!((&idle["on"], &idle["presampling"], &idle["started"]), (&json!(true), &json!(true), &json!(4)), "{idle}");
+    let dw = &idle["datasources"][0];
+    assert_eq!(
+        (&dw["datasource"], &dw["project"], &dw["stale"], &dw["missing"], &dw["resting_until"]),
+        (&json!("dw"), &json!(SHOP), &json!(0), &json!(0), &Value::Null),
+        "{dw}"
+    );
+    assert_eq!((&dw["limit"], &dw["limited_by"]), (&json!(4), &json!("max_window")), "{dw}");
+    assert!(dw["window"].as_u64().unwrap() >= 3, "{dw}");
+}
+
+/// Pre-sampling can be turned off and refreshes go on; the whole task
+/// can be turned off; and a sample dropped for want of readers is not
+/// sampled again until somebody reads.
+#[tokio::test]
+async fn idle_work_does_only_what_it_is_told_to() {
+    let file = orders("idle-off");
+    let quiet = |presampling: bool, on: bool| {
+        let data_dir = std::env::temp_dir().join(format!("zsqld-tests-{}-{}", std::process::id(), nanos()));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let idle = crate::idle::IdleSettings { presampling, on, wait_threshold: std::time::Duration::from_secs(30), ..Default::default() };
+        let samples = crate::samples::SampleSettings { keep: std::time::Duration::ZERO, ..Default::default() };
+        let app = app_idle(&data_dir, &crate::RunLimits::default(), samples, idle);
+        Server { router: router(app.clone()), app, data_dir }
+    };
+    let s = quiet(false, true);
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    assert_eq!(tick(&s).await, Vec::<String>::new(), "nothing is sampled ahead");
+    assert_eq!(s.get("/status").await.body["idle"]["datasources"][0]["missing"], 0, "and nothing counted as waiting to be");
+    sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+    assert_eq!(s.post("/cache/invalidate", json!({ "datasource": "dw", "tables": ["orders"] })).await.status, StatusCode::OK);
+    assert_eq!(tick(&s).await.len(), 1, "a stale sample is still refreshed");
+
+    let off = quiet(true, false);
+    assert_eq!(off.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    assert_eq!(tick(&off).await, Vec::<String>::new());
+    assert_eq!(off.get("/status").await.body["idle"]["on"], false);
+
+    // Sampled, never read, dropped: not sampled ahead again.
+    let s = quiet(true, true);
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "  cache_ttl: 0\n")).await.status, StatusCode::OK);
+    assert_eq!(tick(&s).await.len(), 1);
+    assert_eq!(tick(&s).await.len(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    s.app.samples.tend(&s.app.runs);
+    assert_eq!(s.get("/samples").await.body["samples"], json!([]), "both dropped");
+    assert_eq!(tick(&s).await, Vec::<String>::new(), "and not brought back by idle work");
+    // A read brings one back.
+    assert_eq!(s.get(&format!("/projects/{SHOP}/branches/main/values/Status")).await.status, StatusCode::OK);
+}
+
+/// Idle work stays out of the way: with a caller's statement waiting
+/// on the datasource nothing starts, and a key whose job failed is left
+/// alone for a while.
+#[tokio::test]
+async fn idle_work_stays_out_of_the_way() {
+    let s = server();
+    let file = orders("idle-busy");
+    // One statement at a time on this datasource: never the last seat.
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "  max_concurrent_queries: 1\n")).await.status, StatusCode::OK);
+    assert_eq!(tick(&s).await, Vec::<String>::new());
+    let dw = s.get("/status").await.body["idle"]["datasources"][0].clone();
+    assert_eq!((&dw["limit"], &dw["limited_by"], &dw["missing"]), (&json!(0), &json!("idle_share"), &json!(2)), "{dw}");
+
+    // A sample that cannot be read: tried once, and the warehouse
+    // having refused it, the datasource rests before anything else is.
+    let broken = "    sample_sql: SELECT nothing FROM no_such_table\n";
+    let s = server();
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, broken, "")).await.status, StatusCode::OK);
+    let mut started = tick(&s).await;
+    started.extend(tick(&s).await);
+    started.extend(tick(&s).await);
+    assert_eq!(started.len(), 1, "Status once, which fails: {started:?}");
+    let idle = s.get("/status").await.body["idle"].clone();
+    assert_eq!(idle["backing_off"], 1, "{idle}");
+    assert!(idle["datasources"][0]["resting_until"].is_string(), "{idle}");
+    assert_eq!(s.get("/jobs?type=sample&status=failed").await.body["jobs"].as_array().unwrap().len(), 1);
+}
