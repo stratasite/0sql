@@ -548,6 +548,7 @@ same thing. The ones an operator sets:
 | `ZSQL_JOB_RETENTION` | how long a job is kept once it has ended, unless its result still answers: seconds, or `30m`, `12h`, `30d`; 30 days |
 | `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | the row limit a run is given when its request has none; unset, which is no limit |
+| `ZSQL_SAMPLE_SQL` | `off` refuses to run a model's own `sample_sql`: a field that has one is not sampled, and says so; on by default. Samples, `docs/sampling.md` |
 | `ZSQL_DATASETS` | `off` turns datasets (data prep, `docs/ingestion.md`) off; on by default |
 | `ZSQL_DATASET_MAX_ROWS`, `ZSQL_DATASET_MAX_BYTES` | the most rows and bytes a snapshot or a dataset's output holds, bytes counted as the zstd Parquet file kept; a million and 256 MB |
 | `ZSQL_PREP_MEMORY`, `ZSQL_PREP_THREADS` | the memory limit and threads of each data prep engine; `1GB` and 2 |

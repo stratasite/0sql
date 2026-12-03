@@ -911,3 +911,29 @@ change is wrong; nothing goes on `KNOWN_DIFFERENCES` without asking.
 3. The `sample` mark: a result a sample has used outlives its
    `cache_ttl`.
 4. Three environment settings; the rest stay constants.
+
+## Decided while building
+
+Choices the plan did not settle, each taken the conservative way.
+
+1. **A `POST .../sample` is never answered by an invalidated sample.**
+   An invalidated sample is served to readers, stale, but a request
+   that asks for a sample reads again.
+2. **One field that cannot be planned does not fail the request.** It
+   comes back as a `refused` entry with the planner's reason, as a
+   field without `enable_sampling` does. Only when every field is
+   refused is the answer a 400 `NotSampled`.
+3. **`wait` defaults to 0 and is at most 60 seconds** on
+   `POST .../sample`: the request answers at once with the jobs unless
+   it asks to wait.
+4. **A request's `connection` applies to one datasource.** When the
+   fields named are on several, the request is refused unless it names
+   each under `connections`.
+5. **`sample_sql` is sent as the model compiles it**, which is as
+   written but for the white space at its two ends: every text key of a
+   model is trimmed when it is read.
+6. **A sample job's `cache_ttl` is its datasource's**, so `/run`
+   judges the result as it would any other; the `sample` mark is what
+   keeps it past that for readers of the sample.
+7. **`GET /jobs/{id}` does not take a `g-` id**, as it does not for a
+   run's group; `/results/g-...` and `/jobs/g-.../cancel` do.

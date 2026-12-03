@@ -130,6 +130,12 @@ impl ServeArgs {
         if let Some(v) = var("ZSQL_CACHE_SWEEP_SECS") {
             cfg.runs.cache_sweep = Duration::from_secs(number(&v, "ZSQL_CACHE_SWEEP_SECS")?.max(1) as u64);
         }
+        // A modeller's sample_sql is run unless turned off.
+        match var("ZSQL_SAMPLE_SQL").as_deref().map(str::trim) {
+            Some("off" | "0" | "false" | "no") => cfg.samples.own_sql = false,
+            Some("on" | "1" | "true" | "yes") | None => {}
+            Some(other) => bail!("ZSQL_SAMPLE_SQL is on or off; it is {other}"),
+        }
         // Data prep: on unless turned off, and bounded.
         match var("ZSQL_DATASETS").as_deref().map(str::trim) {
             Some("off" | "0" | "false" | "no") => cfg.datasets = None,

@@ -232,7 +232,7 @@ pub(crate) fn plan_spec(
 /// which sets the statement's timeout to what is left of the job's
 /// deadline when it is called. What a request does once, and what a
 /// restart does again for a job queued before it.
-fn opened(
+pub(crate) fn opened(
     app: &Shared,
     (org, uid, branch): (&str, &str, &str),
     kind: Kind,
@@ -245,6 +245,12 @@ fn opened(
         // credential it is run with: nothing here checks it.
         Kind::Semantic => {
             conn.access = zsql_datasource::Access::Unchecked;
+            (Some(pool_key(org, uid, &conn, &secrets)), None)
+        }
+        // A sample only reads, and its statement may be one a modeller
+        // wrote: the connection is opened to read and nothing more.
+        Kind::Sample => {
+            conn.access = zsql_datasource::Access::ReadOnly;
             (Some(pool_key(org, uid, &conn, &secrets)), None)
         }
         // DuckDB cannot be open for reading and for writing at once in
@@ -284,7 +290,7 @@ pub(crate) fn resolver(app: &Shared) -> zsql_exec::Resolver {
 
 /// The connection a request sent, to keep sealed with its job: `None`
 /// when it sent none and the deployed one is what opens it.
-fn kept(sent: &Map<String, Value>) -> Option<Vec<u8>> {
+pub(crate) fn kept(sent: &Map<String, Value>) -> Option<Vec<u8>> {
     (!sent.is_empty()).then(|| serde_json::to_vec(sent).unwrap_or_default())
 }
 
@@ -384,6 +390,7 @@ fn submit_statement(
             pool_key: opened.pool_key,
             close_first: opened.close_first,
             open: opened.open,
+            sample: None,
         })
         .map_err(internal)?;
     // A stored result answers the statement; how its columns are shown
@@ -592,7 +599,7 @@ pub(crate) async fn cancel_group(app: &Shared, org: &str, id: &str) -> Result<Va
 
 /// How many of a datasource's statements run at once: its own
 /// `max_concurrent_queries`, or the server's default.
-fn cap_of(app: &Shared, conn: &zsql_datasource::Connection) -> u32 {
+pub(crate) fn cap_of(app: &Shared, conn: &zsql_datasource::Connection) -> u32 {
     conn.max_concurrent_queries.filter(|n| *n > 0).map_or(app.max_concurrent_queries, |n| n.min(u32::MAX as i64) as u32)
 }
 
@@ -670,6 +677,7 @@ fn submit_sql(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlExecRequ
             pool_key: opened.pool_key,
             close_first: opened.close_first,
             open: opened.open,
+            sample: None,
         })
         .map_err(internal)?;
     Ok((record, wait))

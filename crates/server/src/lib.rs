@@ -46,6 +46,7 @@
 //! GET  /projects                                       every deployed branch, ?q=text
 //! POST /projects/{uid}/branches/{branch}/run           {"spec": {...}} or {"expr": "..."}: planned, run, and the rows
 //! POST /projects/{uid}/branches/{branch}/sql-exec      {"datasource": "...", "sql": "..."}: one statement, run as written
+//! POST /projects/{uid}/branches/{branch}/sample        {"fields": [...]}: sample dimensions' values, or find the samples there are
 //! GET  /results/{id}                                   a run: its record and a page of rows
 //! GET  /jobs, /jobs/summary, /jobs/{id}                every job of the org: a page, counts, one (see jobs.rs)
 //! POST /jobs/{id}/cancel                               cancel a job for everyone waiting on it: 202
@@ -76,6 +77,7 @@
 //!   the connection the request sends
 //! - `error`: the one error the API answers with
 //! - `mcp`: the same reads as MCP tools
+//! - `samples`: dimension samples, kept in the result cache
 //! - `datasets`: the routes of data prep, which is `zsql-prep`'s
 //! - `run`: configuration, the router and the server's life
 
@@ -93,10 +95,12 @@ mod names;
 mod probe;
 mod reads;
 mod run;
+mod samples;
 
 pub use admission::AdmissionCounts;
 pub use mcp::Settings as McpSettings;
 pub use run::{run, run_blocking, serve, Config, RunLimits};
+pub use samples::SampleSettings;
 pub use zsql_prep::Settings as PrepSettings;
 
 use crate::admission::Admission;
@@ -148,6 +152,8 @@ pub(crate) struct App {
     max_concurrent_queries: u32,
     /// Data prep, unless it is turned off.
     prep: Option<Arc<zsql_prep::Prep>>,
+    /// Dimension samples: how they are made and served.
+    samples: samples::Samples,
 }
 
 /// A deployment's key in the models map. None of the three names can

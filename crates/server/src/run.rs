@@ -168,6 +168,7 @@ fn of_an_org(upload_limit: usize) -> Router<Shared> {
         .route("/projects/{uid}/branches/{branch}/datasources/{datasource}/tables/{table}", post(probe::table))
         .route("/projects/{uid}/branches/{branch}/run", post(exec::run))
         .route("/projects/{uid}/branches/{branch}/sql-exec", post(exec::sql_exec))
+        .route("/projects/{uid}/branches/{branch}/sample", post(crate::samples::sample))
         .route("/projects/{uid}/branches/{branch}/blend", post(datasets::blend))
         .route("/results/{id}", get(exec::result))
         .route("/jobs", get(jobs::list))
@@ -220,6 +221,8 @@ pub struct Config {
     pub runs: RunLimits,
     /// What data prep is allowed; `None` turns datasets off.
     pub datasets: Option<zsql_prep::Settings>,
+    /// How dimensions are sampled.
+    pub samples: crate::samples::SampleSettings,
 }
 
 /// What bounds the statements a server runs.
@@ -279,6 +282,7 @@ impl Config {
             mcp: mcp::Settings::builtin(),
             runs: RunLimits::default(),
             datasets: Some(zsql_prep::Settings::defaults(&data_dir)),
+            samples: crate::samples::SampleSettings::default(),
             data_dir,
         }
     }
@@ -331,6 +335,7 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
         default_sql_limit: config.runs.default_sql_limit,
         max_concurrent_queries: config.runs.max_concurrent_queries,
         prep,
+        samples: crate::samples::Samples::new(config.samples.clone()),
     });
     let (n, skipped) = reload(&app)?;
     // Jobs queued before a restart run once there is a model to open

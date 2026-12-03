@@ -29,6 +29,8 @@ fn record(id: &str, key: Option<&str>, status: Status, hostname: &str, at: &str)
         row_count: None,
         cache_key: key.map(str::to_string),
         dirty: false,
+        sample: false,
+        origin: None,
         tables: vec!["sales.orders".into(), "sales.items".into()],
         org_uid: DEFAULT_ORG.into(),
         project_uid: "shop".into(),

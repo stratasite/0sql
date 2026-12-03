@@ -258,6 +258,7 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
     let kind = match need(1)?.as_str() {
         "semantic" => Kind::Semantic,
         "sql" => Kind::Sql,
+        "sample" => Kind::Sample,
         other => return Err(Error::Registry(format!("{TABLE}.type is {other:?}"))),
     };
     let status = match need(2)?.as_str() {
@@ -279,6 +280,8 @@ fn record(row: &tokio_postgres::Row) -> Result<Record> {
         row_count: count(4),
         cache_key: text(5),
         dirty: row.get::<_, Option<bool>>(6).unwrap_or(false),
+        sample: false,
+        origin: None,
         tables: row.get::<_, Option<Vec<String>>>(7).unwrap_or_default(),
         org_uid: need(8)?,
         project_uid: need(9)?,

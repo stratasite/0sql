@@ -61,6 +61,7 @@ fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
         default_sql_limit: None,
         max_concurrent_queries: limits.max_concurrent_queries,
         prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir), runs.jobs().clone()).unwrap())),
+        samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
     });
     // As a server does once its models are loaded.
     reload(&app).unwrap();
@@ -78,6 +79,7 @@ pub(super) fn test_prep_settings(data_dir: &std::path::Path) -> zsql_prep::Setti
 
 mod archive;
 mod datasets;
+mod samples;
 
 /// A status and a JSON body (null when the body is not JSON).
 #[derive(Debug)]
@@ -1579,6 +1581,7 @@ async fn a_default_limit_and_a_datasource_that_keeps_nothing() {
         default_sql_limit: Some(2),
         max_concurrent_queries: 40,
         prep: None,
+        samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("limits");
@@ -1703,6 +1706,7 @@ async fn the_tools_that_run_are_offered_only_when_named() {
         default_sql_limit: None,
         max_concurrent_queries: 40,
         prep: None,
+        samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("tools");
