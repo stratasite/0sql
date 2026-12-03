@@ -636,7 +636,10 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
             let a: ValuesArgs = args(arguments)?;
             let read = crate::samples::Read::page(a.q.as_deref().unwrap_or(""), None, None, VALUES_PAGE);
             match (branch_for(app, org, &a.project, a.branch), read) {
-                (Ok(b), Ok(read)) => crate::samples::values_for_tool(app, (org, &a.project, &b), &a.dimension, &read).await,
+                (Ok(b), Ok(read)) => match crate::samples::values_for_tool(app, (org, &a.project, &b), &a.dimension, &read).await {
+                    Ok(answer) => answer,
+                    Err(secs) => return Err(Fail::Http(busy(secs, Class::Run))),
+                },
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }

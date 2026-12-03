@@ -37,7 +37,7 @@
 //! GET  /projects/{uid}/branches/{branch}               summary and warnings
 //! GET  /projects/{uid}/branches/{branch}/fields        ?q=text&hidden=true
 //! GET  /projects/{uid}/branches/{branch}/tables        ?q=text
-//! GET  /projects/{uid}/branches/{branch}/values/{dim}  ?q=text&match=&limit=&offset=&sample_size=&expiry=: a page of a dimension's sampled values
+//! GET  /projects/{uid}/branches/{branch}/values/{dim}  ?q=text&match=&limit=&offset=&sample_size=&expiry=&wait=&autosample=: a page of a dimension's sampled values; a dimension with no sample is sampled by the read, 202 when that is not done in time
 //! GET  /projects/{uid}/branches/{branch}/samples       ?status=&q=: each dimension the model marks, and how its sample stands
 //! GET  /samples                                        ?table=&datasource=&project=: the org's samples, and the fields each feeds
 //! GET  /projects/{uid}/branches/{branch}/datasources   ?q=text

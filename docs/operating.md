@@ -549,6 +549,8 @@ same thing. The ones an operator sets:
 | `ZSQL_SECRET_KEY` | 64 hex digits: the key a request's own credential is sealed with while its job waits (`openssl rand -hex 32`). Unset, a key file is made in the data directory |
 | `ZSQL_DEFAULT_SQL_LIMIT` | the row limit a run is given when its request has none; unset, which is no limit |
 | `ZSQL_SAMPLE_SQL` | `off` refuses to run a model's own `sample_sql`: a field that has one is not sampled, and says so; on by default. Samples, `docs/sampling.md` |
+| `ZSQL_AUTOSAMPLE` | `off`: a read of a dimension that has no sample is told so (404 `NoSample`) and starts none; on by default. One datasource is turned off with `autosample: false` in its entry, one request with `?autosample=false` |
+| `ZSQL_SAMPLE_KEEP` | how long a sample nothing reads is kept: seconds, or `12h`, `30d`; 30 days. Past it the sample is one no longer, and its result goes as any other does |
 | `ZSQL_SAMPLE_MEMORY` | the most memory the values of samples may take: a share of what is free when the server starts (`10%`, the default) or a size (`512m`, `2g`). Past it, the sample read longest ago is let go and read from disk when next asked for |
 | `ZSQL_SAMPLE_IDLE` | how long a sample nothing reads stays in memory: seconds, or `30m`, `1h`; an hour |
 | `ZSQL_DATASETS` | `off` turns datasets (data prep, `docs/ingestion.md`) off; on by default |

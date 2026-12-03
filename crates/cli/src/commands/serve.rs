@@ -136,6 +136,14 @@ impl ServeArgs {
             Some("on" | "1" | "true" | "yes") | None => {}
             Some(other) => bail!("ZSQL_SAMPLE_SQL is on or off; it is {other}"),
         }
+        match var("ZSQL_AUTOSAMPLE").as_deref().map(str::trim) {
+            Some("off" | "0" | "false" | "no") => cfg.samples.autosample = false,
+            Some("on" | "1" | "true" | "yes") | None => {}
+            Some(other) => bail!("ZSQL_AUTOSAMPLE is on or off; it is {other}"),
+        }
+        if let Some(v) = var("ZSQL_SAMPLE_KEEP") {
+            cfg.samples.keep = span(&v, "ZSQL_SAMPLE_KEEP")?;
+        }
         if let Some(v) = var("ZSQL_SAMPLE_MEMORY") {
             cfg.samples.memory = zsql_server::sample_memory(&v).map_err(|e| anyhow::anyhow!("ZSQL_SAMPLE_MEMORY: {e}"))?;
         }

@@ -294,6 +294,9 @@ const BODY_KEPT: usize = 4096;
 /// The id a request is logged under, returned in this header.
 pub(crate) const REQUEST_ID: &str = "zsql-request-id";
 
+/// The kind of a read of values in the request log.
+const VALUES: &str = "values";
+
 /// The requests the log keeps: what runs, plans, or asks for a run; by
 /// kind, with the org, project and branch the path names.
 fn kind_of(method: &axum::http::Method, path: &str) -> Option<(&'static str, String, Option<String>, Option<String>)> {
@@ -302,6 +305,11 @@ fn kind_of(method: &axum::http::Method, path: &str) -> Option<(&'static str, Str
         ["orgs", org, rest @ ..] => (org.to_string(), rest),
         rest => (crate::names::DEFAULT_ORG.to_string(), rest),
     };
+    // A read of values is logged only when it waited on a job, which
+    // the layer finds out from its answer.
+    if let (&axum::http::Method::GET, ["projects", p, "branches", b, "values", _]) = (method, rest) {
+        return Some((VALUES, org, Some(p.to_string()), Some(b.to_string())));
+    }
     if method != axum::http::Method::POST {
         return None;
     }
@@ -359,6 +367,11 @@ pub(crate) async fn logged(State(app): State<Shared>, req: axum::extract::Reques
     let mut response = next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes.clone()))).await;
     let status = response.status();
     let told = response.extensions().get::<Outcome>().cloned();
+    // A read answered from the sample there is leaves no row: a
+    // dropdown must not push everything else out of the log.
+    if kind == VALUES && told.is_none() {
+        return response;
+    }
     let (outcome, job) = match told {
         Some(o) => (o.outcome, o.job),
         None => (

@@ -958,3 +958,16 @@ Choices the plan did not settle, each taken the conservative way.
 10. **Reads are counted in memory and written to `samples` once a
     minute**, so `reads` and `last_read_at` in `GET /samples` can trail
     by that much, and a crash loses the last minute of them.
+11. **A read that waited on a job is logged whether it was answered or
+    not**: kind `values`, outcome `sampled` for the 200 and `sampling`
+    for the 202. A read answered from the sample there was is not
+    logged.
+12. **The first read to find a failure is told it at once**: the job a
+    read started and waited on that fails answers 409 `SampleFailed`
+    itself, and the back-off begins there. The back-off is in memory:
+    a restart forgets it, and the next read tries once more.
+13. **The MCP `values` tool waits as the route does** by default: the
+    datasource's `query_wait_time`, 20 seconds at most.
+14. **A read does not wait on a seat it cannot have.** With every run
+    seat taken, the read answers 503 with `Retry-After` as any refused
+    request does, and starts nothing.

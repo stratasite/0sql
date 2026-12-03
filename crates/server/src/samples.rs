@@ -34,11 +34,24 @@ pub struct SampleSettings {
     pub memory: u64,
     /// How long rows nothing reads stay in memory (`ZSQL_SAMPLE_IDLE`).
     pub idle: Duration,
+    /// Whether a read of a dimension that has no sample starts one
+    /// (`ZSQL_AUTOSAMPLE`).
+    pub autosample: bool,
+    /// How long a sample nothing reads is kept (`ZSQL_SAMPLE_KEEP`):
+    /// past it the sample loses its mark, and its result goes as any
+    /// other does.
+    pub keep: Duration,
 }
 
 impl Default for SampleSettings {
     fn default() -> Self {
-        SampleSettings { own_sql: true, memory: default_memory(), idle: Duration::from_secs(3600) }
+        SampleSettings {
+            own_sql: true,
+            memory: default_memory(),
+            idle: Duration::from_secs(3600),
+            autosample: true,
+            keep: Duration::from_secs(30 * 86_400),
+        }
     }
 }
 
@@ -442,6 +455,8 @@ pub(crate) struct Failure {
     /// The job that failed last.
     pub(crate) job: String,
     pub(crate) error: String,
+    /// When, in milliseconds since the epoch.
+    pub(crate) at: i64,
     pub(crate) count: u32,
 }
 
@@ -638,7 +653,7 @@ impl Samples {
                 if failures.get(key).is_none_or(|f| f.job != ended.id) {
                     let count = failures.get(key).map_or(0, |f| f.count) + 1;
                     let error = ended.error.as_deref().and_then(|e| e.lines().next()).unwrap_or("it failed").to_string();
-                    failures.insert(key.to_string(), Failure { job: ended.id.clone(), error, count });
+                    failures.insert(key.to_string(), Failure { job: ended.id.clone(), error, at: now_ms(), count });
                 }
             }
             _ => {}
@@ -676,6 +691,24 @@ impl Samples {
         crate::lock(&self.failures).get(key).cloned()
     }
 
+    /// The failure that keeps a read of `key` from starting a job now:
+    /// a minute after one, doubling with each in a row, to an hour.
+    pub(crate) fn held_back(&self, key: &str) -> Option<Failure> {
+        let failure = self.failure_of(key)?;
+        let doubled = 1u64 << failure.count.saturating_sub(1).min(16);
+        let window = BACK_OFF.as_millis() as u64 * doubled;
+        let window = window.min(BACK_OFF_MAX.as_millis() as u64) as i64;
+        (now_ms() - failure.at < window).then_some(failure)
+    }
+
+    /// Looks `key` up again, whatever is known of it.
+    pub(crate) fn refresh(&self, runs: &zsql_exec::Runs, key: &str) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(found) = self.look_up(runs, key) {
+            self.put(&mut crate::write(&self.heads), key, found);
+        }
+    }
+
     /// Writes down the reads since the last time, and lets go of rows
     /// nothing has read for a while.
     pub(crate) fn tend(&self, runs: &zsql_exec::Runs) {
@@ -706,6 +739,18 @@ impl Samples {
         }
         if let Err(e) = runs.jobs().note_reads(&reads) {
             tracing::warn!("the reads of samples could not be written down: {e}");
+        }
+        // A sample nothing has read for long enough is one no longer.
+        let keep = self.settings.keep.as_millis().min(i64::MAX as u128) as i64;
+        match runs.jobs().drop_unread(now.saturating_sub(keep)) {
+            Ok(dropped) => {
+                for key in dropped {
+                    if crate::read(&self.heads).contains_key(&key) {
+                        self.refresh(runs, &key);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("samples nothing reads could not be dropped: {e}"),
         }
     }
 
@@ -745,6 +790,14 @@ pub(crate) fn start(app: &Shared) {
     });
 }
 
+/// How long after a sample job fails a read starts no other, at first
+/// and at most.
+const BACK_OFF: Duration = Duration::from_secs(60);
+const BACK_OFF_MAX: Duration = Duration::from_secs(3600);
+
+/// The longest a read waits on the job it started.
+const READ_WAIT_MAX: Duration = Duration::from_secs(20);
+
 /// How often reads are written down and idle rows let go.
 const TEND_EVERY: Duration = Duration::from_secs(60);
 
@@ -770,6 +823,12 @@ pub(crate) struct ValuesQuery {
     sample_size: Option<i64>,
     #[serde(default)]
     expiry: Option<String>,
+    /// Seconds to wait on a job this read started or joined.
+    #[serde(default)]
+    wait: Option<f64>,
+    /// `false`: a dimension with no sample is not sampled by this read.
+    #[serde(default)]
+    autosample: Option<bool>,
 }
 
 /// What a read asks, checked.
@@ -781,6 +840,10 @@ pub(crate) struct Read {
     offset: usize,
     sample_size: Option<i64>,
     expiry: Option<SampleExpiry>,
+    /// How long to wait on a job; the datasource's wait when not said.
+    wait: Option<Duration>,
+    /// Whether this read may start a job.
+    autosample: bool,
 }
 
 impl Read {
@@ -792,7 +855,16 @@ impl Read {
         if limit == 0 || limit > most {
             return Err(invalid(format!("limit is between 1 and {most} values a page")));
         }
-        Ok(Read { q: q.to_string(), how: Match::Contains, limit, offset: offset.unwrap_or(0), sample_size: None, expiry: None })
+        Ok(Read {
+            q: q.to_string(),
+            how: Match::Contains,
+            limit,
+            offset: offset.unwrap_or(0),
+            sample_size: None,
+            expiry: None,
+            wait: None,
+            autosample: true,
+        })
     }
 
     fn of(query: &ValuesQuery) -> Result<Read, ApiError> {
@@ -807,6 +879,12 @@ impl Read {
         }
         read.sample_size = query.sample_size;
         read.expiry = query.expiry.as_deref().map(SampleExpiry::parse).transpose().map_err(|e| invalid(format!("expiry: {e}")))?;
+        read.wait = match query.wait {
+            None => None,
+            Some(secs) if secs.is_finite() && secs >= 0.0 => Some(Duration::from_secs_f64(secs).min(READ_WAIT_MAX)),
+            Some(secs) => return Err(invalid(format!("wait is seconds, zero or more; it is {secs}"))),
+        };
+        read.autosample = query.autosample.unwrap_or(true);
         Ok(read)
     }
 }
@@ -814,6 +892,7 @@ impl Read {
 /// A dimension resolved to its sample: the statement, the key its
 /// result is found by, and the expiry this reader judges it by.
 pub(crate) struct Target {
+    pub(crate) model: Arc<Model>,
     pub(crate) field_uid: String,
     pub(crate) field_name: String,
     pub(crate) statement: Arc<SampleStatement>,
@@ -836,7 +915,7 @@ pub(crate) fn target(
     let key = key_of(org, uid, &statement).to_string();
     let expiry = expiry.unwrap_or_else(|| model.sample_expiry_of(field, &statement.datasource_uid).0);
     let (field_uid, field_name) = (field.uid.clone(), field.name.clone());
-    Ok(Target { field_uid, field_name, statement, key, expiry })
+    Ok(Target { model, field_uid, field_name, statement, key, expiry })
 }
 
 /// Why a sample is stale for a reader, when it is.
@@ -1046,8 +1125,100 @@ pub(crate) async fn found(app: &Shared, (org, uid, branch): (&str, &str, &str), 
     .await
 }
 
+/// How a read of values ended.
+pub(crate) enum Answer {
+    /// The page, and the job this read waited on when it did.
+    Page(Box<Page>, Option<String>),
+    /// A job is reading the sample and was not done in time.
+    Sampling { target: Box<Target>, job: Box<Record> },
+    /// No seat among the runs: come back in this many seconds.
+    Busy(u64),
+}
+
+/// The last job for a key failed, and reads start no other for now.
+fn sample_failed(target: &Target, job: &str, error: &str) -> ApiError {
+    ApiError(StatusCode::CONFLICT, "SampleFailed", format!("{} could not be sampled (job {job}): {error}", target.field_name))
+}
+
+/// A read of a dimension's values: the page, from the sample there is;
+/// or, when there is none and reads may start one, from the sample a
+/// job reads while this waits.
+pub(crate) async fn read(app: &Shared, (org, uid, branch): (&str, &str, &str), dim: &str, read: &Read) -> Result<Answer, ApiError> {
+    let target = match found(app, (org, uid, branch), dim, read).await? {
+        Found::Page(page) => return Ok(Answer::Page(page, None)),
+        Found::Missing(target) => target,
+    };
+    let samples = &app.samples;
+    let allowed = samples.settings.autosample && read.autosample && target.model.autosample_of(&target.statement.datasource_uid);
+    if !allowed {
+        return Err(no_sample(&target, (org, uid, branch)));
+    }
+    if let Some(failure) = samples.held_back(&target.key) {
+        return Err(sample_failed(&target, &failure.job, &failure.error));
+    }
+    // From here the request waits on a warehouse: on a seat among the
+    // runs, and off the one it was admitted on, which is for plans.
+    let _seat = match app.admission.admit(crate::admission::Class::Run).await {
+        Ok(seat) => {
+            crate::guard::release_seat();
+            seat
+        }
+        Err(secs) => return Ok(Answer::Busy(secs)),
+    };
+    let (record, wait) = {
+        let (app, org, uid, branch) = (app.clone(), org.to_string(), uid.to_string(), branch.to_string());
+        let (model, statement, expiry, key) = (target.model.clone(), target.statement.clone(), target.expiry, target.key.clone());
+        blocking(move || {
+            // A read has no body, so no credential of its own: the one
+            // the datasource was deployed with.
+            let ask = Ask { origin: "read", expiry, stale_ok: true, fresh: false, priority: 0, sent: &Map::new() };
+            let (record, _, conn) = submit(&app, (&org, &uid, &branch), &model, &statement, ask)?;
+            app.samples.expect(&app.runs, &key, &record);
+            Ok((record, conn.wait().min(READ_WAIT_MAX)))
+        })
+        .await?
+    };
+    let record = settled(app, record, read.wait.unwrap_or(wait)).await?;
+    if record.status.is_final() {
+        // Said here as well as by the runs, which wake a waiter before
+        // they tell the samples: the page is read from what this found.
+        let (app, ended) = (app.clone(), record.clone());
+        blocking(move || {
+            app.samples.changed(&app.runs, Some(&ended));
+            Ok(())
+        })
+        .await?;
+    }
+    match record.status {
+        Status::Succeeded => match found(app, (org, uid, branch), dim, read).await? {
+            Found::Page(page) => Ok(Answer::Page(page, Some(record.id))),
+            Found::Missing(target) => Err(no_sample(&target, (org, uid, branch))),
+        },
+        status if status.is_final() => {
+            let error = record.error.as_deref().and_then(|e| e.lines().next()).unwrap_or("it did not finish");
+            Err(sample_failed(&target, &record.id, error))
+        }
+        _ => Ok(Answer::Sampling { target, job: Box::new(record) }),
+    }
+}
+
+/// What a read says while a job reads the sample: no values yet.
+fn sampling(target: &Target, job: &Record) -> Value {
+    json!({
+        "field": target.field_uid,
+        "name": target.field_name,
+        "sample": zsql_exec::sample_id(&target.key),
+        "status": "sampling",
+        "job": { "id": job.id, "status": job.status },
+        "datasource": target.statement.datasource_uid,
+        "sample_size": target.statement.sample_size,
+        "own_sql": target.statement.own_sql,
+    })
+}
+
 /// `GET /projects/{uid}/branches/{branch}/values/{dim}`: a page of a
-/// dimension's sampled values.
+/// dimension's sampled values. A dimension with no sample is sampled
+/// by the read, which waits for it: 202 when it was not done in time.
 pub(crate) async fn values(
     State(app): State<Shared>,
     Org(org): Org,
@@ -1055,21 +1226,44 @@ pub(crate) async fn values(
     Search(query): Search<ValuesQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read = Read::of(&query)?;
-    match found(&app, (&org, &uid, &branch), &dim, &read).await? {
-        Found::Page(page) => Ok(respond(&page, &headers)),
-        Found::Missing(target) => Err(no_sample(&target, (&org, &uid, &branch))),
+    let asked = Read::of(&query)?;
+    match read(&app, (&org, &uid, &branch), &dim, &asked).await? {
+        Answer::Page(page, waited_on) => {
+            let mut response = respond(&page, &headers);
+            // Only a read that waited on a job is in the request log.
+            if let Some(job) = waited_on {
+                response.extensions_mut().insert(crate::jobs::Outcome { outcome: "sampled", job: Some(job) });
+            }
+            Ok(response)
+        }
+        Answer::Busy(secs) => Ok(crate::guard::busy(secs, crate::admission::Class::Run)),
+        Answer::Sampling { target, job } => {
+            let mut response = (StatusCode::ACCEPTED, Json(sampling(&target, &job))).into_response();
+            response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+            response.extensions_mut().insert(crate::jobs::Outcome { outcome: "sampling", job: Some(job.id) });
+            Ok(response)
+        }
     }
 }
 
-/// A page of a dimension's values as an MCP tool gives it.
-pub(crate) async fn values_for_tool(app: &Shared, scope: (&str, &str, &str), dim: &str, read: &Read) -> Result<Value, ApiError> {
-    match found(app, scope, dim, read).await? {
-        Found::Page(page) => {
+/// A page of a dimension's values as an MCP tool gives it; `Err` of the
+/// outer result is seconds to come back in, with no seat to wait on.
+pub(crate) async fn values_for_tool(
+    app: &Shared,
+    scope: (&str, &str, &str),
+    dim: &str,
+    asked: &Read,
+) -> Result<Result<Value, ApiError>, u64> {
+    Ok(match read(app, scope, dim, asked).await {
+        Ok(Answer::Page(page, _)) => {
             serde_json::from_slice(&page.json()).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))
         }
-        Found::Missing(target) => Err(no_sample(&target, scope)),
-    }
+        Ok(Answer::Sampling { target, job }) => {
+            Ok(json!({ "field": target.field_uid, "status": "sampling", "job": job.id, "retry_in": 2 }))
+        }
+        Ok(Answer::Busy(secs)) => return Err(secs),
+        Err(e) => Err(e),
+    })
 }
 
 // --------------------------------------------------------------- lists

@@ -569,3 +569,162 @@ async fn the_samples_of_a_wide_branch_are_listed_from_memory() {
     times.sort();
     println!("a first page through the router: {:?}", times[times.len() / 2]);
 }
+
+/// Waits for a read of `path` to answer 200.
+async fn read_until_ready(s: &Server, path: &str) -> Answer {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let a = s.get(path).await;
+        if a.status == StatusCode::OK {
+            return a;
+        }
+        assert_eq!(a.status, StatusCode::ACCEPTED, "{}", a.body);
+        assert!(std::time::Instant::now() < deadline, "the sample was never read: {}", a.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// A read of a dimension that has no sample starts one and waits for
+/// it; one that will not wait is told the job, and finds the values
+/// when it comes back. Each way of turning that off leaves the read a
+/// 404 that names the request that samples.
+#[tokio::test]
+async fn a_read_samples_a_dimension_that_has_no_sample() {
+    let s = server();
+    let file = orders("auto");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    let base = format!("/projects/{SHOP}/branches/main/values");
+
+    // Told not to: nothing is started.
+    let off = s.get(&format!("{base}/Status?autosample=false")).await;
+    assert_eq!((off.status, off.class()), (StatusCode::NOT_FOUND, "NoSample"), "{}", off.body);
+    assert!(off.error().contains(&format!("POST /projects/{SHOP}/branches/main/sample")), "{}", off.error());
+    assert_eq!(s.get("/jobs?type=sample").await.body["jobs"], json!([]));
+
+    // Asked plainly: sampled, and answered.
+    let a = s.get(&format!("{base}/Status")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!((names(&a).len(), &a.body["status"]), (5, &json!("fresh")), "{}", a.body);
+    let jobs = s.get("/jobs?type=sample&origin=read").await;
+    assert_eq!(jobs.body["jobs"].as_array().unwrap().len(), 1, "{}", jobs.body);
+
+    // Not waited for: the job, and the values a moment later.
+    let b = s.get(&format!("{base}/Region?wait=0")).await;
+    assert_eq!((b.status, &b.body["status"], &b.body["field"]), (StatusCode::ACCEPTED, &json!("sampling"), &json!("region")), "{}", b.body);
+    assert_eq!(b.headers["retry-after"], "2");
+    assert!(b.body["job"]["id"].as_str().unwrap().starts_with("r-") && b.body.get("values").is_none(), "{}", b.body);
+    let ready = read_until_ready(&s, &format!("{base}/Region?wait=0")).await;
+    assert_eq!(names(&ready), ["North", "South", "East"]);
+    assert_eq!(s.get("/jobs?type=sample").await.body["jobs"].as_array().unwrap().len(), 2, "coming back started nothing more");
+    assert_eq!(s.get(&format!("{base}/Status?wait=-1")).await.status, StatusCode::BAD_REQUEST);
+
+    // The tool samples as the route does.
+    let small = s.tool(&[], "values", json!({ "project": SHOP, "dimension": "Region" })).await;
+    assert_eq!(small.body["result"]["structuredContent"]["total"], 3, "{}", small.body);
+
+    // Only the reads that waited on a job are in the request log: the
+    // one that sampled Status, and those told Region was on its way.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let r = s.get("/requests?limit=100").await;
+        let reads: Vec<&Value> = r.body["requests"].as_array().unwrap().iter().filter(|r| r["kind"] == "values").collect();
+        if reads.iter().any(|r| r["http_status"] == 200) && reads.iter().any(|r| r["http_status"] == 202) {
+            assert!(reads.iter().all(|r| r["job_id"].is_string()), "{}", r.body);
+            assert_eq!(
+                reads.iter().filter(|r| r["http_status"] == 200).count(),
+                1,
+                "no read answered from the sample there was: {}",
+                r.body
+            );
+            assert_eq!(reads.iter().find(|r| r["http_status"] == 200).unwrap()["outcome"], "sampled");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the reads were never logged: {}", r.body);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Off on the datasource, and off for the server.
+    let quiet = server();
+    assert_eq!(quiet.deploy(SHOP, "main", project(SHOP, &file, "", "  autosample: false\n")).await.status, StatusCode::OK);
+    let off = quiet.get(&format!("{base}/Status")).await;
+    assert_eq!((off.status, off.class()), (StatusCode::NOT_FOUND, "NoSample"), "{}", off.body);
+    let none = server_sampling(crate::samples::SampleSettings { autosample: false, ..Default::default() });
+    assert_eq!(none.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    assert_eq!(none.get(&format!("{base}/Status")).await.class(), "NoSample");
+    // What a request asked for is read all the same.
+    sampled(&none, json!({ "fields": ["Status"], "wait": 20 })).await;
+    assert_eq!(names(&none.get(&format!("{base}/Status")).await).len(), 5);
+}
+
+/// A sample that could not be read is not tried again by every read:
+/// they are told the job that failed and why, and start nothing.
+#[tokio::test]
+async fn a_failed_sample_is_not_retried_by_every_read() {
+    let s = server();
+    let file = orders("failed");
+    let broken = "    sample_sql: SELECT nothing FROM no_such_table\n";
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, broken, "")).await.status, StatusCode::OK);
+    let path = format!("/projects/{SHOP}/branches/main/values/Status");
+    let first = s.get(&path).await;
+    assert_eq!((first.status, first.class()), (StatusCode::CONFLICT, "SampleFailed"), "{}", first.body);
+    assert!(first.error().contains("no_such_table"), "{}", first.error());
+    let again = s.get(&path).await;
+    assert_eq!((again.status, again.error()), (StatusCode::CONFLICT, first.error()), "the same job, said again");
+    assert_eq!(s.get("/jobs?type=sample").await.body["jobs"].as_array().unwrap().len(), 1, "one job, however many reads");
+    let listed = s.get(&format!("/projects/{SHOP}/branches/main/samples?status=failed")).await;
+    assert_eq!(listed.body["samples"][0]["field"], "status", "{}", listed.body);
+    assert!(listed.body["samples"][0]["last_error"].as_str().unwrap().contains("no_such_table"), "{}", listed.body);
+
+    // A model that is put right is sampled by the next read: its
+    // statement is another, so its key is.
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    assert_eq!(s.get(&path).await.status, StatusCode::OK);
+}
+
+/// Invalidating a table reaches the samples that read it: they are
+/// served still, as stale, and a request for the sample reads again.
+#[tokio::test]
+async fn an_invalidated_sample_is_served_stale_until_it_is_read_again() {
+    let s = server();
+    let file = orders("dirty");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    let path = format!("/projects/{SHOP}/branches/main/values/Status");
+    let made = sampled(&s, json!({ "fields": ["Status", "Region"], "wait": 20 })).await;
+    let fresh = s.get(&path).await;
+    assert_eq!(fresh.body["status"], "fresh");
+
+    let marked = s.post("/cache/invalidate", json!({ "datasource": "dw", "tables": ["orders"] })).await;
+    assert_eq!(marked.status, StatusCode::OK, "{}", marked.body);
+    let stale = s.get(&path).await;
+    assert_eq!(
+        (stale.status, &stale.body["status"], &stale.body["stale_because"]),
+        (StatusCode::OK, &json!("stale"), &json!("invalidated")),
+        "{}",
+        stale.body
+    );
+    assert_eq!(stale.body["values"], fresh.body["values"], "the values it had are still served");
+    assert_ne!(stale.headers["etag"], fresh.headers["etag"], "a reader that has the fresh page is told it is stale");
+    let listed = s.get(&format!("/projects/{SHOP}/branches/main/samples?status=stale")).await;
+    assert_eq!(listed.body["samples"].as_array().unwrap().len(), 2, "{}", listed.body);
+    assert_eq!(s.get("/samples").await.body["samples"][0]["invalidated"], true);
+
+    // A request for the sample is not answered by an invalidated one.
+    let again = sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+    assert_eq!(again.body["samples"][0]["how"], "started", "{}", again.body);
+    assert_ne!(again.body["samples"][0]["job"], made.body["samples"][0]["job"]);
+    let after = s.get(&path).await;
+    assert_eq!((&after.body["status"], after.body.get("stale_because")), (&json!("fresh"), None), "{}", after.body);
+}
+
+/// A sample nothing reads for long enough is a sample no longer.
+#[tokio::test]
+async fn a_sample_nothing_reads_is_dropped() {
+    let s = server_sampling(crate::samples::SampleSettings { keep: std::time::Duration::ZERO, ..Default::default() });
+    let file = orders("unread");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+    assert_eq!(s.get("/samples").await.body["samples"].as_array().unwrap().len(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    s.app.samples.tend(&s.app.runs);
+    assert_eq!(s.get("/samples").await.body["samples"], json!([]), "its mark is gone");
+}
