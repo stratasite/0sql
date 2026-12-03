@@ -93,6 +93,8 @@ pub struct Filtered<'a> {
     pub filter_value: Option<String>,
     pub filter_value_end: Option<String>,
     pub predicate: Predicate,
+    /// How far a period comparison moved this date filter back.
+    pub shift: Option<crate::sql::dates::Shift>,
 }
 
 impl<'a> Filtered<'a> {
@@ -100,7 +102,7 @@ impl<'a> Filtered<'a> {
         let filter_value = filter.def.filter_value.clone();
         let filter_value_end = filter.def.filter_value_end.clone();
         let predicate = filter.def.predicate;
-        Filtered { filter, filter_value, filter_value_end, predicate }
+        Filtered { filter, filter_value, filter_value_end, predicate, shift: None }
     }
     pub fn field(&self) -> &'a Field {
         self.filter.field

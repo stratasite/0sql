@@ -62,3 +62,7 @@ extra_aggregate_functions:
   - percentile_approx
   - approx_percentile
 
+# Week start: DATE_TRUNC('WEEK') starts Monday.
+default_week_start_day: "monday"
+sunday_week_start_day: "DATE_ADD(DAY, -1, DATE_TRUNC('WEEK', DATE_ADD(DAY, 1, @exp)))"
+monday_week_start_day: "DATE_TRUNC('WEEK', @exp)"

@@ -2,7 +2,7 @@
 
 use crate::dag::{AliasKey, Entity, Filtered, Graph, Node, NodeId, Projected, RefKey, Reference};
 use crate::resolved::{FilledTree, ResolvedQuery};
-use crate::sql::dates::date_lit;
+use crate::sql::dates;
 use crate::sql::expr::{entity_gsub, qualify, ungroupable};
 use crate::sql::Builder;
 use crate::{Error, Result};
@@ -256,7 +256,7 @@ fn apply_advanced_array_filter_handling<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder,
         if matches!(f.predicate, Predicate::InList | Predicate::ExcludeList) {
             let cond = if f.predicate == Predicate::InList { "IN" } else { "NOT IN" };
             let value = f.filter_value.clone().unwrap_or_default();
-            sql.having(format!("{} {} ({})", lower_sql(cx, &exp_sql, f.field())?, cond, lit(cx, f, &value, false)?));
+            sql.having(format!("{} {} ({})", lower_sql(cx, &exp_sql, f.field())?, cond, lit(cx, f, &value)?));
             if !node.group_by() && sql.groupings.is_empty() {
                 for g in group_by_sqls(cx, node)? {
                     sql.group_by(g);
@@ -945,17 +945,21 @@ fn apply_greedy_date_filters<'a>(cx: &Ctx<'_, 'a>, subtree: &mut PTree, filters:
 
 fn expressed_filter_to_sql<'a>(cx: &Ctx<'_, 'a>, exp: &Expression, node: &Node<'a>, f: &Filtered<'a>) -> Result<String> {
     let sql = expression_sql(cx, node, exp);
-    if f.predicate == Predicate::Between {
+    if f.field().is_date() && f.predicate != Predicate::InList && f.predicate != Predicate::ExcludeList {
+        let value = f.filter_value.as_deref().unwrap_or("");
+        dates::filter_sql(&cx.graph.dialect, f.field(), &sql, f.predicate, value, f.filter_value_end.as_deref(), f.shift)
+            .map_err(Error::Resolution)
+    } else if f.predicate == Predicate::Between {
         Ok(format!(
             "{} BETWEEN {} AND {}",
             sql,
-            lit(cx, f, f.filter_value.as_deref().unwrap_or(""), true)?,
-            lit(cx, f, f.filter_value_end.as_deref().unwrap_or(""), true)?
+            lit(cx, f, f.filter_value.as_deref().unwrap_or(""))?,
+            lit(cx, f, f.filter_value_end.as_deref().unwrap_or(""))?
         ))
     } else {
         let op =
             predicate_op(f.predicate).ok_or_else(|| Error::Resolution(format!("Unsupported filter predicate: {}", f.predicate.name())))?;
-        Ok(format!("{} {} {}", lower_sql(cx, &sql, f.field())?, op, lit(cx, f, f.filter_value.as_deref().unwrap_or(""), false)?))
+        Ok(format!("{} {} {}", lower_sql(cx, &sql, f.field())?, op, lit(cx, f, f.filter_value.as_deref().unwrap_or(""))?))
     }
 }
 
@@ -1031,26 +1035,32 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
         return comparison_to_sql(cx, node, f).map(Some);
     }
     let value = f.filter_value.clone().unwrap_or_default();
+    // A date range: each predicate takes the bound of the value's period
+    // it needs, written half-open (docs/time-resolution.md).
+    if f.field().is_date()
+        && matches!(f.predicate, Equals | DoesNotEqual | GreaterThan | GreaterThanOrEqualTo | LessThan | LessThanOrEqualTo | Between)
+    {
+        let sql = filter_expression_sql(cx, node, f)?;
+        return dates::filter_sql(&cx.graph.dialect, f.field(), &sql, f.predicate, &value, f.filter_value_end.as_deref(), f.shift)
+            .map(Some)
+            .map_err(Error::Resolution);
+    }
     let out = match f.predicate {
         TopN => return Ok(None),
         Custom => return Err(Error::Unimplemented("custom predicate")),
         Equals | DoesNotEqual | GreaterThan | GreaterThanOrEqualTo | LessThan | LessThanOrEqualTo => {
             let sql = filter_expression_sql(cx, node, f)?;
-            format!("{} {} {}", lower_sql(cx, &sql, f.field())?, predicate_op(f.predicate).unwrap(), lit(cx, f, &value, false)?)
+            format!("{} {} {}", lower_sql(cx, &sql, f.field())?, predicate_op(f.predicate).unwrap(), lit(cx, f, &value)?)
         }
         Between => {
             let sql = filter_expression_sql(cx, node, f)?;
-            // The start is a start. Rails passed the node here, which is
-            // truthy, so a relative start snapped to the end of its month
-            // or week and a fixed one on Druid was moved to 23:59:59, each
-            // dropping most of the first period from the range.
-            format!("{} BETWEEN {} AND {}", sql, lit(cx, f, &value, false)?, lit(cx, f, f.filter_value_end.as_deref().unwrap_or(""), true)?)
+            format!("{} BETWEEN {} AND {}", sql, lit(cx, f, &value)?, lit(cx, f, f.filter_value_end.as_deref().unwrap_or(""))?)
         }
         InList | ExcludeList => {
             let sql = filter_expression_sql(cx, node, f)?;
             let is_array =
                 matches!(node.field_refs.get(&RefKey::Field(f.field().id)), Some(r) if r.expression().map(|e| e.array).unwrap_or(false));
-            let list = lit(cx, f, &value, false)?;
+            let list = lit(cx, f, &value)?;
             if is_array {
                 if f.predicate == InList {
                     cx.graph.dialect.array_in_list(&sql, &list)?
@@ -1092,11 +1102,22 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
 }
 
 /// Rails `Filters#lit`.
-fn lit<'a>(cx: &Ctx<'_, 'a>, f: &Filtered<'a>, value: &str, is_ending: bool) -> Result<String> {
+fn lit<'a>(cx: &Ctx<'_, 'a>, f: &Filtered<'a>, value: &str) -> Result<String> {
     let field = f.field();
     let d = &cx.graph.dialect;
     if field.is_date() {
-        return date_lit(d, field, value, is_ending).map_err(Error::Resolution);
+        // A list of dates: each its period's start.
+        let items =
+            if matches!(f.predicate, Predicate::InList | Predicate::ExcludeList) { split_list(value) } else { vec![value.to_string()] };
+        let lits = items
+            .iter()
+            .map(|v| {
+                let v = v.trim().trim_matches(|c| c == '\'' || c == '"');
+                dates::resolve(d, field, v, f.shift).and_then(|p| dates::moment_lit(d, field, p.start))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Error::Resolution)?;
+        return Ok(lits.join(", "));
     }
     let is_string = field.data_type == Some(DataType::String);
     if matches!(f.predicate, Predicate::InList | Predicate::ExcludeList) {

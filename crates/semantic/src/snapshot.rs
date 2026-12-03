@@ -234,6 +234,10 @@ pub struct Datasource {
     #[serde(default)]
     pub extra_query_params: Value,
     pub query_timeout: Option<i64>,
+    /// Where this warehouse's weeks start, `sunday` or `monday`: laid over
+    /// the dialect's `week_start_day`, under a query's `db_settings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week_start_day: Option<String>,
     /// Every other key the datasource's entry carried when it was
     /// deployed, as it was written: where the warehouse is (`host`,
     /// `database`, `account`, ...) and anything else the entry said. The
@@ -247,7 +251,8 @@ pub struct Datasource {
 
 /// The keys of a datasource's entry the snapshot holds in fields of
 /// their own; every other key is in [`Datasource::connection`].
-pub const DATASOURCE_FIELDS: [&str; 6] = ["name", "adapter", "tier", "description", "extra_query_params", "query_timeout"];
+pub const DATASOURCE_FIELDS: [&str; 7] =
+    ["name", "adapter", "tier", "description", "extra_query_params", "query_timeout", "week_start_day"];
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -78,7 +78,7 @@ are bare names at the top level, and `order by` is the clause.
 Keywords and names are matched without regard to case. A quote opens a
 field or a string only at the start of a token, so `Men's` is a word,
 `'Men''s'` is a string and `"Men's Wear"` is a field. A `-` is a letter,
-so `2024-01-01`, `28d` and the uid `store-net-paid` are single words;
+so `2024-01-01`, `28d`, `1m/d` and the uid `store-net-paid` are single words;
 subtraction exists only inside `calc(...)`.
 
 ## Grammar
@@ -308,10 +308,16 @@ A period comparison plans the prior period's rows under the query's
 date filters moved back that period, each keeping its predicate:
 `date >= 2024-01-01` compared with last year reads the prior rows from
 `2023-01-01` on, `<=` likewise, and `between` moves both ends. A
-relative bound (`5q`) is a date at plan time and moves the same way.
-When the comparison's unit is above the grain the dates are grouped
-by, as a year is above a month, each moved bound takes the whole of its
-period.
+relative value (`5q`, `1m`) moves as the whole period it names. Nothing
+is widened to the projected grain, so a range the query cuts short
+stays cut short. At week or day grain `yoy` moves 364 days, so a week
+meets the same weekday a year earlier.
+
+Relative dates are `<n><unit>` with unit `h d w m q y`: `1m` is last
+month, `0d` today. `=` and `between` take the whole period; `>`, `>=`,
+`<` and `<=` the day it starts on. A `/grain` suffix snaps to another
+grain (`1m/d` is the same day last month) and `/now` keeps the exact
+moment (`24h/now`). See `docs/time-resolution.md`.
 
 The number after a moving function is the number of rows in the frame,
 the current row included, which is what "a seven-day moving average"

@@ -20,9 +20,11 @@ current_date:      "CURRENT_DATE()"
 current_time:      "CURRENT_TIME()"
 current_timestamp: "CURRENT_TIMESTAMP()"
 
-# Date literals
-date_literal:      "DATE '@val'"
-date_time_literal: "TIMESTAMP '@val'"
+# Date literals: untyped, so BigQuery coerces them to the column's own type.
+# A typed DATE '…' fails against a TIMESTAMP column and TIMESTAMP '…' against
+# a DATETIME one, and the model does not tell those two apart.
+date_literal:      "'@val'"
+date_time_literal: "'@val'"
 
 # BigQuery puts the expression first and takes the unit as a bare keyword.
 truncate_date:   "DATE_TRUNC(@exp, @unit)"

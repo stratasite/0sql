@@ -284,14 +284,14 @@
             "number",
             "boolean"
           ],
-          "description": "One value; a comma-separated list for in_list, exclude_list and keyword; a date (2026-01-31) or a relative date (28d, 3m, 1y: that many units ago, w/m/q/y snapped to the unit's start); N for top_n."
+          "description": "One value; a comma-separated list for in_list, exclude_list and keyword; a date (2026-01-31) or a relative date (1m: last month, 0d: today; = and between take the whole period, > >= < <= its first day; 1m/d: that day last month); N for top_n."
         },
         "value_end": {
           "type": [
             "string",
             "number"
           ],
-          "description": "between: the upper bound (a relative date snaps to the unit's end)."
+          "description": "between: the upper bound, included (a relative date to the end of its period)."
         },
         "top_n_measure": {
           "type": "string",

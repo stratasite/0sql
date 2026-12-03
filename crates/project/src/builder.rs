@@ -325,6 +325,13 @@ impl<'d> Builder<'d> {
                     return Err(invalid(&file, format!("Datasource errors: tier '{other}' should be hot, warm or cold ({name})")))
                 }
             };
+            let week_start_day = match str_of(d, "week_start_day").map(|w| w.trim().to_lowercase()) {
+                None => None,
+                Some(w) if w == "sunday" || w == "monday" => Some(w),
+                Some(other) => {
+                    return Err(invalid(&file, format!("Datasource errors: week_start_day '{other}' should be sunday or monday ({name})")))
+                }
+            };
             if self.datasources.iter().any(|x| x.uid == uid) {
                 return Err(invalid(&file, format!("datasource key {uid} is repeated")));
             }
@@ -338,6 +345,7 @@ impl<'d> Builder<'d> {
                 description: str_of(d, "description"),
                 extra_query_params: get(d, "extra_query_params").map(yaml_to_json).unwrap_or(Json::Object(Default::default())),
                 query_timeout: int_of(d, "query_timeout"),
+                week_start_day,
                 // Everything else the entry says is kept as written:
                 // deployed with it means meant to be there.
                 connection: d

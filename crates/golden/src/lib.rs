@@ -479,7 +479,16 @@ pub fn run_case_on(planner: &Planner<'_>, dialects: &Dialects, case: &Case) -> R
 pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
     const SHIFTED: &str = "a period comparison shifts `date >= X` to `date >= X - period`; \
         Rails kept the one period before X, so every period after the first compared with nothing";
+    const RETAIL: &str = "a year compared at week grain moves 364 days, so each week meets the same weekday a year earlier, \
+        and the prior range is the query's own moved back, not widened to whole weeks; Rails added a calendar year and \
+        snapped the start to its Monday (docs/time-resolution.md 7.2, 7.4)";
+    const LIKE_FOR_LIKE: &str = "the prior range is the query's own moved back a year, so a month the query cuts short \
+        is cut short a year earlier too; Rails widened the end to the whole month (docs/time-resolution.md 7.2)";
     &[
+        ("TemporalizerTest#test_yoy_calc_local_ref#1", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
+        ("TemporalizerTest#test_yoy_calc_local_ref#1@dev", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
+        ("TemporalizerTest#test_projection_and_date_filter#1", "\"d_date\" BETWEEN '2001-01-04'::DATE AND '2001-06-04'::DATE", RETAIL),
+        ("TemporalizerTest#test_projection_and_date_filter#1@dev", "\"d_date\" BETWEEN '2001-01-04'::DATE AND '2001-06-04'::DATE", RETAIL),
         ("TemporalizerTest#test_projection_and_date_filter_compound_measure#1", "\"d_date\" >= '2001-12-01'::DATE", SHIFTED),
         ("TemporalizerTest#test_projection_and_date_filter_compound_measure#1@dev", "\"d_date\" >= '2001-12-01'::DATE", SHIFTED),
         ("TemporalizerTest#test_projection_and_date_filter_lower_unit#1", "\"d_date\" >= '2002-04-06'::DATE", SHIFTED),
