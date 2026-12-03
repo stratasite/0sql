@@ -234,6 +234,37 @@ pub fn print_values(v: &Value) {
     }
 }
 
+/// The samples of a request or of a branch, a line for each field.
+pub fn print_samples(v: &Value) {
+    for s in v["samples"].as_array().into_iter().flatten() {
+        let field = s["field"].as_str().unwrap_or("");
+        let status = s["status"].as_str().unwrap_or("");
+        let mut said = Vec::new();
+        if let Some(how) = s["how"].as_str() {
+            said.push(how.to_string());
+        }
+        if let Some(n) = s["values"].as_u64() {
+            said.push(format!("{n} values{}", if s["complete"] == false { ", the most frequent" } else { "" }));
+        }
+        if let Some(at) = s["sampled_at"].as_str() {
+            said.push(format!("sampled {at}"));
+        }
+        if let Some(why) = s["stale_because"].as_str() {
+            said.push(why.to_string());
+        }
+        if let Some(job) = s["pending_job"].as_str().or(s["job"].as_str()).filter(|_| !matches!(status, "fresh" | "stale" | "succeeded")) {
+            said.push(format!("job {job}"));
+        }
+        if let Some(why) = s["why"].as_str().or(s["error"].as_str()).or(s["last_error"].as_str()) {
+            said.push(why.to_string());
+        }
+        println!("{field:<40} {status:<10} {}", said.join(", "));
+    }
+    if let Some(id) = v["id"].as_str().filter(|_| v["status"] == "running") {
+        println!("still sampling: `zsql sample --status` shows how each stands (jobs {id})");
+    }
+}
+
 /// The deploy, validate or check answer: counts, warnings, test results.
 pub fn print_deploy(v: &Value) -> bool {
     let validated = v["validated_only"].as_bool().unwrap_or(false);

@@ -193,7 +193,10 @@ by its first read, which waits for it and answers 202 with the job when
 that takes too long. A sample is a result like any other, so
 it is found in `/jobs`, invalidated by table with the rest, and shared
 by every branch of a project that plans the same statement.
-`docs/sampling.md` is the whole design.
+From a project directory, `zsql sample <dimension> -r` asks for one,
+`zsql sample --status -r` lists how each stands and `zsql values
+<dimension> [text] -r` reads a page. `docs/sampling.md` is the whole
+design.
 
 **Run.** `POST .../run` plans the same request and runs it.
 

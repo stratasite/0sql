@@ -54,7 +54,7 @@ pub trait Side {
     fn branch(&mut self, to: Option<&str>) -> Result<bool>;
     fn tables(&mut self) -> Result<Value>;
     fn fields(&mut self, q: &str, hidden: bool) -> Result<Value>;
-    fn values(&mut self, dim: &str) -> Result<Value>;
+    fn values(&mut self, dim: &str, page: &ValuesPage) -> Result<Value>;
     fn explore(&mut self, query: &Query, context: Option<&Value>, term: Option<&str>) -> Result<Value>;
     fn sql(&mut self, query: &Query, context: Option<&Value>, explain: bool) -> Result<Value>;
     /// What `check` answers with: the summary, the test results.
@@ -69,6 +69,20 @@ pub trait Side {
     fn results(&mut self) -> Result<()> {
         anyhow::bail!("results are kept here only; open the repl without -r to list them")
     }
+}
+
+/// Which of a dimension's values a read asks for.
+#[derive(Debug, Clone, Default)]
+pub struct ValuesPage {
+    /// Keep the values that hold this text.
+    pub q: String,
+    /// Or only those that start with it.
+    pub prefix: bool,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    /// Seconds to wait on a sample being read; the server's own when
+    /// not said.
+    pub wait: Option<u32>,
 }
 
 // ------------------------------------------------------------------ remote
@@ -124,8 +138,8 @@ impl Side for Target {
         ))
     }
 
-    fn values(&mut self, dim: &str) -> Result<Value> {
-        remote::values_for(&self.client, self.org.as_deref(), &self.uid, &self.branch, dim)
+    fn values(&mut self, dim: &str, page: &ValuesPage) -> Result<Value> {
+        remote::values_for(&self.client, self.org.as_deref(), &self.uid, &self.branch, dim, page)
     }
 
     fn explore(&mut self, query: &Query, context: Option<&Value>, term: Option<&str>) -> Result<Value> {
@@ -266,7 +280,7 @@ impl Side for Session {
         Ok(self.model.fields(q, hidden))
     }
 
-    fn values(&mut self, dim: &str) -> Result<Value> {
+    fn values(&mut self, dim: &str, _page: &ValuesPage) -> Result<Value> {
         // The dimension is resolved here so a wrong name is told so;
         // the values themselves are a server's to sample and serve.
         let field = self.model.dimension(dim).map_err(Refusal::from)?;

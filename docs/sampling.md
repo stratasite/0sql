@@ -1,8 +1,10 @@
 # Sampling: the values a dimension holds
 
-Status: **being built** on branch `sampling` (2026-12-03, from `main` at
-22d4690). The decisions below are the owner's, taken 2026-12-03 over four
-rounds.
+Status: **built** on branch `sampling` (2026-12-03, from `main` at
+22d4690), all six phases; not merged, not released. The decisions below
+are the owner's, taken 2026-12-03 over four rounds; what the plan left
+open and was chosen while building is under "Decided while building" at
+the end.
 
 A sample is the list of values a dimension holds, most frequent first,
 with a count beside each. A dropdown shows it, a filter box searches it,
@@ -997,3 +999,25 @@ Choices the plan did not settle, each taken the conservative way.
 22. **A sample dropped after `ZSQL_SAMPLE_KEEP` is not refreshed
     either**: while its result still answers a run it is served, and
     once that is gone a read brings it back.
+23. **`zsql sample` waits ten seconds unless `--wait` says**, so the
+    common case prints what was sampled; the route's own default stays
+    0.
+24. **The REPL asks for values that start with what is typed, and when
+    none does, for those that hold it**, as it completes a field's
+    name. Both with `wait=0`. An answer of no values is not remembered,
+    since the sample may be on its way; any other is, for the session
+    or until the model is read again.
+25. **`zsql values` with no server refuses** in the words the local
+    side already had: a server samples, and this is the model on disk.
+26. **Two proofs are not the ones the phases table names.** Values
+    and counts are checked against a small DuckDB warehouse written in
+    the test, with the expected rows written by hand, not against the
+    TPC-DS project. And the idle rules are each tested on the function
+    that is the rule (the limit, the window, the order, the back-off),
+    with DuckDB behind the tests of the whole tick, not on a scripted
+    source: nothing in the server stands in for a warehouse that can be
+    told to be slow.
+
+`harness/mcp-eval` has not been run against the new `values`
+description (646 characters) and tool arguments. It needs a rerun
+before the description is taken as tuned.

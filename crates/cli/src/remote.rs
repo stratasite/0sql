@@ -253,8 +253,25 @@ pub fn explore(
 
 /// A dimension's sampled values by uid, name or unique substring; the
 /// server resolves the name.
-pub fn values_for(client: &Client, org: Option<&str>, uid: &str, branch: &str, dim: &str) -> Result<Value> {
-    client.get(&format!("{}/values/{}", branch_path(org, uid, branch), urlencode(dim)))
+pub fn values_for(client: &Client, org: Option<&str>, uid: &str, branch: &str, dim: &str, page: &crate::side::ValuesPage) -> Result<Value> {
+    let mut query = Vec::new();
+    if !page.q.trim().is_empty() {
+        query.push(format!("q={}", urlencode(&page.q)));
+    }
+    if page.prefix {
+        query.push("match=prefix".to_string());
+    }
+    if let Some(limit) = page.limit {
+        query.push(format!("limit={limit}"));
+    }
+    if let Some(offset) = page.offset {
+        query.push(format!("offset={offset}"));
+    }
+    if let Some(wait) = page.wait {
+        query.push(format!("wait={wait}"));
+    }
+    let query = if query.is_empty() { String::new() } else { format!("?{}", query.join("&")) };
+    client.get(&format!("{}/values/{}{query}", branch_path(org, uid, branch), urlencode(dim)))
 }
 
 #[cfg(test)]

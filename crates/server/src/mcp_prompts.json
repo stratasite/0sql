@@ -4,7 +4,7 @@
     "list_projects": "The deployed branches, with the size of each model.",
     "fields": "Without q: the whole catalog of the branch as text, every field with its uid, grouped by table, in one call. With q: the fields containing or near the text, each with its uid, data type, description, synonyms, tags and tables, best first with a score.",
     "tables": "The tables of a branch: physical name, datasource, cost and the fields on each.",
-    "values": "The sampled values of one dimension the model marks for sampling. A branch whose summary in list_projects shows sampled 0 marks none, and the call answers NotSampled; filter values then come from the question or the field's description.",
+    "values": "A page of one dimension's sampled values: [value, rows] pairs, most frequent first. q keeps the values holding that text; limit (50, at most 1000) and offset page through them. Values are sampled on demand: status sampling means the warehouse is being read now, so call again in a few seconds. NotSampled means the model does not allow this dimension to be sampled and calling again will not help; filter values then come from the question or the field's description. complete false means these are only the most frequent values, so one that is absent may still exist. matched larger than limit means there are more: page with offset or narrow q.",
     "explore": "Given a query spec, the dimensions and measures that can still be added to it, narrowed by q.",
     "sql": "The SQL for a query spec, and the datasource and adapter it is for. Run it yourself; this server does not.",
     "explain": "The SQL for a query spec with how it was planned: timings, phases and the node graph.",

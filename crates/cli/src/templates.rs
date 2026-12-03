@@ -409,10 +409,13 @@ is, because you know the data and the loader does not. A dimension without
 it is never sampled, whoever asks.
 
 Nothing is sampled on this machine. A server the model is deployed to
-samples a dimension the first time its values are read, or when it is
-asked to (`zsql sample -r`), keeps the list, and reads it again when it is
-older than its `sample_expiry` (a week unless the field or its datasource
-says otherwise).
+samples a dimension when it has nothing else to do, the first time its
+values are read, or when it is asked to (`zsql sample <dimension> -r`),
+keeps the list, and reads it again when it is older than its
+`sample_expiry` (a week unless the field or its datasource says
+otherwise). `zsql sample --status -r` lists how each sample stands, and
+`zsql values <dimension> [text] -r` reads a page of one: `--prefix` for
+values that start with the text, `--limit` and `--offset` to page.
 
 `sample_size` defaults to 1000 and may not exceed 20000. Values come back
 most frequent first with a count beside each, so a smaller number keeps the

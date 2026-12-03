@@ -378,7 +378,12 @@ fn tools(settings: &Settings) -> Vec<Value> {
                 "inputSchema": schema(&[&target, &json!({ "q": { "type": "string", "description": "text to search for" }, "hidden": { "type": "boolean", "description": "include hidden fields" } })], &["project"], "which branch, and what to look for", false) }),
         json!({ "name": "tables", "description": describe("tables"), "inputSchema": schema(&[&target, &holding], &["project"], "which branch", false) }),
         json!({ "name": "values", "description": describe("values"),
-                "inputSchema": schema(&[&target, &json!({ "dimension": { "type": "string", "description": "the dimension's uid or name" } }), &holding], &["project", "dimension"], "which dimension", false) }),
+                "inputSchema": schema(&[&target, &json!({
+                    "dimension": { "type": "string", "description": "the dimension's uid or name" },
+                    "q": { "type": "string", "description": "keep only values holding this text, in any case; the best match first" },
+                    "limit": { "type": "integer", "description": "values to return, 50 when omitted and 1000 at most" },
+                    "offset": { "type": "integer", "description": "values to skip" } })],
+                    &["project", "dimension"], "which dimension, and which of its values", false) }),
         json!({ "name": "explore", "description": describe("explore"),
                 "inputSchema": schema(&[&target, &spec_arg, &json!({ "q": { "type": "string", "description": "keep fields whose name, uid or synonyms contain or come near this" } })], &["project", "spec"], "a query to extend", true) }),
         json!({ "name": "sql", "description": describe("sql"), "inputSchema": schema(&[&target, &spec_arg], &["project", "spec"], "a query spec", true) }),
@@ -443,6 +448,10 @@ struct ValuesArgs {
     dimension: String,
     #[serde(default)]
     q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -634,7 +643,7 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
         }
         "values" => {
             let a: ValuesArgs = args(arguments)?;
-            let read = crate::samples::Read::page(a.q.as_deref().unwrap_or(""), None, None, VALUES_PAGE);
+            let read = crate::samples::Read::page(a.q.as_deref().unwrap_or(""), a.limit, a.offset, VALUES_PAGE);
             match (branch_for(app, org, &a.project, a.branch), read) {
                 (Ok(b), Ok(read)) => match crate::samples::values_for_tool(app, (org, &a.project, &b), &a.dimension, &read).await {
                     Ok(answer) => answer,

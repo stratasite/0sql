@@ -405,11 +405,48 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// A dimension's sampled values, from the server that sampled them.
+    /// A page of a dimension's sampled values, from the server that sampled them.
     #[command(display_order = 15)]
     Values {
         /// The dimension, by name or uid.
         dim: String,
+        /// Keep the values that hold this text, the best match first.
+        q: Option<String>,
+        /// Values on the page; 100 when not said, 10,000 at most.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Values to skip: where the page starts.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Keep the values that start with the text, not all that hold it.
+        #[arg(long)]
+        prefix: bool,
+        /// Print the answer as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        remote: Remote,
+    },
+    /// Have the server sample dimensions now, or with --status list how each of the branch's samples stands.
+    #[command(display_order = 15)]
+    Sample {
+        /// The dimensions, each by name or uid.
+        fields: Vec<String>,
+        /// Keep this many values in place of each field's sample_size, this once.
+        #[arg(long)]
+        size: Option<i64>,
+        /// A stored sample older than this does not answer: 12h, 1d, weekly, never.
+        #[arg(long)]
+        expiry: Option<String>,
+        /// Read from the warehouse even though a sample would answer.
+        #[arg(long)]
+        fresh: bool,
+        /// Seconds to wait for the samples before answering with their jobs; 60 at most.
+        #[arg(long)]
+        wait: Option<f64>,
+        /// List the branch's samples and sample nothing.
+        #[arg(long, conflicts_with_all = ["size", "expiry", "fresh", "wait"])]
+        status: bool,
         /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
@@ -642,7 +679,8 @@ impl Command {
             | Command::Explore { json, .. }
             | Command::Fields { json, .. }
             | Command::Tables { json, .. }
-            | Command::Values { json, .. } => *json,
+            | Command::Values { json, .. }
+            | Command::Sample { json, .. } => *json,
             Command::Run { format, .. } => format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("json")),
             Command::Results { what: Some(ResultsWhat::Show { format, .. }) } => {
                 format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("json"))

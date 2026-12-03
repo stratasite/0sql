@@ -14,7 +14,8 @@ pub(super) fn orders(name: &str) -> std::path::PathBuf {
         "CREATE TABLE orders (status VARCHAR, region VARCHAR, note VARCHAR, amount DECIMAL(12, 2));\
          INSERT INTO orders SELECT s, r, 'a note', 1.00 FROM (VALUES ('open', 4), ('paid', 3), ('shipped', 2), ('held', 1)) v(s, n), \
          range(n) t(i), (VALUES ('North'), ('South')) w(r);\
-         INSERT INTO orders VALUES (NULL, 'North', 'no status', 2.00), (NULL, 'North', 'no status', 2.00), ('New York', 'East', 'x', 1.00);",
+         INSERT INTO orders VALUES (NULL, 'North', 'no status', 2.00), (NULL, 'North', 'no status', 2.00), ('New York', 'East', 'x', 1.00);\
+         CREATE TABLE stores (city VARCHAR); INSERT INTO stores VALUES ('Lyon'), ('Lyon'), ('Turin');",
     )
     .unwrap();
     path
@@ -805,7 +806,17 @@ async fn idle_work_samples_ahead_and_refreshes_what_is_stale() {
         "{dw}"
     );
     assert_eq!((&dw["limit"], &dw["limited_by"]), (&json!(4), &json!("max_window")), "{dw}");
-    assert!(dw["window"].as_u64().unwrap() >= 3, "{dw}");
+    assert_eq!(dw["window"], 4, "it has climbed to the most it may be: {dw}");
+
+    // The same model deployed again samples nothing; one dimension
+    // changed samples that one.
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    assert_eq!(tick(&s).await, Vec::<String>::new());
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "    sample_size: 3\n", "")).await.status, StatusCode::OK);
+    let changed = tick(&s).await;
+    assert_eq!(changed.len(), 1, "Status at its new size");
+    assert!(s.get(&format!("/results/{}", changed[0])).await.body["sql"].as_str().unwrap().contains("status"));
+    assert_eq!(tick(&s).await, Vec::<String>::new());
 }
 
 /// Pre-sampling can be turned off and refreshes go on; the whole task
@@ -874,4 +885,113 @@ async fn idle_work_stays_out_of_the_way() {
     assert_eq!(idle["backing_off"], 1, "{idle}");
     assert!(idle["datasources"][0]["resting_until"].is_string(), "{idle}");
     assert_eq!(s.get("/jobs?type=sample&status=failed").await.body["jobs"].as_array().unwrap().len(), 1);
+}
+
+/// The MCP tool reads a page as the route does, smaller by default, and
+/// says in its description what an agent has to know of sampling, in
+/// fewer characters than a client cuts a description at.
+#[tokio::test]
+async fn the_values_tool_pages_and_says_how_sampling_works() {
+    let s = server();
+    let file = orders("tool");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    // No sample yet: the tool's own read makes it.
+    let all = s.tool(&[], "values", json!({ "project": SHOP, "dimension": "Status" })).await;
+    let page = &all.body["result"]["structuredContent"];
+    assert_eq!((&page["total"], &page["limit"], &page["complete"]), (&json!(5), &json!(50), &json!(true)), "{}", all.body);
+    let second = s.tool(&[], "values", json!({ "project": SHOP, "dimension": "Status", "limit": 2, "offset": 2 })).await;
+    let page = &second.body["result"]["structuredContent"];
+    assert_eq!((&page["values"], &page["next_offset"]), (&json!([["shipped", 4], ["held", 2]]), &json!(4)), "{}", second.body);
+    let narrowed = s.tool(&[], "values", json!({ "project": SHOP, "dimension": "Status", "q": "o", "limit": 1 })).await;
+    let page = &narrowed.body["result"]["structuredContent"];
+    assert_eq!((&page["values"], &page["matched"]), (&json!([["open", 8]]), &json!(2)), "{}", narrowed.body);
+    for bad in [json!({ "limit": 1001 }), json!({ "limit": 0 })] {
+        let mut args = json!({ "project": SHOP, "dimension": "Status" });
+        args["limit"] = bad["limit"].clone();
+        let refused = s.tool(&[], "values", args).await;
+        assert_eq!(refused.body["result"]["isError"], true, "{}", refused.body);
+    }
+    let unmarked = s.tool(&[], "values", json!({ "project": SHOP, "dimension": "Note" })).await;
+    assert!(unmarked.body["result"]["content"][0]["text"].as_str().unwrap().contains("NotSampled"), "{}", unmarked.body);
+
+    let listed = s.mcp(&[], json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+    let tool = listed.body["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "values").unwrap().clone();
+    let said = tool["description"].as_str().unwrap();
+    assert!(said.chars().count() < 2000, "{} characters", said.chars().count());
+    for word in ["sampling", "NotSampled", "complete", "matched", "offset"] {
+        assert!(said.contains(word), "the description says nothing of {word}: {said}");
+    }
+    let props = &tool["inputSchema"]["properties"];
+    assert!(props["limit"].is_object() && props["offset"].is_object() && props["q"].is_object(), "{tool}");
+}
+
+/// A thousand readers arriving at once for a dimension nobody has
+/// sampled, across two branches of the project, make one job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thousand_reads_at_once_make_one_job() {
+    let s = server();
+    let file = orders("crowd");
+    for branch in ["main", "dev"] {
+        assert_eq!(s.deploy(SHOP, branch, project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    }
+    let mut reads = Vec::new();
+    for i in 0..1000 {
+        let router = s.router.clone();
+        let branch = if i % 2 == 0 { "main" } else { "dev" };
+        reads.push(tokio::spawn(async move {
+            let request = Request::builder().uri(format!("/projects/{SHOP}/branches/{branch}/values/Status")).body(Body::empty()).unwrap();
+            router.oneshot(request).await.unwrap().status()
+        }));
+    }
+    let mut answered = HashMap::new();
+    for read in reads {
+        *answered.entry(read.await.unwrap().as_u16()).or_insert(0usize) += 1;
+    }
+    // Answered with the page, told to come back, or turned away for
+    // want of a seat: never anything else, and some were answered.
+    assert!(answered.keys().all(|status| [200, 202, 503].contains(status)), "{answered:?}");
+    assert!(answered.get(&200).copied().unwrap_or(0) > 0, "{answered:?}");
+    let jobs = s.get("/jobs?type=sample").await;
+    assert_eq!(jobs.body["jobs"].as_array().unwrap().len(), 1, "{answered:?}: {}", jobs.body);
+    assert_eq!(s.get(&format!("/projects/{SHOP}/branches/dev/values/Status")).await.status, StatusCode::OK);
+}
+
+/// Invalidating a table makes stale exactly the samples that read it.
+#[tokio::test]
+async fn invalidating_a_table_reaches_only_the_samples_that_read_it() {
+    let s = server();
+    let file = orders("tables");
+    let dimension = |name: &str, column: &str| {
+        format!("  - type: dimension\n    name: {name}\n    data_type: string\n    enable_sampling: true\n    expression:\n      sql: {column}\n")
+    };
+    let table = |name: &str, physical: &str, field: String| {
+        (
+            format!("models/tbl.{physical}.yml"),
+            format!("name: {name}\nphysical_name: {physical}\ndatasource: dw\ncost: 10\nfields:\n{field}"),
+        )
+    };
+    let archive = archive_of(&[
+        ("project.yml".into(), format!("name: Orders\nuid: {SHOP}\nproduction_branch: main\n")),
+        ("datasources.yml".into(), format!("dw:\n  name: Warehouse\n  adapter: duckdb\n  tier: hot\n  file: {}\n", file.display())),
+        table("Orders", "orders", dimension("Status", "status")),
+        table("Stores", "stores", dimension("City", "city")),
+    ]);
+    assert_eq!(s.deploy(SHOP, "main", archive).await.status, StatusCode::OK);
+    sampled(&s, json!({ "fields": ["Status", "City"], "wait": 20 })).await;
+    let base = format!("/projects/{SHOP}/branches/main/values");
+    assert_eq!(names(&s.get(&format!("{base}/City")).await), ["Lyon", "Turin"]);
+
+    let marked = s.post("/cache/invalidate", json!({ "datasource": "dw", "tables": ["stores"] })).await;
+    assert_eq!(marked.status, StatusCode::OK, "{}", marked.body);
+    let city = s.get(&format!("{base}/City")).await;
+    assert_eq!(
+        (&city.body["status"], &city.body["stale_because"], &city.body["tables"]),
+        (&json!("stale"), &json!("invalidated"), &json!(["stores"])),
+        "{}",
+        city.body
+    );
+    assert_eq!(s.get(&format!("{base}/Status")).await.body["status"], "fresh");
+    let fed = s.get("/samples?table=stores").await;
+    assert_eq!(fed.body["samples"].as_array().unwrap().len(), 1, "{}", fed.body);
+    assert_eq!(fed.body["samples"][0]["fields"][0]["field"], "city", "{}", fed.body);
 }
