@@ -822,6 +822,36 @@ fn a_sample_joins_a_job_in_flight_for_its_statement() {
     until(&runs, &first.id, Status::Cancelled);
 }
 
+/// A sample that joins a run of its statement makes that run's result
+/// the sample: kept past the run's `cache_ttl`, where the sweep would
+/// have cleared it away from under whoever reads the sample next.
+#[test]
+fn a_run_a_sample_joined_makes_a_sample() {
+    let scratch = Scratch::new("sample-joins-run");
+    let runs = scratch.runs(1);
+    let short = |s: Submit| Submit { cache_ttl: CacheTtl::For(Duration::from_secs(1)), ..s };
+    let (long, _) = runs.submit(scratch.submit(LONG)).unwrap();
+    until(&runs, &long.id, Status::Running);
+    let (run, how) = runs.submit(short(scratch.submit(VALUES))).unwrap();
+    assert_eq!((how, run.kind), (How::Started, Kind::Semantic));
+    let (joined, how) = runs.submit(short(sample_of(&scratch, VALUES, false))).unwrap();
+    assert_eq!((how, &joined.id), (How::Attached, &run.id));
+    runs.cancel(&long.id).unwrap();
+    let done = runs.wait(&run.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!((done.status, done.kind), (Status::Succeeded, Kind::Semantic), "{done:?}");
+    assert!(done.sample, "the run's result is the sample the request asked for");
+    let key = done.cache_key.clone().unwrap();
+    assert!(runs.jobs().sample_row(&key).unwrap().is_some());
+    std::thread::sleep(Duration::from_millis(2100));
+    runs.sweep().unwrap();
+    assert!(runs.rows(&done).is_ok(), "its rows outlive the run's cache_ttl");
+    assert_eq!(runs.sample(&key).unwrap().map(|s| s.id), Some(done.id.clone()));
+    // A run that nothing joined still goes at its cache_ttl.
+    let (plain, _) = runs.submit(short(scratch.submit("SELECT id FROM t WHERE id < 5"))).unwrap();
+    let plain = runs.wait(&plain.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert!(!plain.sample);
+}
+
 /// A job waiting behind others' goes no later than the most urgent
 /// request that has joined it.
 #[test]

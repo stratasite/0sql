@@ -457,9 +457,21 @@ pub(crate) struct Head {
     /// Set when its result may have changed underneath: looked up
     /// again before it is next served.
     verify: AtomicBool,
+    /// When a result not yet marked as a sample stops answering, in
+    /// milliseconds: past it the sweep may clear its rows away, so it
+    /// is looked up again. 0 for one that is kept.
+    lapses: AtomicI64,
     /// When a read was first answered from it stale, in milliseconds;
     /// 0 until one is. Idle work refreshes these first.
     pub(crate) flagged: AtomicI64,
+}
+
+impl Head {
+    /// Whether it is a result nothing keeps that has stopped answering.
+    fn lapsed(&self) -> bool {
+        let at = self.lapses.load(Ordering::Relaxed);
+        at != 0 && now_ms() >= at
+    }
 }
 
 /// Why the last sample job for a key failed, and how often in a row.
@@ -514,7 +526,7 @@ impl Samples {
     /// that there is none, or (the outer `None`) nothing yet.
     fn known(&self, key: &str) -> Option<Option<Arc<Head>>> {
         match crate::read(&self.heads).get(key) {
-            Some(Some(head)) if head.verify.load(Ordering::Relaxed) => None,
+            Some(Some(head)) if head.verify.load(Ordering::Relaxed) || head.lapsed() => None,
             Some(found) => Some(found.clone()),
             None => None,
         }
@@ -540,6 +552,14 @@ impl Samples {
         let Some(record) = runs.sample(key).map_err(internal)? else { return Ok(None) };
         let result_bytes = runs.jobs().row(&record.id).map_err(internal)?.and_then(|row| row.result_bytes);
         let sampled_at = record.finished_at.as_deref().and_then(zsql_exec::parse_rfc3339).unwrap_or(0) as i64;
+        // A run's result that no sample has read yet goes at its
+        // `cache_ttl`, like any other.
+        let lapses = match record.expires_at.as_deref() {
+            _ if record.sample => 0,
+            Some(zsql_exec::NEVER_EXPIRES) => 0,
+            Some(at) => zsql_exec::parse_rfc3339(at).map_or(1, |secs| (secs as i64).saturating_mul(1000).max(1)),
+            None => 1,
+        };
         Ok(Some(Arc::new(Head {
             key: key.to_string(),
             record,
@@ -550,6 +570,7 @@ impl Samples {
             used: AtomicI64::new(now_ms()),
             reads: AtomicU64::new(0),
             verify: AtomicBool::new(false),
+            lapses: AtomicI64::new(lapses),
             flagged: AtomicI64::new(0),
         })))
     }
@@ -594,12 +615,14 @@ impl Samples {
         if let Some(body) = held(head) {
             return Ok(Some(body));
         }
+        let loaded = load(runs, &head.record, shape)?;
         // A result a run made, first read as a sample here, is kept as
-        // one from now on.
+        // one from now on. Once its rows were read: one whose rows are
+        // gone is not marked.
         if !head.record.sample {
             runs.jobs().mark_sample(&head.record.id).map_err(internal)?;
+            head.lapses.store(0, Ordering::Relaxed);
         }
-        let loaded = load(runs, &head.record, shape)?;
         let first_gzip = crate::exec::gzipped(loaded.first_page()).map_err(internal)?;
         let bytes = (loaded.bytes() + first_gzip.len()) as u64;
         let body = Arc::new(Body { loaded, shape, first_gzip, bytes });
@@ -1037,8 +1060,29 @@ pub(crate) fn find(app: &Shared, scope: (&str, &str, &str), dim: &str, read: &Re
         None if cold => samples.head(&app.runs, &target.key)?,
         None => return Ok(None),
     };
-    let Some(head) = head else { return Ok(Some(Found::Missing(Box::new(target)))) };
-    let Some(body) = samples.body(&app.runs, &head, target.statement.shape(), cold)? else { return Ok(None) };
+    let Some(mut head) = head else { return Ok(Some(Found::Missing(Box::new(target)))) };
+    let body = match samples.body(&app.runs, &head, target.statement.shape(), cold) {
+        Ok(Some(body)) => body,
+        Ok(None) => return Ok(None),
+        // Its rows could not be read. What was remembered may be of a
+        // result that is gone: looked up again, and the read is of what
+        // is there now, a newer sample or none, which a read may then
+        // make. Only rows that are there and cannot be read are an error.
+        Err(unread) => {
+            samples.refresh(&app.runs, &target.key);
+            match samples.head(&app.runs, &target.key)? {
+                None => return Ok(Some(Found::Missing(Box::new(target)))),
+                Some(now) if now.record.id == head.record.id => return Err(unread),
+                Some(now) => {
+                    head = now;
+                    match samples.body(&app.runs, &head, target.statement.shape(), cold)? {
+                        Some(body) => body,
+                        None => return Ok(None),
+                    }
+                }
+            }
+        }
+    };
     let now = now_ms();
     head.used.store(now, Ordering::Relaxed);
     head.reads.fetch_add(1, Ordering::Relaxed);

@@ -1068,3 +1068,53 @@ async fn only_the_pending_job_ending_clears_it() {
     samples.changed(&s.app.runs, Some(&over));
     assert_eq!(samples.pending_of(&target.key), None);
 }
+
+/// What is remembered of a sample may be of a result that is gone: a
+/// run's result nothing marked, cleared away at its `cache_ttl`, or
+/// rows no longer on the disk. A read then samples again, and is
+/// never an error for it.
+#[tokio::test]
+async fn a_remembered_sample_whose_result_is_gone_is_sampled_again() {
+    // Nothing is held in memory: every read is of the rows on the disk.
+    let s = server_sampling(crate::samples::SampleSettings { memory: 1, ..Default::default() });
+    let file = orders("gone");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    let values = format!("/projects/{SHOP}/branches/main/values/Status");
+    let target = crate::samples::target(&s.app, ("default", SHOP, "main"), "Status", None, None).ok().unwrap();
+
+    // A run of the statement the sample is read by, kept a second.
+    let run = s
+        .post(
+            &format!("/projects/{SHOP}/branches/main/run"),
+            json!({ "expr": "\"Status\", calc(count(*), integer) as n desc, limit 1001", "cache_ttl": "1s" }),
+        )
+        .await;
+    assert_eq!(run.status, StatusCode::OK, "{}", run.body);
+    assert_eq!(run.body["sql"], json!(target.statement.sql), "the run is of the sample's statement");
+    // Seen as the sample by a list, which reads no rows and marks nothing.
+    let listed = s.get(&format!("/projects/{SHOP}/branches/main/samples?q=status")).await;
+    assert_eq!((&listed.body["samples"][0]["status"], &listed.body["samples"][0]["job"]), (&json!("fresh"), &run.body["id"]));
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    s.app.runs.sweep().unwrap();
+    let read = s.get(&values).await;
+    assert_eq!(read.status, StatusCode::OK, "sampled again, not an error: {}", read.body);
+    assert_eq!(names(&read).len(), 5);
+    let listed = s.get(&format!("/projects/{SHOP}/branches/main/samples?q=status")).await;
+    let job = listed.body["samples"][0]["job"].as_str().unwrap().to_string();
+    assert_ne!(json!(job), run.body["id"], "{}", listed.body);
+
+    // The rows of the sample itself, gone from under a server that
+    // remembers it.
+    let record = s.app.runs.get(&job).unwrap().expect("the sample's job");
+    std::fs::remove_dir_all(s.app.runs.rows(&record).unwrap()).unwrap();
+    let read = s.get(&values).await;
+    assert_eq!(read.status, StatusCode::OK, "sampled again, not an error: {}", read.body);
+    assert_eq!(names(&read).len(), 5);
+    let listed = s.get(&format!("/projects/{SHOP}/branches/main/samples?q=status")).await;
+    assert_ne!(listed.body["samples"][0]["job"], json!(job), "{}", listed.body);
+    // With reads told not to sample, it is missing, and says so.
+    let record = s.app.runs.get(listed.body["samples"][0]["job"].as_str().unwrap()).unwrap().unwrap();
+    std::fs::remove_dir_all(s.app.runs.rows(&record).unwrap()).unwrap();
+    let read = s.get(&format!("{values}?autosample=false")).await;
+    assert_eq!((read.status, &read.body["error"]["class"]), (StatusCode::NOT_FOUND, &json!("NoSample")), "{}", read.body);
+}

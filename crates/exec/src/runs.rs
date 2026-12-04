@@ -446,6 +446,13 @@ impl Runs {
                 if let Some(live) = Jobs::in_flight_in(tx, key)?.filter(|live| live.status == Status::Queued || inner.readable_later(live))
                 {
                     Jobs::hurry_in(tx, &live.id, priority)?;
+                    // A run of the same statement that a sample joins
+                    // is making a sample: marked now, so its result is
+                    // kept as one from the moment it lands, and not
+                    // cleared away at the run's `cache_ttl`.
+                    if live.kind != Kind::Sample {
+                        Jobs::mark_sample_in(tx, &live.id)?;
+                    }
                     return Ok((live, How::Attached));
                 }
             }
