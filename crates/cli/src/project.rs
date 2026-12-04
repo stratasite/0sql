@@ -14,7 +14,7 @@ pub fn stamps(paths: &[PathBuf]) -> Vec<Stamp> {
     paths.iter().map(|p| (p.clone(), std::fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?))))).collect()
 }
 
-/// Every model, test and values file under the directory as it is
+/// Every model and test file under the directory as it is
 /// now, each with its size and modification time, so a file edited,
 /// added or removed is a change. Dot directories and `target` are not
 /// looked into, and a directory reached through a link is not followed,
@@ -33,7 +33,7 @@ pub fn stamps_under(dir: &Path) -> Vec<Stamp> {
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
                 stack.push(p);
-            } else if kind.is_file() && matches!(p.extension().and_then(|x| x.to_str()), Some("yml" | "yaml" | "gz")) {
+            } else if kind.is_file() && matches!(p.extension().and_then(|x| x.to_str()), Some("yml" | "yaml")) {
                 files.push(p);
             }
         }

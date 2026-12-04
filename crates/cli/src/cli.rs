@@ -512,8 +512,8 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// Every deployment of the org on the server.
-    #[command(display_order = 34, alias = "list")]
+    /// Every deployed project of the org on the server: each branch, when it was deployed, and what it holds.
+    #[command(display_order = 34, alias = "list", visible_alias = "projects")]
     Deployments {
         #[command(flatten)]
         remote: Remote,

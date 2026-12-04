@@ -2,7 +2,7 @@
 //! and the DAG that composes them.
 
 use crate::dag::{Graph, Node, NodeKind};
-use crate::pruner::{prune_to_minimum, sort_for_max_hints_and_dims, sort_paths_for_max_hints_and_dims};
+use crate::pruner::{prune_to_minimum, prune_to_minimum_saying, sort_for_max_hints_and_dims, sort_paths_for_max_hints_and_dims};
 use crate::resolved::{ResolvedProjection, ResolvedQuery};
 use crate::universe::{Base, Model, Universes};
 use crate::{Error, Result};
@@ -175,7 +175,21 @@ fn resolve_inner<'a>(
     let chosen = {
         let _t = crate::profile::span("resolve.rank");
         let sorted = sort_for_max_hints_and_dims(candidates, &measures, &dimensions, &q.hints, &dim_filters, semantic);
-        prune_to_minimum(sorted, &measures, &[])?
+        // Picked by the measures alone; the refusal still names the
+        // dimensions asked for, each with the tables that hold it.
+        let said: Vec<String> = dimensions
+            .iter()
+            .map(|d| {
+                let on: Vec<&str> =
+                    semantic.tables().iter().filter(|t| semantic.expression_for(t.id, d.id).is_some()).map(|t| t.name.as_str()).collect();
+                if on.is_empty() {
+                    d.name.clone()
+                } else {
+                    format!("{} ({})", d.name, on.join(", "))
+                }
+            })
+            .collect();
+        prune_to_minimum_saying(sorted, &measures, &[], &said)?
     };
 
     let datasource = chosen[0].datasource;

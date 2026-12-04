@@ -39,6 +39,21 @@ pub fn sort_for_max_hints_and_dims<M: Model>(
 /// picks the first model holding it. Dimensions follow when given. Then
 /// unique, ordered by cost and string.
 pub fn prune_to_minimum<M: Model + Clone>(models: Vec<M>, measures: &[&Field], dimensions: &[&Field]) -> Result<Vec<M>> {
+    let said: Vec<String> = dimensions.iter().map(|d| d.name.clone()).collect();
+    prune_to_minimum_saying(models, measures, dimensions, &said)
+}
+
+/// [`prune_to_minimum`], with the query's dimensions as a refusal names
+/// them. A query's own tables are picked by its measures alone, so the
+/// dimensions it prunes by are none; the ones the person asked for are
+/// still what the refusal has to name, or it says "()" and nothing a
+/// person or an agent can act on.
+pub fn prune_to_minimum_saying<M: Model + Clone>(
+    models: Vec<M>,
+    measures: &[&Field],
+    dimensions: &[&Field],
+    said: &[String],
+) -> Result<Vec<M>> {
     let mut pruned: Vec<M> = Vec::new();
     if measures.is_empty() {
         let first = models.first().cloned().ok_or_else(|| {
@@ -53,11 +68,10 @@ pub fn prune_to_minimum<M: Model + Clone>(models: Vec<M>, measures: &[&Field], d
                 .find(|u| u.has_field(m.id))
                 .cloned()
                 .ok_or_else(|| {
-                    let dims: Vec<&str> = dimensions.iter().map(|d| d.name.as_str()).collect();
                     Error::Resolution(format!(
                         "no table holding the measure {} reaches every dimension of the query ({}); it may need a join path, or the dimensions may belong to different tables",
                         m.name,
-                        dims.join(", ")
+                        said.join(", ")
                     ))
                 })?;
             pruned.push(u);

@@ -640,3 +640,29 @@ fn a_sample_statement_is_planned_once_and_asks_for_two_rows_more() {
     assert_eq!(model.sample_expiry_of(planned, &s.datasource_uid), (zsql_semantic::SampleExpiry::DEFAULT, "default"));
     assert!(model.autosample_of(&s.datasource_uid));
 }
+
+/// A measure no table holding it can take beside the query's
+/// dimensions is refused naming those dimensions, each with the tables
+/// that hold it: a truncated one as much as a plain one. The tables are
+/// picked by the measures alone, and the refusal once named the
+/// dimensions that picking used, which are none: "()".
+#[test]
+fn a_measure_that_reaches_no_dimension_names_the_dimensions_and_their_tables() {
+    let root = std::env::temp_dir().join(format!("zsql-unreached-{}", std::process::id()));
+    presented(&root, PRESENTED).expect("loads");
+    std::fs::write(
+        root.join("models/tbl.chats.yml"),
+        "name: Chats\nphysical_name: chats\ndatasource: wh\ncost: 1\nfields:\n  - type: dimension\n    name: Chat Date\n    data_type: date\n    expression: started_at\n",
+    )
+    .unwrap();
+    let model = Model::from_dir(&root, crate::Trust::Owned, dialects()).expect("loads");
+    for date in [json!({ "field": "Chat Date" }), json!({ "field": "Chat Date", "decorators": [{ "type": "truncate", "grain": "month" }] })]
+    {
+        let e = model
+            .sql(SqlRequest { spec: Some(json!({ "projections": [date, { "field": "Revenue" }] })), expr: None, context: None }, &unlimited)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("reaches every dimension of the query (Chat Date (Chats))"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

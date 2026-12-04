@@ -244,6 +244,15 @@ fn inside_a_project_it_serves_that_project_and_minus_r_reaches_it() {
     let list = run(&["list"]);
     assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
     assert!(String::from_utf8_lossy(&list.stdout).contains("grocery-store"), "{}", String::from_utf8_lossy(&list.stdout));
+    let projects = run(&["projects"]);
+    assert!(projects.status.success(), "{}", String::from_utf8_lossy(&projects.stderr));
+    let said = String::from_utf8_lossy(&projects.stdout);
+    let row = said.lines().find(|l| l.starts_with("grocery-store")).unwrap_or_else(|| panic!("{said}"));
+    assert!(said.starts_with("PROJECT") && row.contains(" main ") && row.contains("sampled") && !row.contains("values"), "{said}");
+    assert!(
+        row.split_whitespace().nth(2).is_some_and(|day| day.len() == 10 && day.as_bytes()[4] == b'-' && day.as_bytes()[7] == b'-'),
+        "when it was deployed: {said}"
+    );
     let status = run(&["status", "-r", "--branch", "main"]);
     assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
     let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
