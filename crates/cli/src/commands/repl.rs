@@ -96,7 +96,7 @@ pub fn run<S: Side>(side: S, context: Option<Value>) -> Result<()> {
                     if rest.is_empty() {
                         println!("usage: .values <dimension>");
                     } else {
-                        show::print_values(&side.borrow_mut().values(rest)?);
+                        show::print_values(&side.borrow_mut().values(rest, &crate::side::ValuesPage::default())?);
                     }
                 }
                 "branch" => {

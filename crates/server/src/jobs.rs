@@ -85,6 +85,9 @@ pub(crate) struct ListQuery {
     datasource: Option<String>,
     #[serde(default)]
     dataset: Option<String>,
+    /// What started a sample job: request, read, refresh or presample.
+    #[serde(default)]
+    origin: Option<String>,
     #[serde(default)]
     since: Option<String>,
     #[serde(default)]
@@ -96,8 +99,11 @@ pub(crate) struct ListQuery {
 }
 
 pub(crate) async fn list(State(app): State<Shared>, Org(org): Org, Search(q): Search<ListQuery>) -> Result<Json<Value>, ApiError> {
-    if let Some(kind) = q.kind.as_deref().filter(|k| !["semantic", "sql", "prep"].contains(k)) {
-        return Err(invalid(format!("type is semantic, sql or prep; it is {kind}")));
+    if let Some(kind) = q.kind.as_deref().filter(|k| !["semantic", "sql", "sample", "prep"].contains(k)) {
+        return Err(invalid(format!("type is semantic, sql, sample or prep; it is {kind}")));
+    }
+    if let Some(origin) = q.origin.as_deref().filter(|o| !["request", "read", "refresh", "presample"].contains(o)) {
+        return Err(invalid(format!("origin is request, read, refresh or presample; it is {origin}")));
     }
     if let Some(status) = q.status.as_deref().filter(|s| !["queued", "running", "succeeded", "failed", "cancelled"].contains(s)) {
         return Err(invalid(format!("status is queued, running, succeeded, failed or cancelled; it is {status}")));
@@ -110,6 +116,7 @@ pub(crate) async fn list(State(app): State<Shared>, Org(org): Org, Search(q): Se
         branch: q.branch,
         datasource_uid: q.datasource,
         dataset: q.dataset,
+        origin: q.origin,
         since: when(q.since.as_deref(), "since")?,
         until: when(q.until.as_deref(), "until")?,
     };
@@ -267,6 +274,8 @@ pub(crate) async fn status(State(app): State<Shared>) -> Result<Json<Value>, Api
             "result_bytes": runs.disk_bytes(),
             "jobs": runs.jobs().totals().map_err(internal)?,
             "requests_dropped": runs.requests_dropped(),
+            "samples": app.samples.status(),
+            "idle": app.idle.status(),
         })))
     })
     .await
@@ -286,6 +295,9 @@ const BODY_KEPT: usize = 4096;
 /// The id a request is logged under, returned in this header.
 pub(crate) const REQUEST_ID: &str = "zsql-request-id";
 
+/// The kind of a read of values in the request log.
+const VALUES: &str = "values";
+
 /// The requests the log keeps: what runs, plans, or asks for a run; by
 /// kind, with the org, project and branch the path names.
 fn kind_of(method: &axum::http::Method, path: &str) -> Option<(&'static str, String, Option<String>, Option<String>)> {
@@ -294,12 +306,18 @@ fn kind_of(method: &axum::http::Method, path: &str) -> Option<(&'static str, Str
         ["orgs", org, rest @ ..] => (org.to_string(), rest),
         rest => (crate::names::DEFAULT_ORG.to_string(), rest),
     };
+    // A read of values is logged only when it waited on a job, which
+    // the layer finds out from its answer.
+    if let (&axum::http::Method::GET, ["projects", p, "branches", b, "values", _]) = (method, rest) {
+        return Some((VALUES, org, Some(p.to_string()), Some(b.to_string())));
+    }
     if method != axum::http::Method::POST {
         return None;
     }
     let (kind, project, branch) = match rest {
         ["projects", p, "branches", b, "run"] => ("run", Some(p), Some(b)),
         ["projects", p, "branches", b, "sql-exec"] => ("sql_exec", Some(p), Some(b)),
+        ["projects", p, "branches", b, "sample"] => ("sample", Some(p), Some(b)),
         ["projects", p, "branches", b, "sql"] => ("plan", Some(p), Some(b)),
         ["projects", p, "branches", b, "blend"] => ("blend", Some(p), Some(b)),
         ["projects", p, "runs"] => ("prep_run", Some(p), None),
@@ -350,6 +368,11 @@ pub(crate) async fn logged(State(app): State<Shared>, req: axum::extract::Reques
     let mut response = next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes.clone()))).await;
     let status = response.status();
     let told = response.extensions().get::<Outcome>().cloned();
+    // A read answered from the sample there is leaves no row: a
+    // dropdown must not push everything else out of the log.
+    if kind == VALUES && told.is_none() {
+        return response;
+    }
     let (outcome, job) = match told {
         Some(o) => (o.outcome, o.job),
         None => (

@@ -138,7 +138,28 @@ pub struct Submit {
     /// when the run ends.
     pub pool_key: Option<String>,
     pub open: Opener,
+    /// For a [`Kind::Sample`]: what started it, and which stored
+    /// sample answers it.
+    pub sample: Option<SampleAsk>,
 }
+
+/// What a sample job is asked under.
+#[derive(Debug, Clone)]
+pub struct SampleAsk {
+    /// `request`, `read`, `refresh` or `presample`.
+    pub origin: &'static str,
+    /// A stored sample older than this, from when its rows were read,
+    /// does not answer.
+    pub expiry: zsql_semantic::SampleExpiry,
+    /// Any stored sample answers, expired or invalidated as it may be:
+    /// what a read asks, which serves a stale one and waits for none.
+    pub stale_ok: bool,
+}
+
+/// Told of each job with a cache key as it ends, by its record, and
+/// with `None` when results were invalidated by table: what holds
+/// samples in memory looks again at that key, or at every key.
+pub type Watcher = Arc<dyn Fn(Option<&Record>) + Send + Sync>;
 
 /// How a request was met.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +217,7 @@ struct Inner {
     pool: Mutex<Vec<Idle>>,
     limits: Limits,
     resolver: Mutex<Option<Resolver>>,
+    watcher: Mutex<Option<Watcher>>,
     state: Mutex<State>,
     /// A job was queued, or a seat freed.
     queued: Condvar,
@@ -275,6 +297,7 @@ impl Runs {
             pool: Mutex::default(),
             limits,
             resolver: Mutex::new(None),
+            watcher: Mutex::new(None),
             state: Mutex::default(),
             queued: Condvar::new(),
             changed: Condvar::new(),
@@ -367,6 +390,8 @@ impl Runs {
             row_count: None,
             cache_key: submit.cache_key,
             dirty: false,
+            sample: false,
+            origin: submit.sample.as_ref().map(|s| s.origin.to_string()),
             tables: submit.tables,
             org_uid: submit.org_uid,
             project_uid: submit.project_uid,
@@ -391,6 +416,7 @@ impl Runs {
         let sealed = submit.secret.as_deref().map(|s| inner.jobs.key().seal(&record.id, s)).transpose()?;
         let cache = submit.cache_ttl;
         let fresh = submit.fresh;
+        let (ask, priority) = (submit.sample, submit.priority);
         // The opener is here before the job is in the table: a worker may
         // claim it the moment it is.
         inner
@@ -398,6 +424,38 @@ impl Runs {
             .openers
             .insert(record.id.clone(), Opened { open: submit.open, pool_key: submit.pool_key, close_first: submit.close_first });
         let written = inner.jobs.write(|tx| {
+            // A sample is found by the key any run of its statement is,
+            // and by its own rule: the newest result there is, a marked
+            // one though dirty or past its `cache_ttl`, judged by the
+            // expiry this request was asked under.
+            if let (Some(key), Kind::Sample) = (record.cache_key.as_deref(), record.kind) {
+                if !fresh {
+                    let stale_ok = ask.as_ref().is_some_and(|a| a.stale_ok);
+                    let expiry = ask.as_ref().map_or(zsql_semantic::SampleExpiry::DEFAULT, |a| a.expiry);
+                    let good = |hit: &Record| {
+                        let sampled = hit.finished_at.as_deref().and_then(crate::engine::parse_rfc3339).unwrap_or(0) as i64;
+                        stale_ok || (!hit.dirty && !expiry.expired(sampled, unix_now() as i64))
+                    };
+                    // Only the newest is the sample: an older one that
+                    // would pass is not served in its place.
+                    if let Some(hit) = Jobs::samples_in(tx, key)?.into_iter().find(|hit| inner.readable(hit)).filter(good) {
+                        Jobs::mark_sample_in(tx, &hit.id)?;
+                        return Ok((Record { sample: true, ..hit }, How::Hit));
+                    }
+                }
+                if let Some(live) = Jobs::in_flight_in(tx, key)?.filter(|live| live.status == Status::Queued || inner.readable_later(live))
+                {
+                    Jobs::hurry_in(tx, &live.id, priority)?;
+                    // A run of the same statement that a sample joins
+                    // is making a sample: marked now, so its result is
+                    // kept as one from the moment it lands, and not
+                    // cleared away at the run's `cache_ttl`.
+                    if live.kind != Kind::Sample {
+                        Jobs::mark_sample_in(tx, &live.id)?;
+                    }
+                    return Ok((live, How::Attached));
+                }
+            }
             if let Some(key) = record.cache_key.as_deref().filter(|_| record.kind == Kind::Semantic) {
                 if !fresh {
                     // A result answers only when it is young enough for
@@ -413,6 +471,9 @@ impl Runs {
                 // A fresh request too: that run is reading the warehouse now.
                 if let Some(live) = Jobs::in_flight_in(tx, key)?.filter(|live| live.status == Status::Queued || inner.readable_later(live))
                 {
+                    // Someone waits on it now: it goes no later than
+                    // their own run would have.
+                    Jobs::hurry_in(tx, &live.id, priority)?;
                     return Ok((live, How::Attached));
                 }
             }
@@ -423,7 +484,7 @@ impl Runs {
                     queued_ms: now,
                     deadline_ms: Some(deadline),
                     cap: submit.max_concurrent,
-                    priority: submit.priority,
+                    priority,
                     dataset: None,
                     ttl: Some(cache),
                     sealed,
@@ -544,7 +605,26 @@ impl Runs {
     /// `tables`, in a project or in all of them: it no longer answers,
     /// and the next request runs. How many were marked.
     pub fn invalidate(&self, org_uid: &str, project_uid: Option<&str>, datasource_uid: &str, tables: &[String]) -> Result<usize> {
-        self.inner.jobs.mark_dirty(org_uid, project_uid, datasource_uid, tables)
+        let n = self.inner.jobs.mark_dirty(org_uid, project_uid, datasource_uid, tables)?;
+        self.inner.watched(None);
+        Ok(n)
+    }
+
+    /// Says who is told when a job with a cache key ends, or results
+    /// are invalidated.
+    pub fn watch_results(&self, watcher: Watcher) {
+        *self.inner.watcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watcher);
+    }
+
+    /// The newest result a sample of `cache_key` may be read from, when
+    /// its rows can be read from here.
+    pub fn sample(&self, cache_key: &str) -> Result<Option<Record>> {
+        Ok(self.inner.jobs.samples(cache_key)?.into_iter().find(|hit| self.inner.readable(hit)))
+    }
+
+    /// How many statements may run at once on this server.
+    pub fn concurrent(&self) -> usize {
+        self.inner.limits.concurrent.max(1)
     }
 
     /// Clears away what no longer answers, now rather than at the next
@@ -607,6 +687,15 @@ impl Inner {
     /// Tells the async waiters on job `id` that it changed.
     fn signal(&self, id: &str) {
         self.jobs.signal(id);
+    }
+
+    /// Tells the watcher a job with a cache key ended, or with `None`
+    /// that results were invalidated.
+    fn watched(&self, ended: Option<&Record>) {
+        let watcher = self.watcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(watcher) = watcher {
+            watcher(ended);
+        }
     }
 
     /// Holds each job running here to its deadline: one past it is told to
@@ -999,7 +1088,20 @@ impl Inner {
             }
             let mut writing = self.store.begin(&record.id)?;
             let asked = Instant::now();
-            let mut streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel, deadline });
+            // A sample is read no further than the rows it was asked
+            // for, whatever its statement returns: a `sample_sql` that
+            // could not be limited in its text is cut here.
+            let most = record.row_limit.filter(|_| record.kind == Kind::Sample);
+            let capped = |src: &mut Box<dyn zsql_datasource::Source>, writing: &mut crate::store::Writing| {
+                let mut sink = Stoppable { sink: writing, cancel, deadline, most, taken: 0, full: false };
+                let streamed = src.stream(&record.sql, &mut sink);
+                if sink.full {
+                    (Ok(()), true)
+                } else {
+                    (streamed, false)
+                }
+            };
+            let (mut streamed, mut cut) = capped(&mut src, &mut writing);
             // A kept connection may have gone stale while it waited. A
             // read that failed on one before it handed anything over is
             // asked again on a new connection. Never a statement that
@@ -1008,19 +1110,21 @@ impl Inner {
             // dead connection fails: a statement that ran to its timeout
             // is not run a second time.
             let nothing_yet = writing.result_schema().is_none() && writing.rows() == 0 && asked.elapsed() < STALE_WITHIN;
-            if let (Err(_), Some(reopen), true, Kind::Semantic) = (&streamed, open.take(), nothing_yet, record.kind) {
+            if let (Err(_), Some(reopen), true, Kind::Semantic | Kind::Sample) = (&streamed, open.take(), nothing_yet, record.kind) {
                 if !stopping() {
                     drop(src);
                     src = reopen(left().unwrap_or(budget).max(Duration::from_millis(1)))?;
                     self.cancellable(id, src.as_ref(), cancel);
                     writing = self.store.begin(&record.id)?;
-                    streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel, deadline });
+                    (streamed, cut) = capped(&mut src, &mut writing);
                 }
             }
             self.lock().cancellers.remove(id);
             // A connection whose statement ran clean is good for another;
             // not one a cancel was sent on, which may land on the next.
-            if let (Ok(()), Some(key), false) = (&streamed, &pool_key, cancel.load(Ordering::SeqCst)) {
+            // Nor one whose read was cut short: the rest of its rows
+            // are still on their way.
+            if let (Ok(()), Some(key), false) = (&streamed, &pool_key, cut || cancel.load(Ordering::SeqCst)) {
                 self.keep(key, src);
             }
             match (streamed, writing.failure()) {
@@ -1075,7 +1179,7 @@ impl Inner {
             Err(_) if self.lock().stopping && cancel.load(Ordering::SeqCst) && !self.jobs.cancel_asked(id)? => {
                 // The server is stopping, nobody asked: a semantic run
                 // that may run once more waits for the next start.
-                if record.kind == Kind::Semantic && attempt < crate::jobs::MAX_ATTEMPTS && !timed_out && self.jobs.requeue(id, attempt)? {
+                if record.kind != Kind::Sql && attempt < crate::jobs::MAX_ATTEMPTS && !timed_out && self.jobs.requeue(id, attempt)? {
                     let _ = std::fs::remove_dir_all(self.store.dir_of(&record.id));
                     tracing::info!(run = %record.id, "a run in progress was queued again for the next start");
                     return Ok(());
@@ -1137,6 +1241,9 @@ impl Inner {
         if record.status == Status::Succeeded && record.cache_key.is_some() {
             self.jobs.supersede(&record)?;
         }
+        if record.cache_key.is_some() {
+            self.watched(Some(&record));
+        }
         Ok(())
     }
 
@@ -1170,7 +1277,15 @@ struct Stoppable<'a> {
     sink: &'a mut dyn Sink,
     cancel: &'a AtomicBool,
     deadline: Option<i64>,
+    /// The most rows it takes, for a job that is capped: a sample.
+    most: Option<u64>,
+    taken: u64,
+    /// Set when it stopped the read at its cap: that read did not fail.
+    full: bool,
 }
+
+/// What a capped sink ends a read with once it has its rows.
+const ENOUGH: &str = "it has the rows it was to read";
 
 impl Stoppable<'_> {
     fn check(&self) -> zsql_datasource::Result<()> {
@@ -1192,7 +1307,25 @@ impl Sink for Stoppable<'_> {
 
     fn batch(&mut self, batch: arrow_array::RecordBatch) -> zsql_datasource::Result<()> {
         self.check()?;
-        self.sink.batch(batch)
+        let Some(most) = self.most else { return self.sink.batch(batch) };
+        let left = most.saturating_sub(self.taken);
+        let rows = batch.num_rows() as u64;
+        if rows < left {
+            self.taken += rows;
+            return self.sink.batch(batch);
+        }
+        // The cap is reached: the rows up to it are kept, and the read
+        // is told to stop where its transport can stop.
+        if left > 0 {
+            self.sink.batch(batch.slice(0, left as usize))?;
+            self.taken = most;
+        }
+        if rows == left {
+            // Exactly its rows: more may follow, or none.
+            return Ok(());
+        }
+        self.full = true;
+        Err(zsql_datasource::Error::Query("run".into(), ENOUGH.into()))
     }
 
     fn affected(&mut self, rows: u64) -> zsql_datasource::Result<()> {

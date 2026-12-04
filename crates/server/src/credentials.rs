@@ -28,7 +28,7 @@ use zsql_semantic::Datasource;
 ///
 /// `query_timeout` is here for a deploy, which may change it and keep
 /// the credential; a request may not send it at all.
-pub(crate) const HOW_IT_IS_USED: [&str; 10] = [
+pub(crate) const HOW_IT_IS_USED: [&str; 12] = [
     "schema",
     "dataset",
     "warehouse",
@@ -39,6 +39,8 @@ pub(crate) const HOW_IT_IS_USED: [&str; 10] = [
     "cache_ttl",
     "query_wait_time",
     "query_timeout",
+    "sample_expiry",
+    "autosample",
 ];
 
 /// What a deploy may change besides and keep the credential: how the

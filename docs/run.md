@@ -22,7 +22,8 @@ Today the planner turns an expression line or a spec into SQL for one
 of thirteen dialects and names the datasource; `zsql-datasource` opens ten
 of those warehouses read-only and runs one statement under a row cap
 that refuses rather than trims; `zsql sample` is the one command that
-runs planned SQL, and it keeps only sampled values. There is no command
+runs planned SQL, and it keeps only sampled values (2026-12-03: it no
+longer does; a server samples, see `docs/sampling.md`). There is no command
 that runs a query and returns its rows, no result on disk, no cache.
 
 This adds `zsql run`, a result store, a cache over it, and `zsql

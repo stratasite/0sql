@@ -6,6 +6,9 @@
 //! Users author expressions in their warehouse's own SQL; this layer only
 //! renders the pieces the planner itself emits.
 
+mod limit;
+pub use limit::Limited;
+
 use serde_yaml::Value;
 use std::collections::BTreeMap;
 use std::path::Path;

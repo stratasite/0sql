@@ -4529,6 +4529,7 @@ name = "zsql-golden"
 version = "0.7.6"
 dependencies = [
  "anyhow",
+ "flate2",
  "regex",
  "serde",
  "serde_json",

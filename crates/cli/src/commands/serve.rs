@@ -130,6 +130,42 @@ impl ServeArgs {
         if let Some(v) = var("ZSQL_CACHE_SWEEP_SECS") {
             cfg.runs.cache_sweep = Duration::from_secs(number(&v, "ZSQL_CACHE_SWEEP_SECS")?.max(1) as u64);
         }
+        // A modeller's sample_sql is run unless turned off.
+        match var("ZSQL_SAMPLE_SQL").as_deref().map(str::trim) {
+            Some("off" | "0" | "false" | "no") => cfg.samples.own_sql = false,
+            Some("on" | "1" | "true" | "yes") | None => {}
+            Some(other) => bail!("ZSQL_SAMPLE_SQL is on or off; it is {other}"),
+        }
+        match var("ZSQL_AUTOSAMPLE").as_deref().map(str::trim) {
+            Some("off" | "0" | "false" | "no") => cfg.samples.autosample = false,
+            Some("on" | "1" | "true" | "yes") | None => {}
+            Some(other) => bail!("ZSQL_AUTOSAMPLE is on or off; it is {other}"),
+        }
+        if let Some(v) = var("ZSQL_SAMPLE_KEEP") {
+            cfg.samples.keep = span(&v, "ZSQL_SAMPLE_KEEP")?;
+        }
+        if let Some(v) = var("ZSQL_SAMPLE_MEMORY") {
+            cfg.samples.memory = zsql_server::sample_memory(&v).map_err(|e| anyhow::anyhow!("ZSQL_SAMPLE_MEMORY: {e}"))?;
+        }
+        if let Some(v) = var("ZSQL_SAMPLE_IDLE") {
+            cfg.samples.idle = span(&v, "ZSQL_SAMPLE_IDLE")?;
+        }
+        // Idle work: on unless turned off, pre-sampling with it.
+        for (name, on) in [("ZSQL_IDLE_WORK", &mut cfg.idle.on), ("ZSQL_IDLE_PRESAMPLING", &mut cfg.idle.presampling)] {
+            match var(name).as_deref().map(str::trim) {
+                Some("off" | "0" | "false" | "no") => *on = false,
+                Some("on" | "1" | "true" | "yes") | None => {}
+                Some(other) => bail!("{name} is on or off; it is {other}"),
+            }
+        }
+        if let Some(v) = var("ZSQL_IDLE_MAX") {
+            cfg.idle.max_window = v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| anyhow::anyhow!("ZSQL_IDLE_MAX is a number, 1 or more; it is {v}"))?;
+        }
         // Data prep: on unless turned off, and bounded.
         match var("ZSQL_DATASETS").as_deref().map(str::trim) {
             Some("off" | "0" | "false" | "no") => cfg.datasets = None,

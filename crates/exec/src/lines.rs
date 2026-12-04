@@ -397,6 +397,14 @@ impl Lines {
         self.each_member(|bytes| unpack(&bytes, &path), emit)
     }
 
+    /// The lines of the first `rows` rows, unpacked a member at a time:
+    /// whole members, so perhaps more rows than asked, and no member
+    /// past the one the last of them is in is read or unpacked.
+    pub fn first_plain(&self, rows: u64, emit: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
+        let path = rows_file(&self.dir);
+        self.members_of(&self.covering(0, rows), |bytes| unpack(&bytes, &path), emit)
+    }
+
     /// The whole result as CSV: a header of the column names, then each
     /// row. Made a member at a time on every core and given to `emit` in
     /// order. Gzipped, each member's CSV is a gzip member of its own, and
@@ -419,8 +427,17 @@ impl Lines {
     /// Each member read in order, worked on by `work` on every core, and
     /// what it made given to `emit` in order. No more than a few members
     /// a core are held at once.
-    fn each_member<T: Send>(&self, work: impl Fn(Vec<u8>) -> Result<T> + Sync, mut emit: impl FnMut(T) -> Result<()>) -> Result<()> {
-        let all = self.covering(0, u64::MAX);
+    fn each_member<T: Send>(&self, work: impl Fn(Vec<u8>) -> Result<T> + Sync, emit: impl FnMut(T) -> Result<()>) -> Result<()> {
+        self.members_of(&self.covering(0, u64::MAX), work, emit)
+    }
+
+    /// [`each_member`](Self::each_member), of the members named.
+    fn members_of<T: Send>(
+        &self,
+        all: &[(Member, u64)],
+        work: impl Fn(Vec<u8>) -> Result<T> + Sync,
+        mut emit: impl FnMut(T) -> Result<()>,
+    ) -> Result<()> {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         for window in all.chunks(threads * 4) {
             let raw = self.read_members(window)?;
@@ -873,6 +890,31 @@ mod tests {
     /// A result opened is read to its end even if it is removed while it
     /// is read, as an evicted or swept one is; and rows that are not the
     /// ones their layout describes are refused at open.
+    /// The first rows of a result are read from the members that hold
+    /// them and no others.
+    #[test]
+    fn the_first_rows_are_read_without_the_rest() {
+        let d = dir("first");
+        write(&d, &numbered(5_000));
+        let lines = Lines::open(&d).unwrap();
+        let read = |rows: u64| {
+            let (mut members, mut text) = (0, Vec::new());
+            lines
+                .first_plain(rows, |piece| {
+                    members += 1;
+                    text.extend_from_slice(&piece);
+                    Ok(())
+                })
+                .unwrap();
+            (members, text.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count())
+        };
+        assert_eq!(read(1_002), (2, 2_000), "the two members the first 1,002 rows are in");
+        assert_eq!(read(1_000), (1, 1_000));
+        assert_eq!(read(1), (1, 1_000));
+        assert_eq!(read(0), (0, 0));
+        assert_eq!(read(u64::MAX), (5, 5_000));
+    }
+
     #[test]
     fn an_open_result_outlives_its_removal() {
         let d = dir("removed");

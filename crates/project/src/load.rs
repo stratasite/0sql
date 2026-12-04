@@ -5,7 +5,6 @@ use zsql_semantic::Snapshot;
 
 use crate::builder::Builder;
 use crate::error::Result;
-use crate::values;
 
 /// A loaded project: the snapshot, with paths formed, and what the loader
 /// noticed but did not refuse.
@@ -14,13 +13,11 @@ pub struct Loaded {
     pub snapshot: Snapshot,
     pub warnings: Vec<String>,
     pub tests: Vec<ProjectTest>,
-    /// Sampled dimension values (`values.jsonl.gz`), when the project has them.
-    pub values: Option<values::ValueCatalog>,
     /// Everything the load depends on, each once, in the order it was
     /// met: every file read, imports included; the directories walked
     /// for model and test files, whose modification time moves when a
     /// file is added or removed; and the optional files (project.yml,
-    /// security.yml, the values file) whether or not they exist, since
+    /// security.yml) whether or not they exist, since
     /// their appearing is a change too. What a watcher stats to know
     /// the model moved, and what a cache would key on.
     pub sources: Vec<PathBuf>,

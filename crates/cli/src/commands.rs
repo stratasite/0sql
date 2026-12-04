@@ -8,7 +8,6 @@ pub(crate) mod deploy;
 pub(crate) mod generate;
 pub(crate) mod repl;
 pub(crate) mod run;
-pub(crate) mod sample;
 pub(crate) mod scaffold;
 #[cfg(feature = "server")]
 pub(crate) mod serve;
@@ -80,10 +79,6 @@ pub(crate) fn run(command: Command, project: Option<PathBuf>) -> Result<()> {
             }
             Some(CatalogWhat::Show { table, json, datasource }) => catalog::show(dir, datasource.as_deref(), &table, json || tty::agent()),
         },
-        Command::Sample { names, datasource, dry_run, budget, yes, json } => sample::run(
-            dir,
-            sample::Options { datasource: datasource.as_deref(), names: &names, dry_run, budget, yes, json: json || tty::agent() },
-        ),
         Command::Generate { relationships: Some(path), infer, datasource, dry_run, .. } => generate::relationships(
             dir,
             generate::RelOptions { path: Some(path.as_str()), infer, datasource: datasource.as_deref(), dry_run },
@@ -168,7 +163,6 @@ pub(crate) fn run(command: Command, project: Option<PathBuf>) -> Result<()> {
             let ok = show::print_deploy(&v);
             if side.origin() == "local" {
                 eprintln!("-- local {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
-                show::next_after_check(&v, &at.project_dir()?);
             }
             if !ok {
                 bail!("tests failed");
@@ -230,12 +224,42 @@ pub(crate) fn run(command: Command, project: Option<PathBuf>) -> Result<()> {
                 Ok(())
             }
         }
-        Command::Values { dim, json, remote } => {
-            let v = Where::with(project, remote).mode()?.side()?.values(&dim)?;
+        Command::Values { dim, q, limit, offset, prefix, json, remote } => {
+            let page = crate::side::ValuesPage { q: q.unwrap_or_default(), prefix, limit, offset, wait: None };
+            let v = Where::with(project, remote).mode()?.side()?.values(&dim, &page)?;
             if json || tty::agent() {
                 show::print_json(&v)
             } else {
                 show::print_values(&v);
+                Ok(())
+            }
+        }
+        Command::Sample { fields, size, expiry, fresh, wait, status, json, remote } => {
+            // A server samples; there is nothing to do here without one.
+            let t = Where::with(project, remote).target(false)?;
+            let branch = remote::branch_path(t.org.as_deref(), &t.uid, &t.branch);
+            let v = if status {
+                if !fields.is_empty() {
+                    anyhow::bail!("--status lists every sample of the branch; give it no fields");
+                }
+                t.client.get(&format!("{branch}/samples"))?
+            } else {
+                if fields.is_empty() {
+                    anyhow::bail!("name the dimensions to sample, or give --status to list the branch's samples");
+                }
+                let mut body = serde_json::json!({ "fields": fields, "fresh": fresh, "wait": wait.unwrap_or(10.0) });
+                if let Some(size) = size {
+                    body["sample_size"] = serde_json::json!(size);
+                }
+                if let Some(expiry) = expiry {
+                    body["expiry"] = serde_json::json!(expiry);
+                }
+                t.client.post(&format!("{branch}/sample"), &body)?
+            };
+            if json || tty::agent() {
+                show::print_json(&v)
+            } else {
+                show::print_samples(&v);
                 Ok(())
             }
         }
@@ -254,7 +278,7 @@ pub(crate) fn run(command: Command, project: Option<PathBuf>) -> Result<()> {
                     d["tables"],
                     d["fields"],
                     d["policies"],
-                    d["values"],
+                    d["sampled"],
                     d["tests"]
                 );
             }

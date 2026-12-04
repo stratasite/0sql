@@ -39,6 +39,12 @@ Acquired with a short timeout; past it the answer is `503 Busy` with
 | explore | explore, fields, and the `fields` and `explore` MCP tools | cores | 1 s |
 | plan | everything else: sql, explain, tables, values, branch summary, projects, removal, `POST /mcp` | cores × 4 | 1 s |
 
+A read of `values` is a plan while it is answered from the sample there
+is. One that has to sample the dimension first takes a seat among the
+runs and gives its plan seat back before it waits, as the MCP tools
+that run a statement do: dropdowns over unsampled dimensions cannot
+fill the seats planning needs.
+
 `/` and `/healthz` take no seat.
 
 The heavy class also runs on `tokio::task::spawn_blocking`, so a deploy

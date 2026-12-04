@@ -1154,7 +1154,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
         }
     }
     if created > 0 || added > 0 {
-        eprintln!("next: zsql check, then zsql sample");
+        eprintln!("next: zsql check");
     }
     // A column asked for by name and already modeled is the request already
     // satisfied, so it is said and nothing fails.

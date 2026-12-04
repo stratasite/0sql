@@ -22,7 +22,6 @@ A new project, start to finish:
   zsql catalog read --schema public     read what the warehouse holds into catalog/
   zsql generate                         pick tables, get a draft model
   zsql check                            make sure it loads
-  zsql sample                           collect values so a question can name one
   zsql run 'revenue by region'          ask it something
 Inside a project, `zsql` alone opens the repl. Every prompt has a flag form, so scripts never wait.";
 
@@ -310,27 +309,6 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// Collect the values of the dimensions marked enable_sampling into samples/values.jsonl.gz. Local only; spends warehouse time.
-    #[command(display_order = 6)]
-    Sample {
-        /// Only these dimensions or tables, by name or uid; every sampled dimension when none.
-        names: Vec<String>,
-        /// Which datasource; every one when unsaid.
-        #[arg(short = 'd', long)]
-        datasource: Option<String>,
-        /// Say what would be run and run nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Refuse before running when more queries than this are needed; 100 when unsaid.
-        #[arg(long)]
-        budget: Option<usize>,
-        /// Run without asking.
-        #[arg(long, short = 'y')]
-        yes: bool,
-        /// Report the plan and the outcome as JSON. Counts only; the values go to the samples file.
-        #[arg(long)]
-        json: bool,
-    },
     /// Run a query on the datasource the planner chooses and keep its rows under ~/.zsql/results. Local only.
     #[command(display_order = 7)]
     Run {
@@ -427,11 +405,48 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// A dimension's sampled values, from samples/values.jsonl.gz.
+    /// A page of a dimension's sampled values, from the server that sampled them.
     #[command(display_order = 15)]
     Values {
         /// The dimension, by name or uid.
         dim: String,
+        /// Keep the values that hold this text, the best match first.
+        q: Option<String>,
+        /// Values on the page; 100 when not said, 10,000 at most.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Values to skip: where the page starts.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Keep the values that start with the text, not all that hold it.
+        #[arg(long)]
+        prefix: bool,
+        /// Print the answer as JSON.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        remote: Remote,
+    },
+    /// Have the server sample dimensions now, or with --status list how each of the branch's samples stands.
+    #[command(display_order = 15)]
+    Sample {
+        /// The dimensions, each by name or uid.
+        fields: Vec<String>,
+        /// Keep this many values in place of each field's sample_size, this once.
+        #[arg(long)]
+        size: Option<i64>,
+        /// A stored sample older than this does not answer: 12h, 1d, weekly, never.
+        #[arg(long)]
+        expiry: Option<String>,
+        /// Read from the warehouse even though a sample would answer.
+        #[arg(long)]
+        fresh: bool,
+        /// Seconds to wait for the samples before answering with their jobs; 60 at most.
+        #[arg(long)]
+        wait: Option<f64>,
+        /// List the branch's samples and sample nothing.
+        #[arg(long, conflicts_with_all = ["size", "expiry", "fresh", "wait"])]
+        status: bool,
         /// Print the answer as JSON.
         #[arg(long)]
         json: bool,
@@ -473,7 +488,7 @@ pub(crate) enum Command {
         #[command(flatten)]
         remote: Remote,
     },
-    /// Deploy the checked-out branch: the model files, tests and sampled values (never secrets).
+    /// Deploy the checked-out branch: the model files and tests (never secrets).
     #[command(display_order = 32)]
     Deploy {
         /// Validate only; the server keeps nothing.
@@ -664,13 +679,14 @@ impl Command {
             | Command::Explore { json, .. }
             | Command::Fields { json, .. }
             | Command::Tables { json, .. }
-            | Command::Values { json, .. } => *json,
+            | Command::Values { json, .. }
+            | Command::Sample { json, .. } => *json,
             Command::Run { format, .. } => format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("json")),
             Command::Results { what: Some(ResultsWhat::Show { format, .. }) } => {
                 format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("json"))
             }
             Command::Results { what: Some(ResultsWhat::List { json }) } => *json,
-            Command::Check { json, .. } | Command::Test { json, .. } | Command::Sample { json, .. } => *json,
+            Command::Check { json, .. } | Command::Test { json, .. } => *json,
             Command::Catalog { what: Some(CatalogWhat::Search { json, .. }), .. }
             | Command::Catalog { what: Some(CatalogWhat::Show { json, .. }), .. }
             | Command::Catalog { what: Some(CatalogWhat::Read { json, .. }), .. }

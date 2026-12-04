@@ -48,6 +48,24 @@ fn app_over(data_dir: &std::path::Path) -> Shared {
 }
 
 fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
+    app_sampling(data_dir, limits, crate::samples::SampleSettings::default())
+}
+
+fn app_sampling(data_dir: &std::path::Path, limits: &crate::RunLimits, samples: crate::samples::SampleSettings) -> Shared {
+    // A test's own jobs wait a moment for a worker on a busy machine:
+    // that is not a warehouse too busy for idle work.
+    let idle = crate::idle::IdleSettings { wait_threshold: std::time::Duration::from_secs(30), ..Default::default() };
+    app_idle(data_dir, limits, samples, idle)
+}
+
+/// An app whose idle work goes by `idle`. Its timer is not started: a
+/// test calls each tick itself.
+fn app_idle(
+    data_dir: &std::path::Path,
+    limits: &crate::RunLimits,
+    samples: crate::samples::SampleSettings,
+    idle: crate::idle::IdleSettings,
+) -> Shared {
     let dialects: &'static Dialects = Box::leak(Box::new(Dialects::builtin()));
     let runs = crate::open_runs(data_dir, limits).unwrap();
     let app = Arc::new(App {
@@ -61,10 +79,13 @@ fn app_with(data_dir: &std::path::Path, limits: &crate::RunLimits) -> Shared {
         default_sql_limit: None,
         max_concurrent_queries: limits.max_concurrent_queries,
         prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir), runs.jobs().clone()).unwrap())),
+        samples: crate::samples::Samples::new(samples),
+        idle: crate::idle::Idle::new(idle),
     });
     // As a server does once its models are loaded.
     reload(&app).unwrap();
     app.runs.resolve_with(crate::exec::resolver(&app)).unwrap();
+    crate::samples::start(&app);
     crate::datasets::start_worker(&app);
     app
 }
@@ -78,6 +99,7 @@ pub(super) fn test_prep_settings(data_dir: &std::path::Path) -> zsql_prep::Setti
 
 mod archive;
 mod datasets;
+mod samples;
 
 /// A status and a JSON body (null when the body is not JSON).
 #[derive(Debug)]
@@ -1579,6 +1601,8 @@ async fn a_default_limit_and_a_datasource_that_keeps_nothing() {
         default_sql_limit: Some(2),
         max_concurrent_queries: 40,
         prep: None,
+        samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
+        idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("limits");
@@ -1703,6 +1727,8 @@ async fn the_tools_that_run_are_offered_only_when_named() {
         default_sql_limit: None,
         max_concurrent_queries: 40,
         prep: None,
+        samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
+        idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("tools");

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use zsql_datasource::CacheTtl;
-use zsql_exec::{reason, run_cache_key, How, Jobs, Kind, Limits, Opened, Record, Runs, SecretKey, Status, Submit, DEFAULT_ORG};
+use zsql_exec::{reason, run_cache_key, How, Jobs, Kind, Limits, Opened, Record, Runs, SampleAsk, SecretKey, Status, Submit, DEFAULT_ORG};
 
 struct Scratch(PathBuf);
 
@@ -76,6 +76,7 @@ impl Scratch {
             secret: None,
             pool_key: None,
             close_first: None,
+            sample: None,
             open: open_sqlite(file),
         }
     }
@@ -531,6 +532,7 @@ fn a_connection_is_kept_for_the_next_run_under_its_key() {
             cache_key: None,
             pool_key: key.map(str::to_string),
             close_first: None,
+            sample: None,
             open: Box::new(move |_| {
                 opened.fetch_add(1, Ordering::SeqCst);
                 Ok(Box::new(Counted { fail_next, slowly }) as Box<dyn zsql_datasource::Source>)
@@ -718,4 +720,280 @@ fn a_job_left_running_with_nothing_running_it_is_ended() {
     assert_eq!((ended.status, ended.reason.as_deref()), (Status::Failed, Some(reason::INTERNAL)), "{ended:?}");
     assert_eq!(runs.get(&long.id).unwrap().unwrap().status, Status::Running, "a job a worker holds is left alone");
     runs.cancel(&long.id).unwrap();
+}
+
+// --- samples ------------------------------------------------------
+
+const VALUES: &str = "SELECT name, count(*) AS n FROM t GROUP BY name ORDER BY n DESC LIMIT 11";
+
+fn sample_of(scratch: &Scratch, sql: &str, stale_ok: bool) -> Submit {
+    Submit {
+        kind: Kind::Sample,
+        sample: Some(SampleAsk { origin: "request", expiry: zsql_semantic::SampleExpiry::DEFAULT, stale_ok }),
+        ..scratch.submit(sql)
+    }
+}
+
+/// A sample is a result under the key any run of its statement has: a
+/// second request is answered by the first's rows and carries when
+/// they were read, a run of the same text is answered by the sample,
+/// and a fresh one reads again and takes the mark over.
+#[test]
+fn a_sample_is_a_result_found_by_the_key_of_its_statement() {
+    let scratch = Scratch::new("sample");
+    let runs = scratch.runs(4);
+    let (first, how) = runs.submit(sample_of(&scratch, VALUES, false)).unwrap();
+    assert_eq!((how, first.kind, first.origin.as_deref()), (How::Started, Kind::Sample, Some("request")));
+    let done = runs.wait(&first.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!(done.status, Status::Succeeded, "{done:?}");
+    assert!(done.sample, "what a sample job made is marked as it ends");
+
+    let (hit, how) = runs.submit(sample_of(&scratch, VALUES, false)).unwrap();
+    assert_eq!((how, &hit.id, &hit.finished_at), (How::Hit, &done.id, &done.finished_at), "the stored one, as old as its rows");
+    let (run, how) = runs.submit(scratch.submit(VALUES)).unwrap();
+    assert_eq!((how, &run.id), (How::Hit, &done.id), "a run of the same text is answered by the sample");
+
+    let row = runs.jobs().row(&done.id).unwrap().unwrap();
+    let key = done.cache_key.clone().unwrap();
+    assert_eq!(
+        (row.kind.as_str(), row.sample.as_deref(), row.origin.as_deref()),
+        ("sample", Some(&*zsql_exec::sample_id(&key)), Some("request"))
+    );
+    assert!(zsql_exec::sample_id(&key).starts_with("s-") && zsql_exec::sample_id(&key).len() == 22);
+    let filter = zsql_exec::JobFilter { kind: Some("sample".into()), origin: Some("request".into()), ..Default::default() };
+    assert_eq!(runs.jobs().list(DEFAULT_ORG, &filter, None, 10).unwrap().len(), 1);
+    let none = zsql_exec::JobFilter { origin: Some("presample".into()), ..Default::default() };
+    assert!(runs.jobs().list(DEFAULT_ORG, &none, None, 10).unwrap().is_empty());
+
+    let (fresh, how) = runs.submit(Submit { fresh: true, ..sample_of(&scratch, VALUES, false) }).unwrap();
+    assert_eq!(how, How::Started, "fresh reads again whatever is there");
+    let fresh = runs.wait(&fresh.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert!(fresh.sample && fresh.id != done.id);
+    let found = runs.sample(&key).unwrap().unwrap();
+    assert_eq!(found.id, fresh.id, "the newest is the sample");
+    // The one it replaced gives the mark up, once the new one has landed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while runs.get(&done.id).unwrap().unwrap().sample {
+        assert!(std::time::Instant::now() < deadline, "the old sample kept its mark");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// And the other way: a result a run made answers a request for the
+/// sample of the same statement, and is kept as one from then on.
+#[test]
+fn a_runs_result_answers_a_sample_and_becomes_one() {
+    let scratch = Scratch::new("sample-from-run");
+    let runs = scratch.runs(4);
+    let (run, _) = runs.submit(scratch.submit(VALUES)).unwrap();
+    let run = runs.wait(&run.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert!(!run.sample, "a run's result is not a sample until one reads it");
+    let (hit, how) = runs.submit(sample_of(&scratch, VALUES, false)).unwrap();
+    assert_eq!((how, &hit.id, &hit.finished_at, hit.sample), (How::Hit, &run.id, &run.finished_at, true));
+    assert!(runs.get(&run.id).unwrap().unwrap().sample);
+    let known = runs.jobs().sample_row(run.cache_key.as_deref().unwrap()).unwrap().unwrap();
+    assert_eq!((known.project_uid.as_str(), known.reads, known.dropped_at), ("shop", 0, None));
+    // A run made again takes the mark with it: the key has one sample.
+    let (again, _) = runs.submit(Submit { fresh: true, ..scratch.submit(VALUES) }).unwrap();
+    let again = runs.wait(&again.id, Duration::from_secs(20)).unwrap().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while runs.sample(again.cache_key.as_deref().unwrap()).unwrap().is_none_or(|s| !(s.id == again.id && s.sample)) {
+        assert!(std::time::Instant::now() < deadline, "the mark did not move to the newer result");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A request for a sample whose statement is already being read joins
+/// that job, whatever kind of job it is, fresh or not.
+#[test]
+fn a_sample_joins_a_job_in_flight_for_its_statement() {
+    let scratch = Scratch::new("sample-join");
+    let runs = scratch.runs(4);
+    let (first, how) = runs.submit(sample_of(&scratch, LONG, false)).unwrap();
+    assert_eq!(how, How::Started);
+    let (second, how) = runs.submit(sample_of(&scratch, LONG, false)).unwrap();
+    assert_eq!((how, &second.id), (How::Attached, &first.id));
+    let (fresh, how) = runs.submit(Submit { fresh: true, ..sample_of(&scratch, LONG, false) }).unwrap();
+    assert_eq!((how, &fresh.id), (How::Attached, &first.id), "a fresh one joins too: that job is reading now");
+    let (run, how) = runs.submit(scratch.submit(LONG)).unwrap();
+    assert_eq!((how, &run.id), (How::Attached, &first.id), "and so does a run of the same text");
+    assert_eq!(runs.jobs().list(DEFAULT_ORG, &zsql_exec::JobFilter::default(), None, 10).unwrap().len(), 1, "one job for all four");
+    runs.cancel(&first.id).unwrap();
+    until(&runs, &first.id, Status::Cancelled);
+}
+
+/// A sample that joins a run of its statement makes that run's result
+/// the sample: kept past the run's `cache_ttl`, where the sweep would
+/// have cleared it away from under whoever reads the sample next.
+#[test]
+fn a_run_a_sample_joined_makes_a_sample() {
+    let scratch = Scratch::new("sample-joins-run");
+    let runs = scratch.runs(1);
+    let short = |s: Submit| Submit { cache_ttl: CacheTtl::For(Duration::from_secs(1)), ..s };
+    let (long, _) = runs.submit(scratch.submit(LONG)).unwrap();
+    until(&runs, &long.id, Status::Running);
+    let (run, how) = runs.submit(short(scratch.submit(VALUES))).unwrap();
+    assert_eq!((how, run.kind), (How::Started, Kind::Semantic));
+    let (joined, how) = runs.submit(short(sample_of(&scratch, VALUES, false))).unwrap();
+    assert_eq!((how, &joined.id), (How::Attached, &run.id));
+    runs.cancel(&long.id).unwrap();
+    let done = runs.wait(&run.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!((done.status, done.kind), (Status::Succeeded, Kind::Semantic), "{done:?}");
+    assert!(done.sample, "the run's result is the sample the request asked for");
+    let key = done.cache_key.clone().unwrap();
+    assert!(runs.jobs().sample_row(&key).unwrap().is_some());
+    std::thread::sleep(Duration::from_millis(2100));
+    runs.sweep().unwrap();
+    assert!(runs.rows(&done).is_ok(), "its rows outlive the run's cache_ttl");
+    assert_eq!(runs.sample(&key).unwrap().map(|s| s.id), Some(done.id.clone()));
+    // A run that nothing joined still goes at its cache_ttl.
+    let (plain, _) = runs.submit(short(scratch.submit("SELECT id FROM t WHERE id < 5"))).unwrap();
+    let plain = runs.wait(&plain.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert!(!plain.sample);
+}
+
+/// A sample job is read no further than the rows it was asked for,
+/// whatever its statement returns; a run's row limit is its
+/// statement's to keep, and cuts nothing here.
+#[test]
+fn a_sample_job_stops_at_its_row_limit() {
+    let scratch = Scratch::new("sample-cap");
+    let runs = scratch.runs(4);
+    let all = "SELECT id, name FROM t ORDER BY id";
+    let (cut, _) = runs.submit(Submit { row_limit: Some(12), ..sample_of(&scratch, all, false) }).unwrap();
+    let cut = runs.wait(&cut.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!((cut.status, cut.row_count), (Status::Succeeded, Some(12)), "{cut:?}");
+    let lines = zsql_exec::Lines::open(&runs.rows(&cut).unwrap()).unwrap();
+    assert_eq!(lines.rows(), 12);
+    // One that returns no more than its limit is whole.
+    let few = "SELECT id FROM t WHERE id < 12 ORDER BY id";
+    let (whole, _) = runs.submit(Submit { row_limit: Some(12), ..sample_of(&scratch, few, false) }).unwrap();
+    assert_eq!(runs.wait(&whole.id, Duration::from_secs(20)).unwrap().unwrap().row_count, Some(12));
+    let (run, _) = runs.submit(Submit { row_limit: Some(12), ..scratch.submit("SELECT id FROM t") }).unwrap();
+    assert_eq!(runs.wait(&run.id, Duration::from_secs(20)).unwrap().unwrap().row_count, Some(5_000));
+    // The connection a cut read was on still works for the next.
+    let (next, _) = runs.submit(Submit { row_limit: Some(3), ..sample_of(&scratch, "SELECT name FROM t", false) }).unwrap();
+    assert_eq!(runs.wait(&next.id, Duration::from_secs(20)).unwrap().unwrap().row_count, Some(3));
+}
+
+/// A job waiting behind others' goes no later than the most urgent
+/// request that has joined it.
+#[test]
+fn joining_a_queued_job_hurries_it() {
+    let scratch = Scratch::new("sample-hurry");
+    let runs = scratch.runs(1);
+    let (long, _) = runs.submit(scratch.submit(LONG)).unwrap();
+    until(&runs, &long.id, Status::Running);
+    let (queued, how) = runs.submit(Submit { priority: 2, ..sample_of(&scratch, VALUES, false) }).unwrap();
+    assert_eq!(how, How::Started);
+    // Background work that would go first, and takes a while.
+    let other = format!("{LONG} LIMIT 3999999");
+    let (other, _) = runs.submit(Submit { priority: 1, ..scratch.submit(&other) }).unwrap();
+    // A reader joins the idle job: it now goes before the background one.
+    let (joined, how) = runs.submit(sample_of(&scratch, VALUES, true)).unwrap();
+    assert_eq!((how, &joined.id), (How::Attached, &queued.id));
+    runs.cancel(&long.id).unwrap();
+    let first = runs.wait(&queued.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!(first.status, Status::Succeeded, "{first:?}");
+    assert_ne!(runs.get(&other.id).unwrap().unwrap().status, Status::Succeeded, "the joined job ran before the background one");
+    runs.cancel(&other.id).unwrap();
+}
+
+/// A marked result outlives its `cache_ttl`: a run no longer finds it,
+/// the sweep leaves its rows, and a sample read still does. An
+/// unmarked one of the same age is cleared away.
+#[test]
+fn a_sample_outlives_its_cache_ttl() {
+    let scratch = Scratch::new("sample-ttl");
+    let runs = scratch.runs(4);
+    let short = |s: Submit| Submit { cache_ttl: CacheTtl::For(Duration::from_secs(1)), ..s };
+    let (kept, _) = runs.submit(short(sample_of(&scratch, VALUES, false))).unwrap();
+    let kept = runs.wait(&kept.id, Duration::from_secs(20)).unwrap().unwrap();
+    let (plain, _) = runs.submit(short(scratch.submit("SELECT id FROM t WHERE id < 9"))).unwrap();
+    let plain = runs.wait(&plain.id, Duration::from_secs(20)).unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(2100));
+    runs.sweep().unwrap();
+    assert!(runs.rows(&kept).is_ok(), "the sample's rows are still there");
+    assert!(runs.rows(&plain).is_err(), "a run's rows of the same age are not");
+    assert!(runs.jobs().cached(kept.cache_key.as_deref().unwrap()).unwrap().is_none(), "past its cache_ttl it answers no run");
+    let (hit, how) = runs.submit(short(sample_of(&scratch, VALUES, false))).unwrap();
+    assert_eq!((how, &hit.id), (How::Hit, &kept.id), "and still answers a sample");
+    // Forgetting old jobs leaves a sample's job.
+    assert_eq!(runs.jobs().prune(Duration::ZERO).unwrap(), 1);
+    assert!(runs.get(&kept.id).unwrap().is_some() && runs.get(&plain.id).unwrap().is_none());
+}
+
+/// A sample a table change made dirty is stale, not gone: a run skips
+/// it, a read that takes a stale one is answered by it, and a request
+/// that wants a good one reads again.
+#[test]
+fn a_dirty_sample_is_still_found() {
+    let scratch = Scratch::new("sample-dirty");
+    let runs = scratch.runs(4);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let told = seen.clone();
+    runs.watch_results(Arc::new(move |ended: Option<&Record>| told.lock().unwrap().push(ended.and_then(|r| r.cache_key.clone()))));
+    let (made, _) = runs.submit(sample_of(&scratch, VALUES, false)).unwrap();
+    let made = runs.wait(&made.id, Duration::from_secs(20)).unwrap().unwrap();
+    let key = made.cache_key.clone().unwrap();
+    assert_eq!(runs.invalidate(DEFAULT_ORG, None, "wh", &["t".to_string()]).unwrap(), 1);
+    runs.sweep().unwrap();
+    let stale = runs.sample(&key).unwrap().expect("a dirty sample is still the sample");
+    assert!(stale.dirty && stale.sample && runs.rows(&stale).is_ok());
+    assert_eq!(runs.jobs().dirty_samples(DEFAULT_ORG, "wh", &["t".to_string()]).unwrap(), vec![key.clone()]);
+    assert!(runs.jobs().cached(&key).unwrap().is_none(), "it answers no run");
+    let (hit, how) = runs.submit(sample_of(&scratch, VALUES, true)).unwrap();
+    assert_eq!((how, &hit.id), (How::Hit, &made.id));
+    let (again, how) = runs.submit(sample_of(&scratch, VALUES, false)).unwrap();
+    assert_eq!(how, How::Started, "a request that wants a good one reads again");
+    runs.wait(&again.id, Duration::from_secs(20)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let told = seen.lock().unwrap().clone();
+        if told.iter().filter(|k| k.as_deref() == Some(key.as_str())).count() == 2 && told.contains(&None) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the watcher was told of {told:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A sample is judged by the expiry it is asked under, from when its
+/// rows were read; and one nobody reads is dropped: it loses its mark,
+/// and its row remembers that the key once had a sample.
+#[test]
+fn a_sample_expires_by_who_asks_and_is_dropped_when_unread() {
+    let scratch = Scratch::new("sample-expiry");
+    let runs = scratch.runs(4);
+    let (made, _) = runs.submit(sample_of(&scratch, VALUES, false)).unwrap();
+    let made = runs.wait(&made.id, Duration::from_secs(20)).unwrap().unwrap();
+    let key = made.cache_key.clone().unwrap();
+    // Two hours old, as the file says.
+    let db = rusqlite::Connection::open(scratch.0.join("jobs.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute("UPDATE jobs SET finished_at = finished_at - 7200000 WHERE id = ?1", [&made.id]).unwrap();
+    let under = |expiry: &str| Submit {
+        sample: Some(SampleAsk { origin: "request", expiry: zsql_semantic::SampleExpiry::parse(expiry).unwrap(), stale_ok: false }),
+        ..sample_of(&scratch, VALUES, false)
+    };
+    let (hit, how) = runs.submit(under("3h")).unwrap();
+    assert_eq!((how, &hit.id), (How::Hit, &made.id));
+    let (hit, how) = runs.submit(under("never")).unwrap();
+    assert_eq!((how, &hit.id), (How::Hit, &made.id));
+    let (newer, how) = runs.submit(under("hourly")).unwrap();
+    assert_eq!(how, How::Started, "older than an hour, it does not answer one who asks hourly");
+    let newer = runs.wait(&newer.id, Duration::from_secs(20)).unwrap().unwrap();
+
+    runs.jobs().note_reads(&[(key.clone(), zsql_exec::now_ms(), 3)]).unwrap();
+    assert_eq!(runs.jobs().sample_row(&key).unwrap().unwrap().reads, 3);
+    assert!(runs.jobs().drop_unread(zsql_exec::now_ms() - 60_000).unwrap().is_empty(), "read a moment ago");
+    assert_eq!(runs.jobs().drop_unread(zsql_exec::now_ms() + 60_000).unwrap(), vec![key.clone()]);
+    assert!(!runs.get(&newer.id).unwrap().unwrap().sample);
+    let row = runs.jobs().sample_row(&key).unwrap().unwrap();
+    assert!(row.dropped_at.is_some(), "{row:?}");
+    assert!(runs.jobs().drop_unread(zsql_exec::now_ms() + 60_000).unwrap().is_empty(), "dropped once");
+    // Sampled again, it is a sample again.
+    let (back, how) = runs.submit(sample_of(&scratch, VALUES, false)).unwrap();
+    assert_eq!((how, &back.id), (How::Hit, &newer.id), "its result still answers, and is marked again");
+    assert_eq!(runs.jobs().sample_row(&key).unwrap().unwrap().dropped_at, None);
 }

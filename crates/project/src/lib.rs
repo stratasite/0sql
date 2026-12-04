@@ -22,7 +22,6 @@ mod builder;
 mod error;
 mod load;
 mod uid;
-pub mod values;
 mod yaml;
 
 #[cfg(test)]

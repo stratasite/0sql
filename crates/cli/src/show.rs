@@ -207,23 +207,61 @@ pub fn print_tables(v: &Value) {
 }
 
 pub fn print_values(v: &Value) {
-    if let Some(r) = v.get("range") {
+    let name = v["name"].as_str().or(v["field"].as_str()).unwrap_or("");
+    // A read that started the sample and did not wait it out.
+    if v["status"] == "sampling" {
         println!(
-            "{:<40} {} .. {}  (distinct {})",
-            v["uid"].as_str().unwrap_or(""),
-            r["min"].as_str().unwrap_or(""),
-            r["max"].as_str().unwrap_or(""),
-            v["distinct"]
+            "{name:<40} is being sampled (job {}): ask again in a moment",
+            v["job"]["id"].as_str().or(v["job"].as_str()).unwrap_or("")
         );
         return;
     }
     let values = v["values"].as_array().cloned().unwrap_or_default();
-    println!("{:<40} {} of {} values", v["uid"].as_str().unwrap_or(""), values.len(), v["distinct"]);
-    for x in values.iter().take(20) {
-        println!("    {:<60} {}", x["v"].as_str().unwrap_or(""), x["n"]);
+    let (offset, matched) = (v["offset"].as_u64().unwrap_or(0), v["matched"].as_u64().unwrap_or(values.len() as u64));
+    let range = if values.is_empty() { "none".to_string() } else { format!("{}-{}", offset + 1, offset + values.len() as u64) };
+    let whole = if v["complete"] == true { "every value" } else { "the most frequent" };
+    let stale = if v["status"] == "stale" { ", stale" } else { "" };
+    println!("{name:<40} {range} of {matched} ({whole}; sampled {}{stale})", v["sampled_at"].as_str().unwrap_or("?"));
+    for x in &values {
+        let value = x[0].as_str().map_or_else(|| x[0].to_string(), str::to_string);
+        match x[1].as_i64() {
+            Some(n) => println!("    {value:<60} {n}"),
+            None => println!("    {value}"),
+        }
     }
-    if values.len() > 20 {
-        println!("    ... {} more", values.len() - 20);
+    if let Some(next) = v["next_offset"].as_u64() {
+        println!("    ... more: --offset {next}");
+    }
+}
+
+/// The samples of a request or of a branch, a line for each field.
+pub fn print_samples(v: &Value) {
+    for s in v["samples"].as_array().into_iter().flatten() {
+        let field = s["field"].as_str().unwrap_or("");
+        let status = s["status"].as_str().unwrap_or("");
+        let mut said = Vec::new();
+        if let Some(how) = s["how"].as_str() {
+            said.push(how.to_string());
+        }
+        if let Some(n) = s["values"].as_u64() {
+            said.push(format!("{n} values{}", if s["complete"] == false { ", the most frequent" } else { "" }));
+        }
+        if let Some(at) = s["sampled_at"].as_str() {
+            said.push(format!("sampled {at}"));
+        }
+        if let Some(why) = s["stale_because"].as_str() {
+            said.push(why.to_string());
+        }
+        if let Some(job) = s["pending_job"].as_str().or(s["job"].as_str()).filter(|_| !matches!(status, "fresh" | "stale" | "succeeded")) {
+            said.push(format!("job {job}"));
+        }
+        if let Some(why) = s["why"].as_str().or(s["error"].as_str()).or(s["last_error"].as_str()) {
+            said.push(why.to_string());
+        }
+        println!("{field:<40} {status:<10} {}", said.join(", "));
+    }
+    if let Some(id) = v["id"].as_str().filter(|_| v["status"] == "running") {
+        println!("still sampling: `zsql sample --status` shows how each stands (jobs {id})");
     }
 }
 
@@ -240,7 +278,7 @@ pub fn print_deploy(v: &Value) -> bool {
         v["joins"],
         v["paths"],
         v["policies"],
-        v["values"]
+        v["sampled"]
     );
     for w in v["warnings"].as_array().into_iter().flatten() {
         println!("warning: {}", w.as_str().unwrap_or(""));
@@ -304,33 +342,4 @@ pub fn print_tests(t: &Value) -> bool {
 
 fn indent(s: &str) -> String {
     s.lines().map(|l| format!("       {l}")).collect::<Vec<_>>().join("\n")
-}
-
-/// After a local `check`: the one next step, when there is one. A
-/// model that marks dimensions for sampling and has no sample file yet
-/// is told the command; the rest is quiet.
-pub fn next_after_check(v: &Value, project: &crate::config::Project) {
-    let sampled = v["values"].as_u64().unwrap_or(0);
-    let has_file = project.dir.join("samples").join(zsql_project::values::FILE_NAME).exists();
-    if sampled > 0 || has_file {
-        return;
-    }
-    let mut declares = false;
-    let mut stack = vec![project.dir.join("models")];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "yml" || x == "yaml")
-                && std::fs::read_to_string(&p).is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("enable_sampling: true")))
-            {
-                declares = true;
-            }
-        }
-    }
-    if declares {
-        eprintln!("next: zsql sample (the model marks dimensions for sampling and none is sampled yet)");
-    }
 }

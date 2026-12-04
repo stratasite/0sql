@@ -299,7 +299,7 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// RFC 3339 at second precision, the same arithmetic the catalog uses.
-pub(crate) fn rfc3339(secs: u64) -> String {
+pub fn rfc3339(secs: u64) -> String {
     let (y, m, d, hh, mm, ss) = civil_time(secs);
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }

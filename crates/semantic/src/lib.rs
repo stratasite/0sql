@@ -7,10 +7,12 @@
 //! scoreboard can plan over either. [`SemanticModel`] is the indexed, validated
 //! in-memory form the planner works against.
 
+pub mod expiry;
 pub mod model;
 pub mod presentation;
 pub mod snapshot;
 
+pub use expiry::{ExpiryUnit, SampleExpiry};
 pub use model::{BuildError, SemanticModel};
 pub use snapshot::{
     default_sample_size, BranchRef, Cardinality, DataType, Datasource, Exclusion, ExclusionScope, ExclusionType, Expression, Field,

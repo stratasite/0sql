@@ -116,10 +116,26 @@ const MIGRATIONS: &[&str] = &[
         parts TEXT NOT NULL,
         created_at INTEGER NOT NULL
     );",
+    // 5: samples. A result kept as a dimension's sample is marked, and
+    // a sample job says what started it. `samples` is what is known of
+    // each sample beyond its result: when it was last read and how
+    // often, and when it was dropped for not being read; its row
+    // outlives the result, so a key that once had a sample is known.
+    "ALTER TABLE results ADD COLUMN sample INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE results ADD COLUMN origin TEXT;
+    CREATE INDEX results_sample ON results (cache_key) WHERE sample = 1;
+    CREATE TABLE samples (
+        cache_key TEXT PRIMARY KEY,
+        org_uid TEXT NOT NULL,
+        project_uid TEXT NOT NULL,
+        last_read_at INTEGER NOT NULL,
+        reads INTEGER NOT NULL DEFAULT 0,
+        dropped_at INTEGER
+    );",
 ];
 
 /// The job types a statement is.
-pub(crate) const STATEMENTS: [&str; 2] = ["semantic", "sql"];
+pub(crate) const STATEMENTS: [&str; 3] = ["semantic", "sql", "sample"];
 
 /// How many times a job may be taken in all: once, and once more after
 /// a restart. A job that takes the server down twice is not taken again.
@@ -266,6 +282,27 @@ pub(crate) struct NewJob<'a> {
     pub sealed: Option<Vec<u8>>,
 }
 
+/// What is known of a sample beyond its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleRow {
+    pub cache_key: String,
+    pub org_uid: String,
+    pub project_uid: String,
+    /// Milliseconds since the epoch.
+    pub last_read_at: i64,
+    pub reads: u64,
+    pub dropped_at: Option<i64>,
+}
+
+/// A sample as a list shows it: its result, and how it has been read.
+#[derive(Debug, Clone)]
+pub struct SampleEntry {
+    pub record: Record,
+    pub result_bytes: Option<u64>,
+    pub last_read_at: Option<i64>,
+    pub reads: u64,
+}
+
 /// A data prep run to record as queued.
 pub struct NewPrep<'a> {
     pub id: &'a str,
@@ -338,6 +375,12 @@ pub struct JobRow {
     /// Whether a cancel would do anything: it is queued, or running and
     /// not yet asked to stop.
     pub cancellable: bool,
+    /// The sample a `sample` job reads, as its id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample: Option<String>,
+    /// What started a `sample` job.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// What a list of jobs is narrowed to.
@@ -350,6 +393,8 @@ pub struct JobFilter {
     pub branch: Option<String>,
     pub datasource_uid: Option<String>,
     pub dataset: Option<String>,
+    /// What started a sample job.
+    pub origin: Option<String>,
     /// Queued at or after, in milliseconds.
     pub since: Option<i64>,
     /// Queued before, in milliseconds.
@@ -382,7 +427,8 @@ fn db(e: rusqlite::Error) -> Error {
 
 const RECORD_COLUMNS: &str = "j.id, j.type, j.status, j.reason, j.error, j.attempts, j.parent_id, j.org_uid, j.project_uid, j.branch, \
      j.datasource_uid, j.hostname, j.queued_at, j.started_at, j.finished_at, j.deadline_at, j.cancelled_at, j.updated_at, \
-     r.cache_key, r.dirty, r.expires_at, r.tables, r.sql, r.spec, r.expr, r.row_limit, r.row_count, r.object_store_path, r.presentation";
+     r.cache_key, r.dirty, r.expires_at, r.tables, r.sql, r.spec, r.expr, r.row_limit, r.row_count, r.object_store_path, r.presentation, \
+     r.sample, r.origin";
 
 fn record_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     let kind: String = row.get(1)?;
@@ -395,6 +441,7 @@ fn record_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
         kind: match kind.as_str() {
             "semantic" => Kind::Semantic,
             "sql" => Kind::Sql,
+            "sample" => Kind::Sample,
             other => return Err(text(format!("jobs.type is {other:?}, not a statement"))),
         },
         status: status_of(&status).ok_or_else(|| text(format!("jobs.status is {status:?}")))?,
@@ -416,6 +463,8 @@ fn record_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
         updated_at: said(row.get(17)?),
         cache_key: row.get(18)?,
         dirty: row.get::<_, i64>(19)? != 0,
+        sample: row.get::<_, i64>(29)? != 0,
+        origin: row.get(30)?,
         expires_at: row.get::<_, Option<i64>>(20)?.map(|ms| if ms >= never_ms() { NEVER_EXPIRES.to_string() } else { said(ms) }),
         tables: serde_json::from_str(&tables).map_err(|e| text(e.to_string()))?,
         sql: row.get(22)?,
@@ -440,7 +489,8 @@ pub(crate) fn status_of(s: &str) -> Option<Status> {
 }
 
 const ROW_COLUMNS: &str = "j.seq, j.id, j.type, j.status, j.reason, j.error, j.attempts, j.parent_id, j.org_uid, j.project_uid, j.branch, \
-     j.datasource_uid, j.dataset, j.queued_at, j.started_at, j.finished_at, j.deadline_at, j.cancelled_at, r.row_count, r.result_bytes";
+     j.datasource_uid, j.dataset, j.queued_at, j.started_at, j.finished_at, j.deadline_at, j.cancelled_at, r.row_count, r.result_bytes, \
+     r.cache_key, r.origin";
 
 fn row_of(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<JobRow> {
     let status: String = row.get(3)?;
@@ -448,10 +498,14 @@ fn row_of(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<JobRow> {
     let started: Option<i64> = row.get(14)?;
     let finished: Option<i64> = row.get(15)?;
     let cancelled: Option<i64> = row.get(17)?;
+    let kind: String = row.get(2)?;
+    let sample = kind == "sample";
     Ok(JobRow {
         seq: row.get(0)?,
         id: row.get(1)?,
-        kind: row.get(2)?,
+        sample: row.get::<_, Option<String>>(20)?.filter(|_| sample).map(|key| crate::record::sample_id(&key)),
+        origin: row.get::<_, Option<String>>(21)?.filter(|_| sample),
+        kind,
         cancellable: status == "queued" || (status == "running" && cancelled.is_none()),
         queue_ms: match (started, status.as_str()) {
             (Some(s), _) => Some(s - queued),
@@ -603,7 +657,8 @@ impl Jobs {
             e => db(e),
         })?;
         tx.execute(
-            "INSERT INTO results (job_id, cache_key, tables, sql, spec, expr, row_limit, ttl, presentation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO results (job_id, cache_key, tables, sql, spec, expr, row_limit, ttl, presentation, origin) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 r.id,
                 r.cache_key,
@@ -617,6 +672,7 @@ impl Jobs {
                     zsql_datasource::CacheTtl::For(d) => d.as_secs() as i64,
                 }),
                 r.presentation.as_ref().map(serde_json::to_string).transpose()?,
+                r.origin,
             ],
         )
         .map_err(db)?;
@@ -680,6 +736,250 @@ impl Jobs {
 
     pub fn in_flight(&self, cache_key: &str) -> Result<Option<Record>> {
         Jobs::in_flight_in(&self.read(), cache_key)
+    }
+
+    // --- samples ----------------------------------------------------
+
+    /// The results a sample of `cache_key` may be read from, newest
+    /// first: one marked as a sample, dirty or expired as it may be,
+    /// or one any run made that still answers.
+    pub(crate) fn samples_in(conn: &Connection, cache_key: &str) -> Result<Vec<Record>> {
+        let mut st = conn
+            .prepare_cached(&format!(
+                "SELECT {RECORD_COLUMNS} FROM jobs j JOIN results r ON r.job_id = j.id \
+                 WHERE r.cache_key = ?1 AND j.status = 'succeeded' AND (r.sample = 1 OR (r.dirty = 0 AND r.expires_at > ?2)) \
+                 ORDER BY j.finished_at DESC, j.seq DESC LIMIT 8"
+            ))
+            .map_err(db)?;
+        let rows = st.query_map(params![cache_key, now_ms()], record_of).map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+    }
+
+    /// `samples_in`, read on the reader.
+    pub fn samples(&self, cache_key: &str) -> Result<Vec<Record>> {
+        Jobs::samples_in(&self.read(), cache_key)
+    }
+
+    /// Marks a result as a sample, so it is kept as one, and notes the
+    /// sample as read now: a sample is known from the moment it is one.
+    pub(crate) fn mark_sample_in(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+        tx.execute("UPDATE results SET sample = 1 WHERE job_id = ?1 AND sample = 0", [id]).map_err(db)?;
+        tx.execute(
+            "INSERT INTO samples (cache_key, org_uid, project_uid, last_read_at, reads) \
+             SELECT r.cache_key, j.org_uid, j.project_uid, ?2, 0 FROM jobs j JOIN results r ON r.job_id = j.id \
+             WHERE j.id = ?1 AND r.cache_key IS NOT NULL \
+             ON CONFLICT (cache_key) DO UPDATE SET dropped_at = NULL, \
+             last_read_at = CASE WHEN samples.dropped_at IS NULL THEN samples.last_read_at ELSE excluded.last_read_at END",
+            params![id, now_ms()],
+        )
+        .map_err(db)?;
+        Ok(())
+    }
+
+    pub fn mark_sample(&self, id: &str) -> Result<()> {
+        self.write(|tx| Jobs::mark_sample_in(tx, id))
+    }
+
+    /// Lets a queued job go no later than `priority` would: what a
+    /// caller who joins a job waiting behind others' does to it.
+    pub(crate) fn hurry_in(tx: &rusqlite::Transaction<'_>, id: &str, priority: u8) -> Result<()> {
+        tx.execute("UPDATE jobs SET priority = ?2 WHERE id = ?1 AND status = 'queued' AND priority > ?2", params![id, priority])
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// The newest job under `cache_key`, however it ended: what says
+    /// why a sample that is not there is not.
+    pub fn latest(&self, cache_key: &str) -> Result<Option<Record>> {
+        self.read()
+            .query_row(
+                &format!(
+                    "SELECT {RECORD_COLUMNS} FROM jobs j JOIN results r ON r.job_id = j.id WHERE r.cache_key = ?1 ORDER BY j.seq DESC LIMIT 1"
+                ),
+                [cache_key],
+                record_of,
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    /// What is known of the sample under `cache_key`.
+    pub fn sample_row(&self, cache_key: &str) -> Result<Option<SampleRow>> {
+        self.read()
+            .query_row(
+                "SELECT cache_key, org_uid, project_uid, last_read_at, reads, dropped_at FROM samples WHERE cache_key = ?1",
+                [cache_key],
+                |r| {
+                    Ok(SampleRow {
+                        cache_key: r.get(0)?,
+                        org_uid: r.get(1)?,
+                        project_uid: r.get(2)?,
+                        last_read_at: r.get(3)?,
+                        reads: r.get::<_, i64>(4)? as u64,
+                        dropped_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    /// Every key that has, or once had, a sample: with when each was
+    /// last read, and whether it has been dropped.
+    pub fn sample_rows(&self) -> Result<Vec<SampleRow>> {
+        let conn = self.read();
+        let mut st =
+            conn.prepare_cached("SELECT cache_key, org_uid, project_uid, last_read_at, reads, dropped_at FROM samples").map_err(db)?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(SampleRow {
+                    cache_key: r.get(0)?,
+                    org_uid: r.get(1)?,
+                    project_uid: r.get(2)?,
+                    last_read_at: r.get(3)?,
+                    reads: r.get::<_, i64>(4)? as u64,
+                    dropped_at: r.get(5)?,
+                })
+            })
+            .map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+    }
+
+    /// Notes reads of samples: for each key, when it was last read and
+    /// how many reads to add. A key with no row is not given one: only
+    /// marking a result makes a sample.
+    pub fn note_reads(&self, reads: &[(String, i64, u64)]) -> Result<()> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            let mut st = tx
+                .prepare_cached("UPDATE samples SET last_read_at = max(last_read_at, ?2), reads = reads + ?3 WHERE cache_key = ?1")
+                .map_err(db)?;
+            for (key, at, n) in reads {
+                st.execute(params![key, at, *n as i64]).map_err(db)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Drops the samples nobody has read since `before`: each loses its
+    /// mark, so its result leaves the store as any other does, and its
+    /// row says when. The keys dropped.
+    pub fn drop_unread(&self, before: i64) -> Result<Vec<String>> {
+        let now = now_ms();
+        self.write(|tx| {
+            let keys = {
+                let mut st = tx.prepare("SELECT cache_key FROM samples WHERE dropped_at IS NULL AND last_read_at < ?1").map_err(db)?;
+                let rows = st.query_map([before], |r| r.get::<_, String>(0)).map_err(db)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+            };
+            for key in &keys {
+                tx.execute("UPDATE results SET sample = 0 WHERE cache_key = ?1 AND sample = 1", [key]).map_err(db)?;
+                tx.execute("UPDATE samples SET dropped_at = ?2 WHERE cache_key = ?1", params![key, now]).map_err(db)?;
+            }
+            Ok(keys)
+        })
+    }
+
+    /// The samples of `org_uid`, newest first: every result marked as
+    /// one, narrowed to a project, a datasource or a table it read.
+    pub fn sample_list(
+        &self,
+        org_uid: &str,
+        project_uid: Option<&str>,
+        datasource_uid: Option<&str>,
+        table: Option<&str>,
+        cursor: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, SampleEntry)>> {
+        let conn = self.read();
+        let mut st = conn
+            .prepare_cached(&format!(
+                "SELECT {RECORD_COLUMNS}, j.seq, r.result_bytes, s.last_read_at, s.reads FROM jobs j JOIN results r ON r.job_id = j.id \
+                 LEFT JOIN samples s ON s.cache_key = r.cache_key \
+                 WHERE r.sample = 1 AND j.status = 'succeeded' AND j.org_uid = ?1 AND (?2 IS NULL OR j.project_uid = ?2) \
+                 AND (?3 IS NULL OR j.datasource_uid = ?3) \
+                 AND (?4 IS NULL OR EXISTS (SELECT 1 FROM json_each(r.tables) t WHERE lower(t.value) = lower(?4))) \
+                 AND (?5 IS NULL OR j.seq < ?5) ORDER BY j.seq DESC LIMIT ?6"
+            ))
+            .map_err(db)?;
+        let rows = st
+            .query_map(params![org_uid, project_uid, datasource_uid, table, cursor, limit as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(31)?,
+                    SampleEntry {
+                        record: record_of(r)?,
+                        result_bytes: r.get::<_, Option<i64>>(32)?.map(|n| n as u64),
+                        last_read_at: r.get(33)?,
+                        reads: r.get::<_, Option<i64>>(34)?.unwrap_or(0) as u64,
+                    },
+                ))
+            })
+            .map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+    }
+
+    /// The cache keys of the samples a change to `tables` made stale.
+    pub fn dirty_samples(&self, org_uid: &str, datasource_uid: &str, tables: &[String]) -> Result<Vec<String>> {
+        let tables = serde_json::to_string(tables)?;
+        let conn = self.read();
+        let mut st = conn
+            .prepare_cached(
+                "SELECT DISTINCT r.cache_key FROM results r JOIN jobs j ON j.id = r.job_id WHERE r.sample = 1 AND r.dirty = 1 \
+                 AND j.org_uid = ?1 AND j.datasource_uid = ?2 \
+                 AND EXISTS (SELECT 1 FROM json_each(r.tables) t WHERE t.value IN (SELECT value FROM json_each(?3)))",
+            )
+            .map_err(db)?;
+        let rows = st.query_map(params![org_uid, datasource_uid, tables], |r| r.get::<_, String>(0)).map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+    }
+
+    /// Statements queued or running, by priority: what idle work reads
+    /// to stay out of the way. `(priority, queued, running)`; and for
+    /// `datasource`, when one is named, only its own.
+    pub fn load(&self, scope: Option<(&str, &str, &str)>) -> Result<Vec<(u8, usize, usize)>> {
+        let conn = self.read();
+        let (org, project, datasource) = match scope {
+            Some((o, p, d)) => (Some(o), Some(p), Some(d)),
+            None => (None, None, None),
+        };
+        let mut st = conn
+            .prepare_cached(
+                "SELECT priority, sum(status = 'queued'), sum(status = 'running') FROM jobs \
+                 WHERE status IN ('queued', 'running') AND type <> 'prep' \
+                 AND (?1 IS NULL OR (org_uid = ?1 AND project_uid = ?2 AND datasource_uid = ?3)) GROUP BY priority",
+            )
+            .map_err(db)?;
+        let rows = st
+            .query_map(params![org, project, datasource], |r| {
+                Ok((r.get::<_, i64>(0)? as u8, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize))
+            })
+            .map_err(db)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+    }
+
+    /// The longest a job of `priority` or more urgent that started
+    /// since `since` waited in the queue, in milliseconds; and that of
+    /// one still waiting.
+    pub fn longest_wait(&self, priority: u8, since: i64) -> Result<i64> {
+        let now = now_ms();
+        let conn = self.read();
+        let started: Option<i64> = conn
+            .query_row(
+                "SELECT max(started_at - queued_at) FROM jobs WHERE type <> 'prep' AND priority <= ?1 AND started_at >= ?2",
+                params![priority, since],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        let waiting: Option<i64> = conn
+            .query_row(
+                "SELECT max(?2 - queued_at) FROM jobs WHERE type <> 'prep' AND priority <= ?1 AND status = 'queued'",
+                params![priority, now],
+                |r| r.get(0),
+            )
+            .map_err(db)?;
+        Ok(started.unwrap_or(0).max(waiting.unwrap_or(0)))
     }
 
     /// When a job must be over, to the millisecond.
@@ -830,6 +1130,11 @@ impl Jobs {
             )
             .map_err(db)?;
             tx.execute("DELETE FROM job_secrets WHERE job_id = ?1", [&record.id]).map_err(db)?;
+            // What a sample job made is a sample from the moment it is
+            // there: nobody who waited on it finds it unmarked.
+            if record.kind == Kind::Sample && record.status == Status::Succeeded {
+                Jobs::mark_sample_in(tx, &record.id)?;
+            }
             Ok(true)
         })
         .inspect(|_| self.signal(&record.id))
@@ -934,7 +1239,7 @@ impl Jobs {
             let requeued = tx
                 .execute(
                     "UPDATE jobs SET status = 'queued', started_at = NULL, cancelled_at = NULL, updated_at = ?1 \
-                     WHERE status = 'running' AND type = 'semantic' AND attempts < ?2 AND cancelled_at IS NULL \
+                     WHERE status = 'running' AND type IN ('semantic', 'sample') AND attempts < ?2 AND cancelled_at IS NULL \
                      AND (deadline_at IS NULL OR deadline_at > ?1)",
                     params![now, MAX_ATTEMPTS],
                 )
@@ -943,7 +1248,7 @@ impl Jobs {
                 .execute(
                     "UPDATE jobs SET status = CASE WHEN cancelled_at IS NULL THEN 'failed' ELSE 'cancelled' END, \
                      reason = CASE WHEN cancelled_at IS NULL THEN ?2 ELSE ?3 END, error = CASE WHEN cancelled_at IS NULL THEN ?4 END, \
-                     finished_at = ?1, updated_at = ?1 WHERE status = 'running' AND type IN ('semantic', 'sql')",
+                     finished_at = ?1, updated_at = ?1 WHERE status = 'running' AND type IN ('semantic', 'sql', 'sample')",
                     params![now, reason::NODE_LOST, reason::CANCELLED, why],
                 )
                 .map_err(db)?;
@@ -1002,6 +1307,13 @@ impl Jobs {
             let capped = tx
                 .execute(&format!("UPDATE results SET expires_at = ?3 WHERE {mine} AND expires_at > ?3"), params![key, newer.id, until])
                 .map_err(db)?;
+            // The mark of a sample goes to whatever replaced it, whoever
+            // made that: the key has one sample, and it is the newest.
+            let marked =
+                tx.execute(&format!("UPDATE results SET sample = 0 WHERE {mine} AND sample = 1"), params![key, newer.id]).map_err(db)?;
+            if marked > 0 || newer.kind == Kind::Sample {
+                Jobs::mark_sample_in(tx, &newer.id)?;
+            }
             Ok(ended + capped)
         })
     }
@@ -1012,7 +1324,7 @@ impl Jobs {
         let mut st = conn
             .prepare(&format!(
                 "SELECT {RECORD_COLUMNS} FROM jobs j JOIN results r ON r.job_id = j.id WHERE j.status = 'succeeded' \
-                 AND r.object_store_path IS NOT NULL AND (r.dirty = 1 OR r.expires_at IS NULL OR r.expires_at <= ?1) LIMIT ?2"
+                 AND r.object_store_path IS NOT NULL AND r.sample = 0 AND (r.dirty = 1 OR r.expires_at IS NULL OR r.expires_at <= ?1) LIMIT ?2"
             ))
             .map_err(db)?;
         let rows = st.query_map(params![now_ms(), limit as i64], record_of).map_err(db)?;
@@ -1026,21 +1338,24 @@ impl Jobs {
     }
 
     /// Whether a stored result still answers: its job has not ended, or
-    /// it succeeded and is neither dirty nor expired. What the sweep
-    /// asks of each result on the disk.
+    /// it succeeded and is neither dirty nor expired, or it is kept as
+    /// a sample. What the sweep asks of each result on the disk.
     pub fn answers(&self, id: &str) -> Result<bool> {
         let now = now_ms();
-        let found: Option<(String, i64, Option<i64>)> = self
+        let found: Option<(String, i64, Option<i64>, i64)> = self
             .lock()
-            .query_row("SELECT j.status, r.dirty, r.expires_at FROM jobs j JOIN results r ON r.job_id = j.id WHERE j.id = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row(
+                "SELECT j.status, r.dirty, r.expires_at, r.sample FROM jobs j JOIN results r ON r.job_id = j.id WHERE j.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .optional()
             .map_err(db)?;
         Ok(match found {
             None => false,
-            Some((status, dirty, expires)) => {
-                matches!(status.as_str(), "queued" | "running") || (status == "succeeded" && dirty == 0 && expires.is_some_and(|e| e > now))
+            Some((status, dirty, expires, sample)) => {
+                matches!(status.as_str(), "queued" | "running")
+                    || (status == "succeeded" && (sample != 0 || (dirty == 0 && expires.is_some_and(|e| e > now))))
             }
         })
     }
@@ -1053,7 +1368,8 @@ impl Jobs {
         self.write(|tx| {
             tx.execute(
                 "DELETE FROM jobs WHERE status IN ('succeeded', 'failed', 'cancelled') AND finished_at < ?1 \
-                 AND NOT EXISTS (SELECT 1 FROM results r WHERE r.job_id = jobs.id AND r.dirty = 0 AND r.expires_at > ?2 AND jobs.status = 'succeeded') \
+                 AND NOT EXISTS (SELECT 1 FROM results r WHERE r.job_id = jobs.id AND jobs.status = 'succeeded' \
+                     AND (r.sample = 1 OR (r.dirty = 0 AND r.expires_at > ?2))) \
                  AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_id = jobs.id AND c.status IN ('queued', 'running'))",
                 params![before, now],
             )
@@ -1338,6 +1654,7 @@ impl Jobs {
                  AND (?5 IS NULL OR j.reason = ?5) AND (?6 IS NULL OR j.project_uid = ?6) AND (?7 IS NULL OR j.branch = ?7) \
                  AND (?8 IS NULL OR j.datasource_uid = ?8) AND (?9 IS NULL OR j.dataset = ?9) \
                  AND (?10 IS NULL OR j.queued_at >= ?10) AND (?11 IS NULL OR j.queued_at < ?11) \
+                 AND (?13 IS NULL OR r.origin = ?13) \
                  ORDER BY j.seq DESC LIMIT ?12"
             ))
             .map_err(db)?;
@@ -1355,7 +1672,8 @@ impl Jobs {
                     filter.dataset,
                     filter.since,
                     filter.until,
-                    limit as i64
+                    limit as i64,
+                    filter.origin
                 ],
                 |r| row_of(r, now),
             )
@@ -1384,7 +1702,7 @@ impl Jobs {
         let conn = self.read();
         let scope = "j.org_uid = ?1 AND (?2 IS NULL OR j.project_uid = ?2) AND (?3 IS NULL OR j.datasource_uid = ?3)";
         let mut out = Map::new();
-        for kind in ["semantic", "sql", "prep"] {
+        for kind in ["semantic", "sql", "sample", "prep"] {
             let mut counts = Map::new();
             for status in ["queued", "running", "succeeded", "failed", "cancelled"] {
                 let window = if matches!(status, "queued" | "running") { "" } else { " AND j.queued_at >= ?5" };
@@ -1481,6 +1799,8 @@ mod tests {
             row_count: None,
             cache_key: key.map(str::to_string),
             dirty: false,
+            sample: false,
+            origin: None,
             tables: vec!["t".into()],
             org_uid: "default".into(),
             project_uid: "p".into(),

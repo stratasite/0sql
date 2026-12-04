@@ -60,6 +60,7 @@ impl Cluster {
             secret: None,
             pool_key: None,
             close_first: None,
+            sample: None,
             open: Box::new(move |_| {
                 let conn =
                     zsql_datasource::Connection { uid: "wh".into(), adapter: "sqlite".into(), file: Some(file), ..Default::default() };

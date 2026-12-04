@@ -18,6 +18,10 @@ pub enum Kind {
     Semantic,
     /// The caller's own statement: never cached, never shared.
     Sql,
+    /// A dimension's values, read for a sample: found by the same key
+    /// as a semantic run of the same statement, kept past its
+    /// `cache_ttl`, and opened read-only.
+    Sample,
 }
 
 impl Kind {
@@ -25,6 +29,7 @@ impl Kind {
         match self {
             Kind::Semantic => "semantic",
             Kind::Sql => "sql",
+            Kind::Sample => "sample",
         }
     }
 }
@@ -83,6 +88,14 @@ pub struct Record {
     pub cache_key: Option<String>,
     /// Set by invalidation: the result no longer answers.
     pub dirty: bool,
+    /// Kept as a dimension's sample: it stays in the store past its
+    /// `expires_at`, and is served to a sample read though dirty.
+    #[serde(default)]
+    pub sample: bool,
+    /// What started a sample job: `request`, `read`, `refresh` or
+    /// `presample`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// The physical tables the statement reads, as the model names
     /// them. Empty for a `sql` run.
     pub tables: Vec<String>,
@@ -144,6 +157,12 @@ pub mod reason {
     pub const INTERNAL: &str = "internal";
     /// Somebody cancelled it.
     pub const CANCELLED: &str = "cancelled";
+}
+
+/// What a sample is shown as: `s-` and the start of the key its
+/// result is found by.
+pub fn sample_id(cache_key: &str) -> String {
+    format!("s-{}", &cache_key[..cache_key.len().min(20)])
 }
 
 /// The org every record belongs to until there are orgs.

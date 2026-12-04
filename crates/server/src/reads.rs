@@ -225,21 +225,6 @@ pub(crate) fn tables_of(app: &Shared, org: &str, uid: &str, branch: &str, q: &st
     Ok(d.tables(q))
 }
 
-pub(crate) async fn values(
-    State(app): State<Shared>,
-    Org(org): Org,
-    Params((uid, branch, dim)): Params<(String, String, String)>,
-    Search(q): Search<ListQuery>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(values_of(&app, &org, &uid, &branch, &dim, &q.q)?))
-}
-
-pub(crate) fn values_of(app: &Shared, org: &str, uid: &str, branch: &str, dim: &str, q: &str) -> Result<Value, ApiError> {
-    let d = app.model(org, uid, branch)?;
-    check_term(q)?;
-    Ok(d.values_of(dim, q)?)
-}
-
 pub(crate) async fn test(
     State(app): State<Shared>,
     held: Option<Extension<Held>>,

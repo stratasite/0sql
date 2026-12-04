@@ -16,11 +16,14 @@ use std::rc::Rc;
 use zsql_shorthand::complete::{context, functions, parts, types, Kinds, Offer};
 
 /// What the helper needs from the model: its fields and tables once, and
-/// a dimension's values on demand.
+/// on demand a dimension's values that start with what was typed.
 pub trait Lookup {
     fn catalog(&mut self) -> Catalog;
-    fn values(&mut self, dim: &str) -> Vec<String>;
+    fn values(&mut self, dim: &str, prefix: &str) -> Vec<String>;
 }
+
+/// The most values one completion asks a server for.
+const OFFERED: usize = 200;
 
 #[derive(Debug, Default, Clone)]
 pub struct Catalog {
@@ -50,9 +53,10 @@ impl Catalog {
     }
 }
 
-/// The sampled values of a `values` answer, as text.
+/// The sampled values of a `values` answer, as text: each is a
+/// `[value, n]` row.
 pub fn values_of(answer: &Value) -> Vec<String> {
-    answer["values"].as_array().into_iter().flatten().filter_map(|x| x["v"].as_str().or_else(|| x.as_str()).map(str::to_string)).collect()
+    answer["values"].as_array().into_iter().flatten().filter_map(|x| x[0].as_str().map(str::to_string)).collect()
 }
 
 impl<S: crate::side::Side> Lookup for Rc<RefCell<S>> {
@@ -62,8 +66,18 @@ impl<S: crate::side::Side> Lookup for Rc<RefCell<S>> {
         let tables = side.tables().unwrap_or(Value::Null);
         Catalog::from_answers(&fields, &tables)
     }
-    fn values(&mut self, dim: &str) -> Vec<String> {
-        self.borrow_mut().values(dim).map(|v| values_of(&v)).unwrap_or_default()
+    fn values(&mut self, dim: &str, prefix: &str) -> Vec<String> {
+        // Never waited for: a keystroke does not block on a warehouse.
+        // A dimension not sampled yet is being sampled by this very
+        // read, and has values to offer a moment later.
+        let mut page = crate::side::ValuesPage { q: prefix.to_string(), prefix: true, limit: Some(OFFERED), offset: None, wait: Some(0) };
+        let starting = self.borrow_mut().values(dim, &page).map(|v| values_of(&v)).unwrap_or_default();
+        if !starting.is_empty() || prefix.trim().is_empty() {
+            return starting;
+        }
+        // Nothing starts with it: what holds it, as for a field's name.
+        page.prefix = false;
+        self.borrow_mut().values(dim, &page).map(|v| values_of(&v)).unwrap_or_default()
     }
 }
 
@@ -86,13 +100,16 @@ impl<L: Lookup> Assist<L> {
         self.values.borrow_mut().clear();
     }
 
-    fn values_for(&self, dim: &str) -> Vec<String> {
-        let key = dim.to_lowercase();
+    fn values_for(&self, dim: &str, prefix: &str) -> Vec<String> {
+        let key = format!("{}\n{}", dim.to_lowercase(), prefix.to_lowercase());
         if let Some(v) = self.values.borrow().get(&key) {
             return v.clone();
         }
-        let v = self.lookup.borrow_mut().values(dim);
-        self.values.borrow_mut().insert(key, v.clone());
+        let v = self.lookup.borrow_mut().values(dim, prefix);
+        // Nothing is remembered as nothing: the sample may be on its way.
+        if !v.is_empty() {
+            self.values.borrow_mut().insert(key, v.clone());
+        }
         v
     }
 
@@ -137,7 +154,7 @@ impl<L: Lookup> Assist<L> {
                     matching(prefix, words.iter().copied(), false)
                 }
                 Offer::Values { field, .. } => {
-                    let values = self.values_for(field);
+                    let values = self.values_for(field, prefix);
                     matching(prefix, values.iter().map(String::as_str), true).into_iter().map(|v| quoted_if_needed(&v)).collect()
                 }
                 Offer::Projected { names, .. } => {
@@ -405,11 +422,14 @@ mod tests {
                 tables: vec!["store-sales".into(), "store".into()],
             }
         }
-        fn values(&mut self, dim: &str) -> Vec<String> {
-            match dim.to_lowercase().as_str() {
-                "country" => vec!["Canada".into(), "United States".into(), "Rock and Roll".into(), "O'Neil, Inc".into()],
+        fn values(&mut self, dim: &str, prefix: &str) -> Vec<String> {
+            // As a server answers: the values that start with what was
+            // typed, or with nothing typed all of them.
+            let all = match dim.to_lowercase().as_str() {
+                "country" => vec!["Canada", "United States", "Rock and Roll", "O'Neil, Inc"],
                 _ => vec![],
-            }
+            };
+            all.into_iter().filter(|v| v.to_lowercase().starts_with(&prefix.to_lowercase())).map(str::to_string).collect()
         }
     }
     fn assist() -> Assist<Fake> {

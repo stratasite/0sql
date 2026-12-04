@@ -47,15 +47,36 @@ fn sampling_is_off_until_asked_for_and_its_size_is_bounded() {
     assert_eq!(f.sample_size, 50);
     assert_eq!(f.sample_sql.as_deref(), Some("SELECT status, COUNT(*) FROM t GROUP BY 1"));
 
-    // The ceiling is a refusal that names the field and the bound, because
-    // the sample file is read with a limit that refuses the whole file: one
-    // greedy dimension would cost every other one its values.
+    // The ceiling is a refusal that names the field and the bound.
     for bad in ["20001", "0", "-5"] {
         let dir = project_with_field(&root, &format!("    sample_size: {bad}\n"));
         let err = zsql_project::load(&dir, &dialects).unwrap_err().to_string();
         assert!(err.contains("sample_size") && err.contains("Status"), "{bad}: {err}");
         assert!(err.contains(&zsql_semantic::MAX_SAMPLE_SIZE.to_string()), "{bad} must name the bound: {err}");
     }
+
+    // An expiry is read at load, kept as it is canonically written, and
+    // a wrong one is a refusal that names the field.
+    let f = field(&project_with_field(&root, "    enable_sampling: true\n    sample_expiry: 2W\n"));
+    assert_eq!(f.sample_expiry.as_deref(), Some("2w"));
+    assert_eq!(field(&project_with_field(&root, "    sample_expiry: 1d\n")).sample_expiry.as_deref(), Some("daily"));
+    assert_eq!(field(&project_with_field(&root, "")).sample_expiry, None);
+    for bad in ["30m", "fortnightly", "0d"] {
+        let dir = project_with_field(&root, &format!("    sample_expiry: {bad}\n"));
+        let err = zsql_project::load(&dir, &dialects).unwrap_err().to_string();
+        assert!(err.contains("sample_expiry") && err.contains("Status"), "{bad}: {err}");
+    }
+    // The same on a datasource's entry, with whether a read may sample.
+    let dir = project_with_field(&root, "");
+    std::fs::write(dir.join("datasources.yml"), "wh:\n  adapter: duckdb\n  sample_expiry: 30m\n").unwrap();
+    let err = zsql_project::load(&dir, &dialects).unwrap_err().to_string();
+    assert!(err.contains("sample_expiry") && err.contains("30mo"), "{err}");
+    std::fs::write(dir.join("datasources.yml"), "wh:\n  adapter: duckdb\n  autosample: maybe\n").unwrap();
+    assert!(zsql_project::load(&dir, &dialects).unwrap_err().to_string().contains("autosample"));
+    std::fs::write(dir.join("datasources.yml"), "wh:\n  adapter: duckdb\n  sample_expiry: monthly\n  autosample: false\n").unwrap();
+    let loaded = zsql_project::load(&dir, &dialects).unwrap();
+    assert_eq!(loaded.snapshot.datasources[0].connection["sample_expiry"], "monthly");
+    assert_eq!(loaded.snapshot.datasources[0].connection["autosample"], false);
 
     // The keys the model dropped are no longer part of the field set: an
     // unknown key warns and is ignored rather than being applied.
