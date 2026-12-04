@@ -577,10 +577,11 @@ fn a_datasource_names_where_its_weeks_start() {
 }
 
 /// A dimension's sample statement is the planner's: grouped, with a
-/// count, one row more than the size, planned once for each size. A
-/// `sample_sql` is the statement, untouched.
+/// count, two rows more than the size (one says the list was cut, one
+/// is the null group's), planned once for each size. A `sample_sql` is
+/// the statement, under that same limit.
 #[test]
-fn a_sample_statement_is_planned_once_and_asks_for_one_row_more() {
+fn a_sample_statement_is_planned_once_and_asks_for_two_rows_more() {
     let fx = Fixtures::open(Fixtures::default_root());
     let hash = fx.snapshot_hashes().expect("hashes").into_iter().next().expect("a universe");
     let mut snapshot = fx.snapshot(&hash).expect("snapshot");
@@ -607,18 +608,29 @@ fn a_sample_statement_is_planned_once_and_asks_for_one_row_more() {
 
     let s = model.sample_statement(planned, Some(25)).expect("it plans");
     let sql = s.sql.to_lowercase();
-    assert!(sql.contains("group by") && sql.contains("count(") && sql.contains("26"), "{}", s.sql);
-    assert_eq!((s.own_sql, s.sample_size), (false, Some(25)));
+    assert!(sql.contains("group by") && sql.contains("count(") && sql.contains("27"), "{}", s.sql);
+    assert_eq!((s.own_sql, s.sample_size), (false, 25));
     assert_eq!(s.shape(), crate::Shape::Planned { size: 25 });
     assert!(std::sync::Arc::ptr_eq(&s, &model.sample_statement(planned, Some(25)).unwrap()), "planned once");
     // Another size is another statement; no size is the field's own.
     assert_ne!(model.sample_statement(planned, Some(26)).unwrap().sql, s.sql);
-    assert_eq!(model.sample_statement(planned, None).unwrap().sample_size, Some(planned.sample_size));
+    assert_eq!(model.sample_statement(planned, None).unwrap().sample_size, planned.sample_size);
     assert!(model.sample_statement(planned, Some(0)).is_err() && model.sample_statement(planned, Some(20_001)).is_err());
 
     let theirs = model.sample_statement(field(own_id), Some(25)).expect("it resolves");
-    assert_eq!(theirs.sql, own, "byte for byte");
-    assert_eq!((theirs.own_sql, theirs.sample_size, theirs.shape()), (true, None, crate::Shape::Own));
+    assert!(
+        theirs.sql.contains("select  x,\n count(*) from t") && theirs.sql.contains("27") && !theirs.sql.contains("as written"),
+        "theirs, with the limit and without the comment it ended in: {}",
+        theirs.sql
+    );
+    assert_eq!((theirs.own_sql, theirs.sample_size, theirs.shape()), (true, 25, crate::Shape::Own { size: 25 }));
+    assert_eq!(theirs.rows_read(), 27);
+    // A size is a statement of its own for a sample_sql too, and the
+    // field's own when none is said.
+    let own_field = field(own_id);
+    assert!(model.sample_statement(own_field, Some(40)).unwrap().sql.contains("42"));
+    assert_eq!(model.sample_statement(own_field, None).unwrap().sample_size, own_field.sample_size);
+    assert!(model.sample_statement(own_field, Some(20_001)).is_err());
     // A server that does not run a sample_sql says so.
     let mut marked = field(own_id).clone();
     marked.enable_sampling = true;

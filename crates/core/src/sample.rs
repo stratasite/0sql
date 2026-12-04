@@ -4,10 +4,16 @@
 //! Each dimension resolves to one statement, and this is the one place
 //! that builds it. Without a `sample_sql` the planner is asked, as for
 //! any query, for the dimension with a count beside it, most frequent
-//! first, one row more than the sample's size; the count is what makes
-//! the statement a `GROUP BY`, so each value comes back once. With a
-//! `sample_sql` the planner is not asked: the modeller's statement is
-//! the statement, exactly as written.
+//! first; the count is what makes the statement a `GROUP BY`, so each
+//! value comes back once. With a `sample_sql` the planner is not asked:
+//! the modeller's statement is the statement.
+//!
+//! Either way the statement is limited to two rows more than the
+//! sample's size ([`rows_read`]): one that tells a list that was cut
+//! from one that is whole, and one for the null group, which is a row
+//! and not a value. A `sample_sql` is given that limit in its dialect,
+//! in place of any it wrote for itself (`zsql_dialect`'s
+//! `limit_statement`).
 //!
 //! A sample is found by its statement (the key of the result cache), so
 //! the same dimension at two sizes is two samples, and two branches
@@ -33,11 +39,10 @@ pub struct SampleStatement {
     /// `sample_sql` the one the field's first table is on.
     pub datasource_uid: String,
     pub sql: String,
-    /// The modeller's own statement, run as written.
+    /// The modeller's own statement, limited to the sample's size.
     pub own_sql: bool,
-    /// How many values the sample keeps; `None` for a `sample_sql`,
-    /// which says for itself.
-    pub sample_size: Option<i64>,
+    /// How many values the sample keeps.
+    pub sample_size: i64,
     /// What its result is found by, worked out once by whoever keeps
     /// results: a model is one project's, so the statement has one.
     key: std::sync::OnceLock<String>,
@@ -51,11 +56,25 @@ impl SampleStatement {
 
     /// How its rows are read into a sample.
     pub fn shape(&self) -> Shape {
-        match self.sample_size {
-            Some(size) if !self.own_sql => Shape::Planned { size: size.max(1) as usize },
-            _ => Shape::Own,
+        let size = self.sample_size.max(1) as usize;
+        if self.own_sql {
+            Shape::Own { size }
+        } else {
+            Shape::Planned { size }
         }
     }
+
+    /// The most rows the statement returns, and the most that are read
+    /// of it.
+    pub fn rows_read(&self) -> u64 {
+        rows_read(self.sample_size.max(1) as usize) as u64
+    }
+}
+
+/// The rows a sample of `size` values is read from, at most: its
+/// values, one more that says the list was cut, and the null group.
+pub fn rows_read(size: usize) -> usize {
+    size + 2
 }
 
 /// Why a dimension is not sampled, in the words a caller is given.
@@ -119,9 +138,8 @@ impl Model {
     /// field's own. Planned once for each size and remembered for as
     /// long as the model is loaded.
     pub fn sample_statement(&self, field: &Field, size: Option<i64>) -> Result<Arc<SampleStatement>> {
-        let own = field.sample_sql.is_some();
-        let size = if own { 0 } else { size.unwrap_or(field.sample_size) };
-        if !own && !(1..=MAX_SAMPLE_SIZE).contains(&size) {
+        let size = size.unwrap_or(field.sample_size);
+        if !(1..=MAX_SAMPLE_SIZE).contains(&size) {
             return Err(Error::invalid("Invalid", format!("sample_size {size} is not between 1 and {MAX_SAMPLE_SIZE}")));
         }
         let key = (field.id, size);
@@ -136,7 +154,8 @@ impl Model {
     fn sample_statement_of(&self, field: &Field, size: i64) -> Result<SampleStatement> {
         let s = self.semantic().snapshot();
         // The modeller's own statement, on the datasource the field's
-        // first table is on, as written.
+        // first table is on, under the sample's limit in place of its
+        // own.
         if let Some(own) = &field.sample_sql {
             let datasource = s
                 .expressions
@@ -148,18 +167,20 @@ impl Model {
                 .ok_or_else(|| {
                     Error::unprocessable("Invalid", format!("{} is on no table, so its sample_sql has nowhere to run", field.name))
                 })?;
+            let dialect = self.dialects.get(&datasource.adapter)?;
+            let (sql, _) = dialect.limit_statement(own, rows_read(size as usize) as u64)?;
             return Ok(SampleStatement {
                 field_uid: field.uid.clone(),
                 field_name: field.name.clone(),
                 datasource_uid: datasource.uid.clone(),
-                sql: own.clone(),
+                sql,
                 own_sql: true,
-                sample_size: None,
+                sample_size: size,
                 key: std::sync::OnceLock::new(),
             });
         }
         // Through the planner, like any other query: the dimension, a
-        // count as a calculation, descending, one row more than the
+        // count as a calculation, descending, two rows more than the
         // size, and the lookup tables as hints. The dimension is
         // projected quoted, so a name that holds a keyword or a comma
         // reads as the one field it is.
@@ -171,7 +192,7 @@ impl Model {
             .collect();
         let dim = format!("\"{}\"", field.name.replace('"', "\"\""));
         let hints = if lookups.is_empty() { String::new() } else { format!(", hints ({})", lookups.join(", ")) };
-        let line = format!("{dim}, calc(count(*), integer) as n desc, limit {}{hints}", size + 1);
+        let line = format!("{dim}, calc(count(*), integer) as n desc, limit {}{hints}", rows_read(size as usize));
         // A policy needs a context to plan under; a sample is read
         // under an empty one.
         let context = (!s.security_policies.is_empty()).then(zsql_spec::SecurityContext::default);
@@ -184,7 +205,7 @@ impl Model {
             datasource_uid: planned.plan.datasource_uid.clone(),
             sql,
             own_sql: false,
-            sample_size: Some(size),
+            sample_size: size,
             key: std::sync::OnceLock::new(),
         })
     }
@@ -226,11 +247,26 @@ impl Model {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     /// The planner's: the value first, the count last, most frequent
-    /// first, and one row more than `size` when the column has more.
+    /// first, and more than `size` values when the column has more.
     Planned { size: usize },
     /// A modeller's `sample_sql`: the value first, a count second when
-    /// there is one and it is a number, in the statement's own order.
-    Own,
+    /// there is one and it is a number, in the statement's own order,
+    /// and more than `size` values when it has more.
+    Own { size: usize },
+}
+
+impl Shape {
+    /// How many values the sample keeps.
+    pub fn size(self) -> usize {
+        match self {
+            Shape::Planned { size } | Shape::Own { size } => size,
+        }
+    }
+
+    /// The most rows that are read of its statement's result.
+    pub fn rows_read(self) -> usize {
+        rows_read(self.size())
+    }
 }
 
 /// What a sample's rows say about its column.
@@ -302,14 +338,18 @@ impl LoadedSample {
     /// Reads a statement's rows, each a JSON array as a result keeps
     /// it, into a sample. A line that is not a row is an error: the
     /// file is not what it should be.
+    ///
+    /// At most [`Shape::rows_read`] rows are read, and the first `size`
+    /// of them that hold a value are the sample. The list is whole when
+    /// the statement returned fewer rows than it was limited to and no
+    /// more values than the sample keeps: a null row is not a value, so
+    /// it never takes the place of one, nor of the row that says the
+    /// list was cut.
     pub fn build<'a>(lines: impl Iterator<Item = &'a [u8]>, shape: Shape) -> std::result::Result<LoadedSample, String> {
         // The rows first, so the shape of the whole is known before any
         // of it is written: whether the list was cut, and whether a
         // `sample_sql` gave counts at all.
-        let most = match shape {
-            Shape::Planned { size } => size + 1,
-            Shape::Own => MAX_SAMPLE_SIZE as usize + 1,
-        };
+        let (size, most) = (shape.size(), shape.rows_read());
         let mut rows: Vec<(Value, Option<Value>)> = Vec::new();
         for line in lines {
             if line.iter().all(u8::is_ascii_whitespace) {
@@ -323,22 +363,21 @@ impl LoadedSample {
                 // The planner lays the dimension first and the count
                 // last, whatever either is called.
                 Shape::Planned { .. } => (cells.len() > 1).then(|| cells.pop()).flatten(),
-                Shape::Own => (cells.len() > 1).then(|| cells.swap_remove(1)),
+                Shape::Own { .. } => (cells.len() > 1).then(|| cells.swap_remove(1)),
             };
             if cells.is_empty() {
                 return Err("a row of the sample has no value".into());
             }
             rows.push((cells.swap_remove(0), count));
         }
-        let cut = rows.len() == most;
-        if cut {
-            rows.pop();
-        }
+        // Every row the statement was let return came back: there may
+        // be more behind them.
+        let full = rows.len() == most;
         // A `sample_sql` has counts when its second column is a number
         // on every row that has a value there.
         let counted = match shape {
             Shape::Planned { .. } => true,
-            Shape::Own => {
+            Shape::Own { .. } => {
                 let mut seen = false;
                 let all = rows.iter().all(|(_, n)| match n {
                     None => false,
@@ -360,13 +399,19 @@ impl LoadedSample {
             stats: Stats::default(),
             first_page: Vec::new(),
         };
-        let (mut total, mut nulls) = (0i64, None);
+        let (mut total, mut nulls, mut values) = (0i64, None, 0usize);
         for (value, n) in rows {
             let n = if counted { n.as_ref().and_then(count_of) } else { None };
             if value.is_null() {
                 if counted {
                     nulls = Some(nulls.unwrap_or(0) + n.unwrap_or(0));
                 }
+                continue;
+            }
+            values += 1;
+            // Past the sample's size a value is only counted: it says
+            // the list was cut.
+            if values > size {
                 continue;
             }
             total = total.saturating_add(n.unwrap_or(0));
@@ -386,7 +431,7 @@ impl LoadedSample {
         let mut sorted: Vec<u32> = (0..count as u32).collect();
         sorted.sort_unstable_by(|a, b| loaded.folded_of(*a as usize).cmp(loaded.folded_of(*b as usize)).then(a.cmp(b)));
         loaded.sorted = sorted;
-        let complete = !cut;
+        let complete = !full && values <= size;
         loaded.stats = Stats {
             complete,
             distinct: complete.then_some(count as u64),
@@ -575,8 +620,46 @@ mod tests {
         assert_eq!(page(&l, 0, 10), r#"["a",5],["b",3]"#);
         assert_eq!(l.stats(), Stats { complete: true, distinct: Some(2), nulls: Some(4), rows: Some(8) });
         // Seen in a cut list, it is still known.
-        let cut = loaded(&["[null,9]", r#"["a",5]"#, r#"["b",3]"#], Shape::Planned { size: 2 });
-        assert_eq!((cut.len(), cut.stats().nulls, cut.stats().complete), (1, Some(9), false));
+        let cut = loaded(&["[null,9]", r#"["a",5]"#, r#"["b",3]"#, r#"["c",1]"#], Shape::Planned { size: 2 });
+        assert_eq!((cut.len(), cut.stats().nulls, cut.stats().complete), (2, Some(9), false));
+    }
+
+    /// The null group is a row and not a value: it takes the place of
+    /// no value, and does not make a whole list look cut.
+    #[test]
+    fn the_null_group_does_not_count_toward_the_cut() {
+        // Three values and the null group, at a size of three: all of
+        // them, wherever the null group falls.
+        for lines in [
+            [r#"["A",10]"#, r#"["B",5]"#, "[null,4]", r#"["C",2]"#],
+            ["[null,40]", r#"["A",10]"#, r#"["B",5]"#, r#"["C",2]"#],
+            [r#"["A",10]"#, r#"["B",5]"#, r#"["C",2]"#, "[null,1]"],
+        ] {
+            let l = loaded(&lines, Shape::Planned { size: 3 });
+            assert_eq!(page(&l, 0, 10), r#"["A",10],["B",5],["C",2]"#, "{lines:?}");
+            let nulls = lines.iter().find_map(|l| l.strip_prefix("[null,")).map(|n| n.trim_end_matches(']').parse().unwrap());
+            assert_eq!(l.stats(), Stats { complete: true, distinct: Some(3), nulls, rows: Some(17) }, "{lines:?}");
+        }
+        // Four values at a size of three are cut, null group or none.
+        let cut = loaded(&[r#"["A",10]"#, r#"["B",5]"#, "[null,4]", r#"["C",2]"#, r#"["D",1]"#], Shape::Planned { size: 3 });
+        assert_eq!((page(&cut, 0, 10).as_str(), cut.stats().complete), (r#"["A",10],["B",5],["C",2]"#, false));
+        assert_eq!(cut.stats(), Stats { complete: false, distinct: None, nulls: Some(4), rows: Some(17) });
+        let cut =
+            loaded(&[r#"["A",10]"#, r#"["B",5]"#, r#"["C",2]"#, r#"["D",1]"#, r#"["E",1]"#, r#"["F",1]"#], Shape::Planned { size: 3 });
+        assert_eq!((cut.len(), cut.stats().complete, cut.stats().nulls), (3, false, None), "no row past the limit is read");
+    }
+
+    /// A `sample_sql` is read under the same rule, and one that returns
+    /// several null rows is whole only when the statement ran out.
+    #[test]
+    fn a_sample_sql_is_cut_at_its_size() {
+        let l = loaded(&[r#"["b",2]"#, r#"["a",7]"#, r#"["c",1]"#], Shape::Own { size: 2 });
+        assert_eq!((page(&l, 0, 5).as_str(), l.stats().complete, l.stats().rows), (r#"["b",2],["a",7]"#, false, Some(9)));
+        let whole = loaded(&[r#"["b"]"#, "[null]", r#"["a"]"#], Shape::Own { size: 2 });
+        assert_eq!((whole.len(), whole.stats().complete, whole.stats().distinct), (2, true, Some(2)));
+        // As many rows as it was let return: there may be more.
+        let full = loaded(&[r#"["b"]"#, "[null]", "[null]", r#"["a"]"#], Shape::Own { size: 2 });
+        assert_eq!((full.len(), full.stats().complete), (2, false));
     }
 
     #[test]
@@ -590,21 +673,21 @@ mod tests {
 
     #[test]
     fn a_sample_sql_with_one_column_has_no_counts() {
-        let l = loaded(&[r#"["b"]"#, r#"["a"]"#, "[null]"], Shape::Own);
+        let l = loaded(&[r#"["b"]"#, r#"["a"]"#, "[null]"], Shape::Own { size: 100 });
         assert_eq!(page(&l, 0, 5), r#"["b",null],["a",null]"#, "in the statement's order");
         assert_eq!(l.stats(), Stats { complete: true, distinct: Some(2), nulls: None, rows: None });
     }
 
     #[test]
     fn a_sample_sql_with_a_count_keeps_it_and_ignores_the_rest() {
-        let l = loaded(&[r#"["b",2,"extra"]"#, r#"["a",7,"more"]"#, "[null,1,null]"], Shape::Own);
+        let l = loaded(&[r#"["b",2,"extra"]"#, r#"["a",7,"more"]"#, "[null,1,null]"], Shape::Own { size: 100 });
         assert_eq!(page(&l, 0, 5), r#"["b",2],["a",7]"#);
         assert_eq!(l.stats(), Stats { complete: true, distinct: Some(2), nulls: Some(1), rows: Some(9) });
     }
 
     #[test]
     fn a_sample_sql_whose_second_column_is_not_a_number_has_no_counts() {
-        let l = loaded(&[r#"["CA","California"]"#, r#"["NY","New York"]"#], Shape::Own);
+        let l = loaded(&[r#"["CA","California"]"#, r#"["NY","New York"]"#], Shape::Own { size: 100 });
         assert_eq!(page(&l, 0, 5), r#"["CA",null],["NY",null]"#);
         assert_eq!(l.stats().rows, None);
     }
@@ -647,7 +730,7 @@ mod tests {
 
     #[test]
     fn a_line_that_is_not_a_row_is_refused() {
-        assert!(LoadedSample::build([b"not json".as_slice()].into_iter(), Shape::Own).is_err());
-        assert!(LoadedSample::build([b"[]".as_slice()].into_iter(), Shape::Own).is_err());
+        assert!(LoadedSample::build([b"not json".as_slice()].into_iter(), Shape::Own { size: 100 }).is_err());
+        assert!(LoadedSample::build([b"[]".as_slice()].into_iter(), Shape::Own { size: 100 }).is_err());
     }
 }

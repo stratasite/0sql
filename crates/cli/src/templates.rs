@@ -206,7 +206,7 @@ fields:\n\
   #   enable_sampling: true           # let a server sample this dimension's values, for dropdowns and agents\n\
   #   sample_size: 1000               # how many values, most frequent first; at most 20000\n\
   #   sample_expiry: weekly           # hourly | daily | weekly | monthly | quarterly | yearly | never, or 6h 3d 2w 3mo 2q 1y\n\
-  #   sample_sql: |                   # your own query, run exactly as written in place of the generated one\n\
+  #   sample_sql: |                   # your own query in place of the generated one; its row limit becomes sample_size\n\
   #     SELECT category, COUNT(*) FROM products GROUP BY 1 ORDER BY 2 DESC\n\
   #   expression:\n\
   #     sql: category\n\
@@ -422,10 +422,11 @@ most frequent first with a count beside each, so a smaller number keeps the
 ones that matter.
 
 `sample_sql` replaces the generated query with one you write, for leaving
-out test rows, trimming values, or reading a small lookup table. It is run
-exactly as written: the first column is the value, and a second column,
-when it is a number, is its count. `sample_size` does not apply to it; put
-the limit you want in the statement.
+out test rows, trimming values, or reading a small lookup table. The first
+column is the value, and a second column, when it is a number, is its
+count. It runs under `sample_size` like any sample: the server writes that
+row limit into the statement, in place of a `LIMIT`, `TOP` or `FETCH FIRST`
+of your own, larger or smaller. Set `sample_size` to keep more or fewer.
 "#;
 
 pub const GITIGNORE: &str = "\

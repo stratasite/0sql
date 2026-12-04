@@ -156,8 +156,10 @@ pub(crate) fn load(runs: &zsql_exec::Runs, record: &Record, shape: zsql_core::Sh
     let dir = runs.rows(record).map_err(internal)?;
     let lines = zsql_exec::Lines::open(&dir).map_err(internal)?;
     let mut text = Vec::new();
+    // No more of the result than a sample is read from: the members
+    // past those rows stay packed.
     lines
-        .each_plain(|member| {
+        .first_plain(shape.rows_read() as u64, |member| {
             text.extend_from_slice(&member);
             Ok(())
         })
@@ -218,7 +220,7 @@ pub(crate) fn submit(
             spec: None,
             expr: None,
             presentation: None,
-            row_limit: statement.sample_size.map(|n| n as u64 + 1),
+            row_limit: Some(statement.rows_read()),
             cache_key: Some(zsql_exec::run_cache_key(org, uid, &statement.sql)),
             cache_ttl: ttl,
             fresh: ask.fresh,
@@ -1005,7 +1007,7 @@ struct Meta<'a> {
     expires_at: Option<String>,
     datasource: &'a str,
     tables: &'a [String],
-    sample_size: Option<i64>,
+    sample_size: i64,
     own_sql: bool,
     complete: bool,
     distinct: Option<u64>,

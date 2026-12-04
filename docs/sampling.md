@@ -34,7 +34,7 @@ to sample, through the endpoint.
 | Job kind | `sample`, a third statement kind. It is a label for the jobs API and the scheduler; the queue, cache lookup, attach, deadline, cap and cancel are the statement engine's. |
 | Dedupe | By statement: a second request for a statement in flight attaches to it. |
 | What the planned statement returns | One row per value: the value and its row count, most frequent first. Always grouped, always counted. |
-| `sample_sql` | A statement the modeller wrote, run exactly as written in place of the planned one: no wrapping, no added count. Value in the first column, optional count in the second. The server runs it; `ZSQL_SAMPLE_SQL` defaults on. |
+| `sample_sql` | A statement the modeller wrote, run in place of the planned one under the sample's row limit: the field's `sample_size` (or the request's), never more than 20,000, written into the statement in its dialect in place of any limit of its own. No count is added. Value in the first column, optional count in the second. The server runs it; `ZSQL_SAMPLE_SQL` defaults on. |
 | Expiry | A duration from `sampled_at`. Declared on the field, else the datasource, else `weekly`. A request may judge by its own. No table or project level. |
 | Expired samples | Served, marked stale, and refreshed by idle work. A caller can force a refresh. |
 | Idle work | One system for refreshing stale samples and, when `ZSQL_IDLE_PRESAMPLING` is on (the default), sampling enabled dimensions that have none. It takes only idle capacity. It has its own section, meant to be tuned. |
@@ -55,7 +55,7 @@ Each dimension resolves to one statement. One function in `zsql-core`
 the field has no `sample_sql`, the planner is asked, as for any query, for
 
 ```
-"<dimension>", calc(count(*), integer) as n desc, limit <sample_size + 1>, hints (<lookup tables>)
+"<dimension>", calc(count(*), integer) as n desc, limit <sample_size + 2>, hints (<lookup tables>)
 ```
 
 under an empty security context. The planner picks the table and the
@@ -74,7 +74,9 @@ What comes back, one row per value:
 | `n` | `COUNT(*)`: rows that hold the value **in the table the planner chose**. On a dimension table that is dimension rows, so a near-unique column gives `n = 1` throughout. It is not weighted by a fact table (see "Deferred"). |
 
 ordered by `n` descending (ties are the warehouse's to break), at most
-`sample_size + 1` rows. The planner lays the dimension first and the
+`sample_size + 2` rows: the values, one row more that says the list was
+cut, and one for the null group, which is a row of the result and not a
+value. The planner lays the dimension first and the
 calculation last, so the columns are read by position, never by name
 (`crates/cli/src/commands/sample.rs:361-365` relies on the same).
 
@@ -82,7 +84,7 @@ What is worked out from those rows when the sample is loaded:
 
 | Statistic | How |
 |---|---|
-| `complete` | fewer than `sample_size + 1` rows came back. Otherwise the list was cut: the last row is dropped and `complete` is false. |
+| `complete` | fewer than `sample_size + 2` rows came back, and no more than `sample_size` of them hold a value. Otherwise the list was cut: the first `sample_size` values are kept and `complete` is false. The null group is never counted as a value, so it takes no value's place and does not make a whole list look cut. |
 | `distinct` | the number of values, when `complete`; unknown (null) when cut. |
 | `nulls` | the `n` of the null group, when it was among the rows. A null is not a value: it is left out of the list and reported here. `0` when the sample is complete and had none; null when cut and not seen. |
 | `rows` | the sum of `n` over the values kept: the rows the list accounts for. With `complete`, a client can show each value's share as `n / rows`. |
@@ -118,10 +120,8 @@ read a small lookup table instead of a large fact table, or to order by
 something other than frequency.
 
 When a field has one, the planner is not asked, and the server sends that
-text to the warehouse **exactly as written**: nothing wraps it, no count is
-added, no limit or order is appended, and the field's `sample_size` and a
-request's `sample_size` do not apply. What it returns is taken as
-documented:
+text to the warehouse with **one change: its row limit**. No count is
+added and no order is appended. What it returns is taken as documented:
 
 - the **first column** is the value;
 - the **second column**, if there is one and it is a number, is the
@@ -131,10 +131,60 @@ documented:
 - further columns are ignored;
 - the **order is the statement's**. The server does not re-sort;
 - a null in the first column is dropped, as for a planned sample;
-- at most `MAX_SAMPLE_SIZE` (20,000) rows are read. A statement that
-  returns more is cut there and `complete` is false; otherwise `complete`
-  is true and `distinct` is the number of values, on the modeller's word
-  that the statement returns each value once.
+- it is cut at the sample's size by the rule a planned sample is:
+  `complete` is false when it has more values than that, and otherwise
+  true, with `distinct` the number of values, on the modeller's word that
+  the statement returns each value once.
+
+**The row limit.** A `sample_sql` always runs under a limit, and the limit
+is the sample's: the field's `sample_size`, or a request's in its place,
+which is never more than 20,000 (`MAX_SAMPLE_SIZE`). The statement is
+limited to `sample_size + 2` rows, as a planned one is, so `complete`
+means the same for both. A limit the modeller wrote is **replaced**,
+whether it was larger or smaller: `limit 500` on a field whose
+`sample_size` is 1000 becomes `limit 1002`. To keep fewer values, set
+`sample_size`.
+
+The limit is written in the datasource's dialect by
+`Dialect::limit_statement` (`crates/dialect/src/limit.rs`). The repo has
+no SQL parser and none was added: re-rendering a modeller's statement
+from a syntax tree would change more of it than its limit. The statement
+is read as tokens instead (strings, quoted names, comments and brackets
+told apart from words), and only the words outside every bracket are
+looked at, so a subquery's or a common table expression's limit is never
+taken for the statement's.
+
+| The statement has | What is done |
+|---|---|
+| `LIMIT n`, with or without `OFFSET m`; MySQL's `LIMIT m, n` | the count is replaced |
+| `FETCH FIRST n ROWS ONLY`, `OFFSET m ROWS FETCH NEXT n ROWS ONLY` | the count is replaced |
+| `TOP n` or `TOP (n)` (SQL Server; Redshift and Snowflake take it too) | replaced by the limit |
+| no limit | the dialect's clause is added: `LIMIT n` at the end, or `TOP (n)` in the `SELECT` on SQL Server (after `DISTINCT`; `FETCH NEXT n ROWS ONLY` when it ends in an `OFFSET`) |
+| anything it is not sure of | wrapped, below |
+| not a query (`SHOW`, `DESCRIBE`, `PRAGMA`) | left as it is |
+
+When the statement cannot be read surely enough to change, it is not
+guessed at. It is **wrapped as a derived table** and the limit goes on the
+query around it: `SELECT * FROM (<statement>) AS zsql_sample LIMIT n`,
+with its common table expressions left in front. That is what happens to
+a limit that is not a plain number (`LIMIT ALL`, a parameter, an
+expression), `TOP ... PERCENT` or `WITH TIES`, `FETCH FIRST ... WITH
+TIES`, set operations (`UNION` and the rest) with no limit after them, a
+statement that begins with a bracket, one with a clause that must stay
+last (`FOR UPDATE`, ClickHouse's `SETTINGS` and `FORMAT`), two kinds of
+limit at once, and text whose strings cannot be told apart for certain
+(a backslash before a quote, a dollar-quoted string, a quote left open).
+Two things differ for a wrapped statement, and a modeller who minds
+writes the statement so it is not wrapped: a limit of its own still holds
+inside, so the smaller of the two wins; and a warehouse that does not
+keep a derived table's order (Trino, BigQuery, Snowflake) may return the
+rows in another, and SQL Server refuses an `ORDER BY` there outright.
+
+A statement left as it is has no limit in its text, so its job is cut
+instead: a `sample` job stops reading at its `row_limit`
+(`sample_size + 2`) whatever its statement returns, and keeps no row past
+it. A load reads no more than those rows of a result either, and leaves
+the gzip members past them packed.
 
 "Running `sample_sql` on the server" means the server sends the warehouse a
 whole statement that came from a deployed model file, not one the planner
@@ -196,7 +246,8 @@ What that means for samples:
   that a request sending a `connection` that points somewhere else is
   answered from the same key. Samples inherit that property of the cache
   and do not change it.
-- A `sample_sql` is keyed by its own text.
+- A `sample_sql` is keyed by its own text with the sample's limit in it,
+  so the same field at two sizes is two samples, as for a planned one.
 
 The key is shown as the sample's `id`: `s-` and its first 20 hex digits.
 
@@ -298,7 +349,7 @@ A loaded sample is built once from its file:
 
 - **The rows as text**, one buffer of `[value, n]` lines plus an offset per
   row. For a planned sample these are the stored lines with the null group
-  and the cut row taken out; for a `sample_sql` each line is rewritten to
+  and the rows past the cut taken out; for a `sample_sql` each line is rewritten to
   that two-element shape. A page is a slice of the buffer joined with
   commas: no value is parsed or serialized to answer (decision 3 of
   `docs/cache-format.md`, applied in memory).
@@ -707,7 +758,8 @@ Every route is also under `/orgs/{org}`.
   others go ahead. If every field is refused the answer is 400
   `NotSampled` with the same entries.
 - `sample_size`: optional, 1 to 20000, in place of each field's own. Not
-  remembered. Ignored for a field with `sample_sql`.
+  remembered. For a field with `sample_sql` it is the limit that
+  statement runs under.
 - `expiry`: optional. An existing sample older than this does not answer.
   Without it, each field's own expiry decides.
 - `fresh`: run even though a sample would answer.
@@ -877,7 +929,7 @@ Each ships alone and leaves `./bin/ci` green.
 
 | Phase | What | Proved by |
 |---|---|---|
-| 1. The statement | `crates/core/src/sample.rs`: the planned statement, the `size + 1` rule, the `sample_sql` rules, the statistics, the field-to-key memo. `SampleExpiry`, `sample_expiry` on field and datasource, `autosample` on datasource (both among `HOW_IT_IS_USED`, `crates/server/src/credentials.rs:31-42`). The local sampler, the samples file and its reader are removed, with the deploy's handling of it. | Unit tests: the statistics for a complete list, a cut list, a null group, and a `sample_sql` with one column, two, and a non-numeric second. Expiry parsing: every unit, `m` refused, month-end clamp. |
+| 1. The statement | `crates/core/src/sample.rs`: the planned statement, the `size + 2` rule, the `sample_sql` rules and its row limit, the statistics, the field-to-key memo. `SampleExpiry`, `sample_expiry` on field and datasource, `autosample` on datasource (both among `HOW_IT_IS_USED`, `crates/server/src/credentials.rs:31-42`). The local sampler, the samples file and its reader are removed, with the deploy's handling of it. | Unit tests: the statistics for a complete list, a cut list, a null group, and a `sample_sql` with one column, two, and a non-numeric second. Expiry parsing: every unit, `m` refused, month-end clamp. |
 | 2. Samples as results | `Kind::Sample`, migration 5, the lookup taking both kinds, the `sample` mark and its carry-over, read-only opening. `POST .../sample` with `fresh`, `expiry`, `sample_size`, and the refusal. Jobs filter and row fields, request log kind. | In `zsql-exec`: a second submit hits and carries the first's `finished_at`; a concurrent one attaches; `fresh` runs; a `/run` of the same text is answered by the sample and the reverse; a marked result outlives its `cache_ttl`; a dirty sample is still found. On the DuckDB TPC-DS project: values and counts match a hand-written query. |
 | 3. Reads | Heads, the loaded form, the LRU, cold load. `GET /values` with paging, search, `ETag`. `GET .../samples`, `GET /samples`. `/status`. | The bench meets the budgets. Under a cap of a few entries: eviction, cold reload, and a response in flight across an eviction are all correct. Pages cover a sample exactly once. |
 | 4. Autosample and invalidation | Read-started sampling, wait and 202, the seat hand-over, failure back-off, the off switches. Dirty samples served stale. `sample_sql` on the server and `ZSQL_SAMPLE_SQL`. The 30-day drop. | 1,000 concurrent reads across two branches make one job. A write in `sample_sql` is refused, and a `sample_sql` reaches the warehouse byte for byte. Invalidating a table makes exactly the samples that read it stale. |
@@ -924,6 +976,14 @@ change is wrong; nothing goes on `KNOWN_DIFFERENCES` without asking.
    `cache_ttl`.
 4. Three environment settings; the rest stay constants.
 
+## Decided after review
+
+5. **A `sample_sql` always runs under the sample's row limit**
+   (2026-12-03, replacing "run exactly as written"): the field's
+   `sample_size` or the request's, never more than 20,000, in place of
+   any limit the modeller wrote, larger or smaller, and cut by the rule
+   a planned sample is. See "`sample_sql`".
+
 ## Decided while building
 
 Choices the plan did not settle, each taken the conservative way.
@@ -941,9 +1001,10 @@ Choices the plan did not settle, each taken the conservative way.
 4. **A request's `connection` applies to one datasource.** When the
    fields named are on several, the request is refused unless it names
    each under `connections`.
-5. **`sample_sql` is sent as the model compiles it**, which is as
+5. **`sample_sql` is read as the model compiles it**, which is as
    written but for the white space at its two ends: every text key of a
-   model is trimmed when it is read.
+   model is trimmed when it is read. (What is sent has the sample's row
+   limit in it: decision 28.)
 6. **A sample job's `cache_ttl` is its datasource's**, so `/run`
    judges the result as it would any other; the `sample` mark is what
    keeps it past that for readers of the sample.
@@ -1017,6 +1078,40 @@ Choices the plan did not settle, each taken the conservative way.
     with DuckDB behind the tests of the whole tick, not on a scripted
     source: nothing in the server stands in for a warehouse that can be
     told to be slow.
+
+27. **A sample is read from `sample_size + 2` rows, not `+ 1`.** The
+    null group is a row of the result and not a value: with one spare
+    row it took the place of the last value and made a whole list read
+    as cut. Two spare rows are one for the cut and one for the null
+    group, on every dialect, with the statement otherwise unchanged; a
+    list is whole when fewer rows than that came back and no more than
+    `sample_size` of them hold a value.
+28. **A `sample_sql`'s limit is written by reading the statement as
+    tokens, not by a SQL parser.** The repo has none, and one would
+    re-render the modeller's whole statement to change one number. What
+    the tokens do not settle is wrapped as a derived table, never
+    guessed at.
+29. **A wrapped `sample_sql` keeps its own limit inside**, so the
+    smaller of the two holds, where an unwrapped one's is replaced
+    outright; and its order is the warehouse's to keep or not.
+30. **A statement that is not a query is not rewritten** (`SHOW`,
+    `DESCRIBE`, `PRAGMA`): no limit can be written into one, and
+    wrapping would break it. Its job is cut at `row_limit` instead.
+31. **`row_limit` cuts a `sample` job, and only a `sample` job.** For
+    every other kind it stays what it was, a record of the limit in the
+    statement. A sample job that reaches it stops reading, keeps the
+    rows up to it and succeeds; its connection is closed and not kept,
+    since the rest of its rows are still arriving on it.
+32. **A run that a sample request joins is marked as a sample at
+    once**, while it is still running, and whatever becomes of it: a
+    mark on a job that then fails keeps nothing, since only a result
+    that succeeded is ever read as a sample.
+33. **A read whose rows cannot be loaded looks the key up again
+    first.** A newer sample answers it; none is a sample to make, by
+    the rules for a dimension that has none; and only rows that are
+    there and cannot be read are an error. A remembered result that no
+    sample has marked is looked up again once its `cache_ttl` has
+    passed, and is marked only after its rows were read.
 
 `harness/mcp-eval` has not been run against the new `values`
 description (646 characters) and tool arguments. It needs a rerun

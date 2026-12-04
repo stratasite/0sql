@@ -16,7 +16,7 @@ warehouse credentials.** That stays true through everything below.
 (2026-12-03: sampling moved to the server, and what this document says
 of it is history. `zsql sample` no longer reads a warehouse, there is no
 `samples/values.jsonl.gz`, nothing of a sample is deployed, and a
-`sample_sql` is run by the server exactly as written. `docs/sampling.md`
+`sample_sql` is run by the server, under the sample's row limit. `docs/sampling.md`
 is the plan of record for sampling; the catalog and generation parts
 below stand.)
 

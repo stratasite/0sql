@@ -104,7 +104,7 @@ async fn samples_are_asked_for_by_field_and_found_again() {
     let run = s
         .post(
             &format!("/projects/{SHOP}/branches/main/run"),
-            json!({ "expr": "\"Status\", calc(count(*), integer) as n desc, limit 1001" }),
+            json!({ "expr": "\"Status\", calc(count(*), integer) as n desc, limit 1002" }),
         )
         .await;
     assert_eq!((run.status, &run.body["cache"], &run.body["id"]), (StatusCode::OK, &json!("hit"), &made["job"]), "{}", run.body);
@@ -198,31 +198,57 @@ async fn a_sample_is_shared_by_the_branches_of_one_project() {
     assert_ne!(other.body["samples"][0]["sample"], made.body["samples"][0]["sample"]);
 }
 
-/// A `sample_sql` is the statement, sent exactly as it was written:
-/// its first column is the value, a second that is a number its count.
-/// It is opened to read, so a statement that writes is refused; and a
-/// server told not to run one says so.
+/// A `sample_sql` is the statement, under the sample's own row limit
+/// in place of any it wrote: its first column is the value, a second
+/// that is a number its count, and it is cut at its size like any
+/// sample. It is opened to read, so a statement that writes is
+/// refused; and a server told not to run one says so.
 #[tokio::test]
-async fn a_sample_sql_is_run_exactly_as_written() {
+async fn a_sample_sql_is_limited_to_the_sample_size() {
     let s = server();
     let file = orders("own");
-    let own = "    sample_sql: |\n      SELECT  upper(status) AS s,\n        count(*)  -- as written\n      FROM orders WHERE status <> 'held' GROUP BY 1 ORDER BY 1\n";
+    let own = "    sample_size: 3\n    sample_sql: |\n      SELECT  upper(status) AS s,\n        count(*)  -- theirs\n      FROM orders WHERE status <> 'held' GROUP BY 1 ORDER BY 1 LIMIT 50000;\n";
     assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, own, "")).await.status, StatusCode::OK);
     let ask = format!("/projects/{SHOP}/branches/main/sample");
-    let a = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 2, "wait": 20 })).await;
+    let theirs = "SELECT  upper(status) AS s,\n  count(*)  -- theirs\nFROM orders WHERE status <> 'held' GROUP BY 1 ORDER BY 1 LIMIT";
+
+    // Four values at the field's size of three: cut, and it says so.
+    let a = s.post(&ask, json!({ "fields": ["Status"], "wait": 20 })).await;
     let made = &a.body["samples"][0];
-    assert_eq!(
-        (&made["status"], &made["values"], &made["complete"]),
-        (&json!("succeeded"), &json!(4), &json!(true)),
-        "a size does not apply: {}",
-        a.body
-    );
+    assert_eq!((&made["status"], &made["values"], &made["complete"]), (&json!("succeeded"), &json!(3), &json!(false)), "{}", a.body);
     let job = s.get(&format!("/results/{}", made["job"].as_str().unwrap())).await;
-    assert_eq!(
-        job.body["sql"], "SELECT  upper(status) AS s,\n  count(*)  -- as written\nFROM orders WHERE status <> 'held' GROUP BY 1 ORDER BY 1",
-        "as written, but for the space at its ends"
-    );
+    assert_eq!(job.body["sql"], json!(format!("{theirs} 5")), "its limit is the sample's, a row for the cut and one for a null group");
+    assert_eq!(job.body["rows"].as_array().unwrap().len(), 4, "{}", job.body);
     assert_eq!(job.body["rows"][0], json!(["NEW YORK", 1]), "in the statement's own order: {}", job.body);
+    let page = s.get(&format!("/projects/{SHOP}/branches/main/values/Status")).await;
+    assert_eq!(names(&page), ["NEW YORK", "OPEN", "PAID"], "{}", page.body);
+    assert_eq!(
+        (&page.body["sample_size"], &page.body["own_sql"], &page.body["complete"], &page.body["distinct"]),
+        (&json!(3), &json!(true), &json!(false), &Value::Null),
+        "{}",
+        page.body
+    );
+
+    // A request's size is another statement, larger than theirs or
+    // smaller; at four it holds every value and knows it.
+    let whole = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 4, "wait": 20 })).await;
+    let made = &whole.body["samples"][0];
+    assert_eq!((&made["values"], &made["complete"], &made["how"]), (&json!(4), &json!(true), &json!("started")), "{}", whole.body);
+    assert_eq!(s.get(&format!("/results/{}", made["job"].as_str().unwrap())).await.body["sql"], json!(format!("{theirs} 6")));
+    let one = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 1, "wait": 20 })).await;
+    assert_eq!((&one.body["samples"][0]["values"], &one.body["samples"][0]["complete"]), (&json!(1), &json!(false)), "{}", one.body);
+    let over = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 20_001 })).await;
+    assert_eq!(over.status, StatusCode::BAD_REQUEST, "never more than 20,000: {}", over.body);
+
+    // One with no limit of its own is given the sample's.
+    let bare = "    sample_size: 2\n    sample_sql: SELECT DISTINCT region FROM orders ORDER BY 1\n";
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, bare, "")).await.status, StatusCode::OK);
+    let a = s.post(&ask, json!({ "fields": ["Status"], "wait": 20 })).await;
+    let made = &a.body["samples"][0];
+    assert_eq!((&made["values"], &made["complete"]), (&json!(2), &json!(false)), "{}", a.body);
+    let job = s.get(&format!("/results/{}", made["job"].as_str().unwrap())).await;
+    assert_eq!(job.body["sql"], "SELECT DISTINCT region FROM orders ORDER BY 1\nLIMIT 4");
+    assert_eq!(job.body["rows"], json!([["East"], ["North"], ["South"]]), "{}", job.body);
 
     let writes = "    sample_sql: DELETE FROM orders\n";
     assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, writes, "")).await.status, StatusCode::OK);
@@ -1086,7 +1112,7 @@ async fn a_remembered_sample_whose_result_is_gone_is_sampled_again() {
     let run = s
         .post(
             &format!("/projects/{SHOP}/branches/main/run"),
-            json!({ "expr": "\"Status\", calc(count(*), integer) as n desc, limit 1001", "cache_ttl": "1s" }),
+            json!({ "expr": "\"Status\", calc(count(*), integer) as n desc, limit 1002", "cache_ttl": "1s" }),
         )
         .await;
     assert_eq!(run.status, StatusCode::OK, "{}", run.body);
@@ -1117,4 +1143,33 @@ async fn a_remembered_sample_whose_result_is_gone_is_sampled_again() {
     std::fs::remove_dir_all(s.app.runs.rows(&record).unwrap()).unwrap();
     let read = s.get(&format!("{values}?autosample=false")).await;
     assert_eq!((read.status, &read.body["error"]["class"]), (StatusCode::NOT_FOUND, &json!("NoSample")), "{}", read.body);
+}
+
+/// The rows with no status are a group of their own in what the
+/// warehouse returns, and not a value: at a size the values just fit,
+/// the list is whole and every value is in it.
+#[tokio::test]
+async fn the_null_group_takes_no_values_place() {
+    let s = server();
+    let file = orders("nulls");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    let ask = format!("/projects/{SHOP}/branches/main/sample");
+    // Five statuses and the rows with none.
+    let fits = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 5, "wait": 20 })).await;
+    let made = &fits.body["samples"][0];
+    assert_eq!((&made["values"], &made["complete"]), (&json!(5), &json!(true)), "{}", fits.body);
+    let page = s.get(&format!("/projects/{SHOP}/branches/main/values/Status?sample_size=5")).await;
+    assert_eq!(
+        (&page.body["complete"], &page.body["distinct"], &page.body["nulls"], &page.body["total"]),
+        (&json!(true), &json!(5), &json!(2), &json!(5)),
+        "{}",
+        page.body
+    );
+    let mut all = names(&page);
+    all.sort();
+    assert_eq!(all, ["New York", "held", "open", "paid", "shipped"]);
+    // One fewer and it is cut, at four values.
+    let cut = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 4, "wait": 20 })).await;
+    let made = &cut.body["samples"][0];
+    assert_eq!((&made["values"], &made["complete"]), (&json!(4), &json!(false)), "{}", cut.body);
 }

@@ -1088,7 +1088,20 @@ impl Inner {
             }
             let mut writing = self.store.begin(&record.id)?;
             let asked = Instant::now();
-            let mut streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel, deadline });
+            // A sample is read no further than the rows it was asked
+            // for, whatever its statement returns: a `sample_sql` that
+            // could not be limited in its text is cut here.
+            let most = record.row_limit.filter(|_| record.kind == Kind::Sample);
+            let capped = |src: &mut Box<dyn zsql_datasource::Source>, writing: &mut crate::store::Writing| {
+                let mut sink = Stoppable { sink: writing, cancel, deadline, most, taken: 0, full: false };
+                let streamed = src.stream(&record.sql, &mut sink);
+                if sink.full {
+                    (Ok(()), true)
+                } else {
+                    (streamed, false)
+                }
+            };
+            let (mut streamed, mut cut) = capped(&mut src, &mut writing);
             // A kept connection may have gone stale while it waited. A
             // read that failed on one before it handed anything over is
             // asked again on a new connection. Never a statement that
@@ -1103,13 +1116,15 @@ impl Inner {
                     src = reopen(left().unwrap_or(budget).max(Duration::from_millis(1)))?;
                     self.cancellable(id, src.as_ref(), cancel);
                     writing = self.store.begin(&record.id)?;
-                    streamed = src.stream(&record.sql, &mut Stoppable { sink: &mut writing, cancel, deadline });
+                    (streamed, cut) = capped(&mut src, &mut writing);
                 }
             }
             self.lock().cancellers.remove(id);
             // A connection whose statement ran clean is good for another;
             // not one a cancel was sent on, which may land on the next.
-            if let (Ok(()), Some(key), false) = (&streamed, &pool_key, cancel.load(Ordering::SeqCst)) {
+            // Nor one whose read was cut short: the rest of its rows
+            // are still on their way.
+            if let (Ok(()), Some(key), false) = (&streamed, &pool_key, cut || cancel.load(Ordering::SeqCst)) {
                 self.keep(key, src);
             }
             match (streamed, writing.failure()) {
@@ -1262,7 +1277,15 @@ struct Stoppable<'a> {
     sink: &'a mut dyn Sink,
     cancel: &'a AtomicBool,
     deadline: Option<i64>,
+    /// The most rows it takes, for a job that is capped: a sample.
+    most: Option<u64>,
+    taken: u64,
+    /// Set when it stopped the read at its cap: that read did not fail.
+    full: bool,
 }
+
+/// What a capped sink ends a read with once it has its rows.
+const ENOUGH: &str = "it has the rows it was to read";
 
 impl Stoppable<'_> {
     fn check(&self) -> zsql_datasource::Result<()> {
@@ -1284,7 +1307,25 @@ impl Sink for Stoppable<'_> {
 
     fn batch(&mut self, batch: arrow_array::RecordBatch) -> zsql_datasource::Result<()> {
         self.check()?;
-        self.sink.batch(batch)
+        let Some(most) = self.most else { return self.sink.batch(batch) };
+        let left = most.saturating_sub(self.taken);
+        let rows = batch.num_rows() as u64;
+        if rows < left {
+            self.taken += rows;
+            return self.sink.batch(batch);
+        }
+        // The cap is reached: the rows up to it are kept, and the read
+        // is told to stop where its transport can stop.
+        if left > 0 {
+            self.sink.batch(batch.slice(0, left as usize))?;
+            self.taken = most;
+        }
+        if rows == left {
+            // Exactly its rows: more may follow, or none.
+            return Ok(());
+        }
+        self.full = true;
+        Err(zsql_datasource::Error::Query("run".into(), ENOUGH.into()))
     }
 
     fn affected(&mut self, rows: u64) -> zsql_datasource::Result<()> {

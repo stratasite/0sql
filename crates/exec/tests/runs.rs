@@ -852,6 +852,30 @@ fn a_run_a_sample_joined_makes_a_sample() {
     assert!(!plain.sample);
 }
 
+/// A sample job is read no further than the rows it was asked for,
+/// whatever its statement returns; a run's row limit is its
+/// statement's to keep, and cuts nothing here.
+#[test]
+fn a_sample_job_stops_at_its_row_limit() {
+    let scratch = Scratch::new("sample-cap");
+    let runs = scratch.runs(4);
+    let all = "SELECT id, name FROM t ORDER BY id";
+    let (cut, _) = runs.submit(Submit { row_limit: Some(12), ..sample_of(&scratch, all, false) }).unwrap();
+    let cut = runs.wait(&cut.id, Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!((cut.status, cut.row_count), (Status::Succeeded, Some(12)), "{cut:?}");
+    let lines = zsql_exec::Lines::open(&runs.rows(&cut).unwrap()).unwrap();
+    assert_eq!(lines.rows(), 12);
+    // One that returns no more than its limit is whole.
+    let few = "SELECT id FROM t WHERE id < 12 ORDER BY id";
+    let (whole, _) = runs.submit(Submit { row_limit: Some(12), ..sample_of(&scratch, few, false) }).unwrap();
+    assert_eq!(runs.wait(&whole.id, Duration::from_secs(20)).unwrap().unwrap().row_count, Some(12));
+    let (run, _) = runs.submit(Submit { row_limit: Some(12), ..scratch.submit("SELECT id FROM t") }).unwrap();
+    assert_eq!(runs.wait(&run.id, Duration::from_secs(20)).unwrap().unwrap().row_count, Some(5_000));
+    // The connection a cut read was on still works for the next.
+    let (next, _) = runs.submit(Submit { row_limit: Some(3), ..sample_of(&scratch, "SELECT name FROM t", false) }).unwrap();
+    assert_eq!(runs.wait(&next.id, Duration::from_secs(20)).unwrap().unwrap().row_count, Some(3));
+}
+
 /// A job waiting behind others' goes no later than the most urgent
 /// request that has joined it.
 #[test]
