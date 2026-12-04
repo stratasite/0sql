@@ -91,11 +91,13 @@ pub fn memory_of(text: &str) -> Result<u64, String> {
         }
         return Ok(available_memory().map_or(256 << 20, |bytes| bytes / 100 * share));
     }
-    let (digits, unit) = match text.trim_end_matches('b').char_indices().last() {
-        Some((at, 'k')) => (&text[..at], 1u64 << 10),
-        Some((at, 'm')) => (&text[..at], 1 << 20),
-        Some((at, 'g')) => (&text[..at], 1 << 30),
-        _ => (text.as_str(), 1),
+    // `b` may close any of them: 512mb, and a plain count of bytes too.
+    let bare = text.strip_suffix('b').unwrap_or(&text);
+    let (digits, unit) = match bare.char_indices().last() {
+        Some((at, 'k')) => (&bare[..at], 1u64 << 10),
+        Some((at, 'm')) => (&bare[..at], 1 << 20),
+        Some((at, 'g')) => (&bare[..at], 1 << 30),
+        _ => (bare, 1),
     };
     digits.trim().parse::<u64>().ok().and_then(|n| n.checked_mul(unit)).ok_or_else(wrong)
 }
@@ -438,12 +440,16 @@ pub(crate) struct Body {
 /// What is known of the sample under one key: the result it is read
 /// from, and its rows while they are in memory.
 pub(crate) struct Head {
+    /// The key it is found by.
+    key: String,
     pub(crate) record: Record,
     /// When its rows were read, in seconds.
     pub(crate) sampled_at: i64,
     /// Bytes its result takes on disk.
     result_bytes: Option<u64>,
     body: Mutex<Option<Arc<Body>>>,
+    /// Held while its rows are read from their result.
+    loading: Mutex<()>,
     /// When it was last read, in milliseconds.
     used: AtomicI64,
     /// Reads not yet written to the `samples` table.
@@ -535,10 +541,12 @@ impl Samples {
         let result_bytes = runs.jobs().row(&record.id).map_err(internal)?.and_then(|row| row.result_bytes);
         let sampled_at = record.finished_at.as_deref().and_then(zsql_exec::parse_rfc3339).unwrap_or(0) as i64;
         Ok(Some(Arc::new(Head {
+            key: key.to_string(),
             record,
             sampled_at,
             result_bytes,
             body: Mutex::new(None),
+            loading: Mutex::new(()),
             used: AtomicI64::new(now_ms()),
             reads: AtomicU64::new(0),
             verify: AtomicBool::new(false),
@@ -572,43 +580,55 @@ impl Samples {
 
     /// The rows of a sample, read from its result when they are not in
     /// memory. With `cold` false, only what is in memory already.
-    fn body(&self, runs: &zsql_exec::Runs, head: &Arc<Head>, shape: Shape, cold: bool) -> Result<Option<Arc<Body>>, ApiError> {
-        let made = {
-            let mut slot = crate::lock(&head.body);
-            if let Some(body) = slot.as_ref().filter(|b| b.shape == shape) {
-                return Ok(Some(body.clone()));
-            }
-            if !cold {
-                return Ok(None);
-            }
-            // A result a run made, first read as a sample here, is kept
-            // as one from now on.
-            if !head.record.sample {
-                runs.jobs().mark_sample(&head.record.id).map_err(internal)?;
-            }
-            // Read under the sample's own lock: a hundred readers of a
-            // sample not yet in memory read it once.
-            let loaded = load(runs, &head.record, shape)?;
-            let first_gzip = crate::exec::gzipped(loaded.first_page()).map_err(internal)?;
-            let bytes = (loaded.bytes() + first_gzip.len()) as u64;
-            let body = Arc::new(Body { loaded, shape, first_gzip, bytes });
-            self.cold_loads.fetch_add(1, Ordering::Relaxed);
-            // One sample larger than everything samples may take is
-            // answered from its file each time, and never held.
-            if bytes > self.settings.memory {
-                if let Some(old) = slot.take() {
-                    self.held.fetch_sub(old.bytes, Ordering::Relaxed);
-                }
+    pub(crate) fn body(&self, runs: &zsql_exec::Runs, head: &Arc<Head>, shape: Shape, cold: bool) -> Result<Option<Arc<Body>>, ApiError> {
+        let held = |head: &Head| crate::lock(&head.body).as_ref().filter(|b| b.shape == shape).cloned();
+        if let Some(body) = held(head) {
+            return Ok(Some(body));
+        }
+        if !cold {
+            return Ok(None);
+        }
+        // Read under the sample's own lock: a hundred readers of a
+        // sample not yet in memory read it once.
+        let _loading = crate::lock(&head.loading);
+        if let Some(body) = held(head) {
+            return Ok(Some(body));
+        }
+        // A result a run made, first read as a sample here, is kept as
+        // one from now on.
+        if !head.record.sample {
+            runs.jobs().mark_sample(&head.record.id).map_err(internal)?;
+        }
+        let loaded = load(runs, &head.record, shape)?;
+        let first_gzip = crate::exec::gzipped(loaded.first_page()).map_err(internal)?;
+        let bytes = (loaded.bytes() + first_gzip.len()) as u64;
+        let body = Arc::new(Body { loaded, shape, first_gzip, bytes });
+        self.cold_loads.fetch_add(1, Ordering::Relaxed);
+        {
+            // Held, and counted, only by the head the map has: one that
+            // was replaced while its rows were read is nobody's to let
+            // go of, so what it held would be counted for good. The map
+            // is locked before the rows are, as `put` locks them.
+            let heads = crate::read(&self.heads);
+            let current = heads.get(&head.key).and_then(Option::as_ref).is_some_and(|h| Arc::ptr_eq(h, head));
+            if !current {
                 return Ok(Some(body));
             }
-            if let Some(old) = slot.replace(body.clone()) {
+            let mut slot = crate::lock(&head.body);
+            // One sample larger than everything samples may take is
+            // answered from its file each time, and never held.
+            let old = if bytes > self.settings.memory {
+                slot.take()
+            } else {
+                self.held.fetch_add(bytes, Ordering::Relaxed);
+                slot.replace(body.clone())
+            };
+            if let Some(old) = old {
                 self.held.fetch_sub(old.bytes, Ordering::Relaxed);
             }
-            self.held.fetch_add(bytes, Ordering::Relaxed);
-            body
-        };
+        }
         self.make_room(head);
-        Ok(Some(made))
+        Ok(Some(body))
     }
 
     /// Lets go of the rows read longest ago until what is held is
@@ -647,7 +667,15 @@ impl Samples {
             return;
         };
         let Some(key) = ended.cache_key.as_deref() else { return };
-        crate::lock(&self.pending).remove(key);
+        // Only the job this server waits on: another that ends under
+        // the key (a run of the same statement, an older sample job)
+        // leaves that one pending.
+        {
+            let mut pending = crate::lock(&self.pending);
+            if pending.get(key).is_some_and(|job| *job == ended.id) {
+                pending.remove(key);
+            }
+        }
         // How its last job ended, for whoever asks why there is no
         // sample, and so a read does not start another at once.
         match ended.status {

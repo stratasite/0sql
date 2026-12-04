@@ -995,3 +995,76 @@ async fn invalidating_a_table_reaches_only_the_samples_that_read_it() {
     assert_eq!(fed.body["samples"].as_array().unwrap().len(), 1, "{}", fed.body);
     assert_eq!(fed.body["samples"][0]["fields"][0]["field"], "city", "{}", fed.body);
 }
+
+/// A size is bytes or a number with a unit, and `b` may close either.
+#[test]
+fn a_size_of_memory_is_read_with_or_without_its_b() {
+    let of = crate::samples::memory_of;
+    assert_eq!(of("104857600"), Ok(104_857_600));
+    assert_eq!(of("104857600b"), Ok(104_857_600), "a plain count of bytes that says so");
+    assert_eq!(of(" 512M "), Ok(512 << 20));
+    assert_eq!(of("512mb"), Ok(512 << 20));
+    assert_eq!(of("1kb"), Ok(1 << 10));
+    assert_eq!(of("2g"), Ok(2 << 30));
+    for wrong in ["", "b", "mb", "10x", "1.5g", "-1", "12bb"] {
+        assert!(of(wrong).is_err(), "{wrong}");
+    }
+}
+
+/// Rows read for a head that was replaced while they were read are
+/// handed to the reader and not held: nothing could let them go, so
+/// they would count against the cap for good.
+#[tokio::test]
+async fn rows_read_for_a_replaced_head_are_not_counted() {
+    let s = server();
+    let file = orders("replaced");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+    let samples = &s.app.samples;
+    let target = crate::samples::target(&s.app, ("default", SHOP, "main"), "Status", None, None).ok().unwrap();
+    let old = samples.head(&s.app.runs, &target.key).ok().unwrap().expect("a sample");
+    // Looked up again, as a job that ends under the key has it: the
+    // map holds another head now.
+    samples.refresh(&s.app.runs, &target.key);
+    let body = samples.body(&s.app.runs, &old, target.statement.shape(), true).ok().unwrap().expect("its rows");
+    assert_eq!(body.loaded.len(), 5);
+    let status = samples.status();
+    assert_eq!((&status["bytes"], &status["loaded"]), (&json!(0), &json!(0)), "{status}");
+    // Asked again of the old head, they are read again and still not held.
+    samples.body(&s.app.runs, &old, target.statement.shape(), true).ok().unwrap().expect("its rows");
+    assert_eq!(samples.status()["bytes"], 0);
+    // The head the map has holds its rows, and they are counted once.
+    let now = samples.head(&s.app.runs, &target.key).ok().unwrap().expect("a sample");
+    for _ in 0..2 {
+        samples.body(&s.app.runs, &now, target.statement.shape(), true).ok().unwrap().expect("its rows");
+    }
+    let status = samples.status();
+    assert_eq!((&status["bytes"], &status["loaded"]), (&json!(body.loaded.bytes() as u64 + gzip_len(&body)), &json!(1)), "{status}");
+}
+
+fn gzip_len(body: &crate::samples::Body) -> u64 {
+    crate::exec::gzipped(body.loaded.first_page()).unwrap().len() as u64
+}
+
+/// A job that ends under a key is not the one this server waits on
+/// for it unless it is that job.
+#[tokio::test]
+async fn only_the_pending_job_ending_clears_it() {
+    let s = server();
+    let file = orders("pending");
+    assert_eq!(s.deploy(SHOP, "main", project(SHOP, &file, "", "")).await.status, StatusCode::OK);
+    let made = sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+    let samples = &s.app.samples;
+    let target = crate::samples::target(&s.app, ("default", SHOP, "main"), "Status", None, None).ok().unwrap();
+    let ended = s.app.runs.get(made.body["samples"][0]["job"].as_str().unwrap()).unwrap().expect("its job");
+    // Another job reads the key now.
+    let waiting = zsql_exec::Record { id: "r-20261203-waiting".into(), status: zsql_exec::Status::Queued, ..ended.clone() };
+    samples.expect(&s.app.runs, &target.key, &waiting);
+    assert_eq!(samples.pending_of(&target.key).as_deref(), Some("r-20261203-waiting"));
+    // The older one is heard of again, as a request that waited on it tells it.
+    samples.changed(&s.app.runs, Some(&ended));
+    assert_eq!(samples.pending_of(&target.key).as_deref(), Some("r-20261203-waiting"), "another job's end is not this one's");
+    let over = zsql_exec::Record { status: zsql_exec::Status::Cancelled, ..waiting };
+    samples.changed(&s.app.runs, Some(&over));
+    assert_eq!(samples.pending_of(&target.key), None);
+}
