@@ -270,16 +270,29 @@ pub(crate) fn run(command: Command, project: Option<PathBuf>) -> Result<()> {
         Command::Deployments { remote } => {
             let at = Where::with(project, remote);
             let v = at.client().get(&format!("{}/projects", remote::org_path(at.org().as_deref())))?;
-            for d in v["deployments"].as_array().into_iter().flatten() {
+            let deployments = v["deployments"].as_array().cloned().unwrap_or_default();
+            if deployments.is_empty() {
+                println!("nothing is deployed");
+                return Ok(());
+            }
+            println!("{:<32} {:<16} {:<20} WHAT IT HOLDS", "PROJECT", "BRANCH", "DEPLOYED");
+            for d in &deployments {
+                let warnings = d["warnings"].as_array().map(Vec::len).unwrap_or(0);
                 println!(
-                    "{:<32} {:<16} {} tables, {} fields, {} policies, {} values, {} tests",
+                    "{:<32} {:<16} {:<20} {} tables, {} fields, {} policies, {} sampled, {} tests{}",
                     d["project"].as_str().unwrap_or(""),
                     d["branch"].as_str().unwrap_or(""),
+                    d["deployed_at"].as_str().unwrap_or("-"),
                     d["tables"],
                     d["fields"],
                     d["policies"],
                     d["sampled"],
-                    d["tests"]
+                    d["tests"],
+                    match warnings {
+                        0 => String::new(),
+                        1 => ", 1 warning".to_string(),
+                        n => format!(", {n} warnings"),
+                    }
                 );
             }
             Ok(())
