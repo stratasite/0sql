@@ -381,11 +381,15 @@ async fn values_are_read_a_page_at_a_time() {
     sampled(&s, json!({ "fields": ["Status"], "sample_size": 2, "wait": 20 })).await;
     let small = s.get(&format!("{base}/Status?sample_size=2")).await;
     assert_eq!(
-        (names(&small), &small.body["complete"], &small.body["distinct"], &small.body["nulls"]),
-        (vec!["open".to_string(), "paid".to_string()], &json!(false), &Value::Null, &Value::Null),
+        (names(&small), &small.body["complete"], &small.body["distinct"]),
+        (vec!["open".to_string(), "paid".to_string()], &json!(false), &Value::Null),
         "{}",
         small.body
     );
+    // The fourth row read is a tie at two between the null group and
+    // `held`, and ties are the warehouse's to break: the null group is
+    // either seen, and counted, or not seen, and unknown.
+    assert!(small.body["nulls"].is_null() || small.body["nulls"] == 2, "{}", small.body);
     assert_eq!(small.body["rows"], 14, "the rows its two values account for");
     assert_ne!(small.body["sample"], a.body["sample"]);
 
