@@ -4,5 +4,10 @@
     "cases": 448
   },
   "cases": 385,
-  "universes": 82
+  "universes": 82,
+  "zsql_authored": {
+    "file": "cases/zsql_regressions_test.jsonl",
+    "cases": 3,
+    "note": "Written in 0sql, not captured from Rails: shapes no Rails golden reaches, each checked by hand. By reading, Rails would plan the snapshot ones wrongly: its create_merge_node (dag.rb) takes the snapshot calc along."
+  }
 }
