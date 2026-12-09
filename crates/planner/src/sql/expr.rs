@@ -107,11 +107,235 @@ pub fn entity_gsub(sql: &str, entity_name: &str, replacement: &str) -> String {
     out
 }
 
+/// `sql` as an operand of a larger formula: in parentheses unless it is
+/// surely a single term, so the formula's operators cannot reach into it.
+/// `[Gross Value] / [Baskets]` over `sum(a) + sum(b)` is otherwise
+/// `sum(a) + sum(b) / count(...)`. Doubt wraps, since a needless pair
+/// changes nothing; a comment runs to the end of its line, so the closing
+/// parenthesis goes on a line of its own after one.
+pub fn as_operand(sql: &str) -> String {
+    let s = sql.trim();
+    if s.is_empty() || single_term(s) {
+        return s.to_string();
+    }
+    if s.contains("--") {
+        format!("({s}\n)")
+    } else {
+        format!("({s})")
+    }
+}
+
+/// Whether `sql` is one term whatever surrounds it: a number, a string, a
+/// name (`T0."a b"`, `x.y`), a call (`sum(x)`, `s.f(a, ')')`), or one pair
+/// of parentheses around everything. Anything else, an operator, a space,
+/// `::`, `CASE … END`, `OVER (…)`, a sign, is not.
+///
+/// Quoted text is read both as standard SQL (a doubled quote escapes one)
+/// and with backslash escapes as BigQuery and MySQL have them. Only a
+/// term under both readings is one, so no dialect's quoting fools it: a
+/// misreading ends a run too early or never, and either leaves text over.
+pub fn single_term(sql: &str) -> bool {
+    let s = sql.trim();
+    !s.is_empty() && term_end(s, false) == Some(s.len()) && term_end(s, true) == Some(s.len())
+}
+
+/// Where the one term at the start of `s` ends, or `None` when `s` does not
+/// start with one: a string, a number, a parenthesized group, or a dotted
+/// name with at most one call after it.
+fn term_end(s: &str, backslash: bool) -> Option<usize> {
+    let b = s.as_bytes();
+    match b[0] {
+        b'\'' => quoted(b, 0, b'\'', backslash),
+        b'(' => group(b, 0, backslash),
+        _ => {
+            let mut i = 0;
+            loop {
+                i = name_part(b, i, backslash)?;
+                if b.get(i) == Some(&b'.') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if b.get(i) == Some(&b'(') {
+                i = group(b, i, backslash)?;
+            }
+            Some(i)
+        }
+    }
+}
+
+/// One part of a dotted name at `i`: a quoted identifier or a run of word
+/// characters (which also covers a number, `1.5` being two parts).
+fn name_part(b: &[u8], i: usize, backslash: bool) -> Option<usize> {
+    match b.get(i)? {
+        b'"' => quoted(b, i, b'"', backslash),
+        b'`' => quoted(b, i, b'`', backslash),
+        b'[' => quoted(b, i, b']', false),
+        c if is_word(*c) => Some(i + b[i..].iter().take_while(|c| is_word(**c)).count()),
+        _ => None,
+    }
+}
+
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// The end of the quoted run opening at `i`, past its closing `close`; a
+/// doubled `close` is one escaped character. `None` when it never closes.
+fn quoted(b: &[u8], i: usize, close: u8, backslash: bool) -> Option<usize> {
+    let mut j = i + 1;
+    while j < b.len() {
+        if backslash && b[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if b[j] == close {
+            if b.get(j + 1) == Some(&close) {
+                j += 2;
+                continue;
+            }
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The end of the parenthesized group opening at `i`, past its matching
+/// `)`, stepping over strings and quoted names inside. `None` when it
+/// never closes.
+fn group(b: &[u8], i: usize, backslash: bool) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = i;
+    while j < b.len() {
+        match b[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            b'\'' => {
+                j = quoted(b, j, b'\'', backslash)?;
+                continue;
+            }
+            b'"' => {
+                j = quoted(b, j, b'"', backslash)?;
+                continue;
+            }
+            b'`' => {
+                j = quoted(b, j, b'`', backslash)?;
+                continue;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
 pub use zsql_spec::expr::{has_aggregates, parse_refs, ungroupable};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_terms_stay_bare() {
+        for s in [
+            "x",
+            "T0.\"sales_value\"",
+            "T0.\"a + b\"",
+            "A0.msr8511a3f",
+            "`proj.ds.t`.`col`",
+            "T0.[sales value]",
+            "\"we\"\"ird\"",
+            "42",
+            "1.5",
+            "1e5",
+            "'a + b'",
+            "'it''s'",
+            "sum(T0.\"sales_value\")",
+            "count(distinct T0.\"basket_id\")",
+            "sum(a + b)",
+            "coalesce(sum(a), 0)",
+            "concat_ws(' ', T0.\"first\", T0.\"last\")",
+            "f(')')",
+            "f('(')",
+            "f(\"a)b\")",
+            "f(`a)b`)",
+            "f('it''s )')",
+            "s.f(x)",
+            "CAST(x AS INT)",
+            "(a + b)",
+            "((a) + (b))",
+            "  sum(x)  ",
+            "größe",
+        ] {
+            assert!(single_term(s), "{s:?} is one term");
+            assert_eq!(as_operand(s), s.trim(), "{s:?} stays bare");
+        }
+    }
+
+    #[test]
+    fn compound_sql_is_wrapped() {
+        for s in [
+            "sum(a) + sum(b)",
+            "a + b",
+            "a+b",
+            "a - b",
+            "a * b",
+            "a || b",
+            "(a) + (b)",
+            "(a + b) * (c + d)",
+            "f(a) + g(b)",
+            "f(a)(b)",
+            "f (a)",
+            "-x",
+            "-1",
+            "+x",
+            "NOT x",
+            "x IS NULL",
+            "a AND b",
+            "a = b",
+            "x::int",
+            "(a + b)::int",
+            "CASE WHEN a THEN 1 ELSE 0 END",
+            "sum(a) OVER (PARTITION BY b)",
+            "a.b + 1",
+            "T0.\"x\" / 2",
+            "DATE '2020-01-01'",
+            "INTERVAL '1 day'",
+            "x[1]",
+            "ARRAY[1, 2]",
+            "f(x)[1]",
+            "?",
+            ":p",
+            "@p",
+            "f(a",
+            "'unclosed",
+            "\"unclosed",
+            "(a",
+            "a)",
+            // A misread string must not make one term of two.
+            "f('\\') + g('x')",
+            "f('it\\'s') + g(')')",
+            "f(\"a\\\") + g(\"b\")",
+            "'a' || 'b'",
+            "'it''s' || 'x'",
+        ] {
+            assert!(!single_term(s), "{s:?} is not one term");
+            assert_eq!(as_operand(s), format!("({})", s.trim()), "{s:?} is wrapped");
+        }
+    }
+
+    #[test]
+    fn a_trailing_comment_does_not_swallow_the_parenthesis() {
+        assert_eq!(as_operand("a + b -- the total"), "(a + b -- the total\n)");
+        assert_eq!(as_operand(""), "");
+    }
 
     #[test]
     fn qualifies_bare_and_quoted() {

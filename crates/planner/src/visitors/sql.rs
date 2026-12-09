@@ -3,7 +3,7 @@
 use crate::dag::{AliasKey, Entity, Filtered, Graph, Node, NodeId, Projected, RefKey, Reference};
 use crate::resolved::{FilledTree, ResolvedQuery};
 use crate::sql::dates;
-use crate::sql::expr::{entity_gsub, qualify, ungroupable};
+use crate::sql::expr::{as_operand, entity_gsub, qualify, ungroupable};
 use crate::sql::Builder;
 use crate::{Error, Result};
 use zsql_semantic::{DataType, Expression, Field, Predicate, SemanticModel};
@@ -759,6 +759,10 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
                 // A projection reference uses the projection's true alias.
                 Reference::Proj { proj } => proj.alias(),
             };
+            // An operand keeps its own precedence: `[Gross] / [Baskets]`
+            // over `sum(a) + sum(b)` divides the sum. A reference that is
+            // the whole formula is no operand and stays as it is.
+            let ref_sql = if entity_gsub(&base_sql, &name, "").trim().is_empty() { ref_sql } else { as_operand(&ref_sql) };
             base_sql = entity_gsub(&base_sql, &name, &ref_sql);
         }
         Ok(base_sql)
