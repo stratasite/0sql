@@ -386,6 +386,11 @@ pub struct ResolvedQuery<'a> {
     /// Static calculations visitors append to the query while planning
     /// (Rails pushes them onto the association target).
     pub extras: std::cell::RefCell<Vec<Rc<ResolvedProjection<'a>>>>,
+    /// The pids of those that serve one node and are no output of the
+    /// query, as the snapshot date a snapshot node joins on: a merge built
+    /// from the query's projections leaves them out, having nothing to
+    /// compute them from.
+    pub internal: std::cell::RefCell<Vec<usize>>,
     /// Segments the queryable can see, in creation order (sid = index).
     pub segments: Vec<Rc<ResolvedSegment<'a>>>,
 }
@@ -442,6 +447,7 @@ impl<'a> ResolvedSegment<'a> {
             hints: self.hints.clone(),
             tree: self.tree.clone(),
             extras: Default::default(),
+            internal: Default::default(),
             segments: vec![],
         }
     }
@@ -647,7 +653,7 @@ impl<'a> ResolvedQuery<'a> {
         }
         let projections: Vec<Rc<ResolvedProjection<'a>>> = projections.into_iter().map(Rc::new).collect();
         let segments = segments.into_iter().map(Rc::new).collect();
-        Ok(ResolvedQuery { def, projections, filters, hints, tree, extras: Default::default(), segments })
+        Ok(ResolvedQuery { def, projections, filters, hints, tree, extras: Default::default(), internal: Default::default(), segments })
     }
 
     /// Whether this is a segment planned for its own population.
@@ -699,6 +705,23 @@ impl<'a> ResolvedQuery<'a> {
 
     pub fn push_static(&self, calc: Rc<ResolvedProjection<'a>>) {
         self.extras.borrow_mut().push(calc);
+    }
+
+    /// A static that one node computes for its own use. It is seated like
+    /// any other, so later ordinals stay as they were, but it is not among
+    /// [`Self::output_projections`].
+    pub fn push_internal(&self, calc: Rc<ResolvedProjection<'a>>) {
+        self.internal.borrow_mut().push(calc.pid);
+        self.push_static(calc);
+    }
+
+    /// What a node that outputs the query carries: every projection so far
+    /// but the internal ones. A merge built after the snapshot visitor once
+    /// took its `MAX([Date]@d)` along and sent it, untranslated, to the
+    /// warehouse.
+    pub fn output_projections(&self) -> Vec<Rc<ResolvedProjection<'a>>> {
+        let internal = self.internal.borrow();
+        self.all_projections().into_iter().filter(|p| !internal.contains(&p.pid)).collect()
     }
 
     /// Rails `Query.static_calc`: a measure calculation over the formula,

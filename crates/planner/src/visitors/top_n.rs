@@ -103,6 +103,7 @@ fn build_via_sub_graph<'a>(
         hints: vec![],
         tree: FilledTree::Group("and".into(), filters.iter().map(|f| FilledTree::Leaf(f.fid)).collect()),
         extras: Default::default(),
+        internal: Default::default(),
         segments: vec![],
     };
     let opts = Options { auto_level_dims: true, datasource: Some(graph.datasource), ..Default::default() };

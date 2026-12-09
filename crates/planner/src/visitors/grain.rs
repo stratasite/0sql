@@ -76,7 +76,7 @@ pub fn create_agg_node<'a>(
 /// Rails `Dag.create_merge_node`.
 pub fn create_merge_node<'a>(graph: &mut Graph<'a>, q: &ResolvedQuery<'a>) -> NodeId {
     let filters = q.filters.iter().filter(|f| f.is_measure() && graph.dialect.final_measure_filter()).cloned().collect();
-    let merge = Node::merge(q.all_projections(), filters, graph.dialect.final_pass_measure_join_type().to_string());
+    let merge = Node::merge(q.output_projections(), filters, graph.dialect.final_pass_measure_join_type().to_string());
     graph.add_node(merge)
 }
 
