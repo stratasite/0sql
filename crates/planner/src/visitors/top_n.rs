@@ -110,6 +110,10 @@ fn build_via_sub_graph<'a>(
     let mut sub_graph = resolver::resolve_with(semantic, universes, dialects, &sub, &opts)?;
     sub_graph.dialect = graph.dialect.clone();
     crate::visitors::complex_measure::run(&mut sub_graph, semantic, universes, dialects, &sub)?;
+    // A snapshot measure ranks by the same as-of date the query reads it
+    // at, as a segment's sub-plan does; summed over every snapshot, the
+    // ranking picked brands by their history, not their stock.
+    crate::visitors::snapshot::run(&mut sub_graph, semantic, &sub)?;
     let root = graph.import(sub_graph);
     graph.nodes[root].purpose = Some("strategy");
     graph.nodes[root].should_order_by = Some(true);
@@ -125,7 +129,10 @@ fn build_count_node<'a>(
     dimension: &'a zsql_semantic::Field,
     filters: Vec<Rc<ResolvedFilter<'a>>>,
 ) -> Result<NodeId> {
-    let mut calc = (*q.static_calc(semantic, "row_count_measure", "count(*)")).clone_shallow();
+    let seated = q.static_calc(semantic, "row_count_measure", "count(*)");
+    // The ranking node's own count: no output of the query.
+    q.mark_internal(seated.pid);
+    let mut calc = (*seated).clone_shallow();
     calc.def.order_by = Some(OrderBy::Desc);
     calc.def.ordinal = Some(1);
     let base = graph.nodes[id].universe.clone().ok_or_else(|| Error::Resolution("top-n on a node without a universe".into()))?;

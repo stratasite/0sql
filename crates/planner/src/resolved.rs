@@ -715,6 +715,12 @@ impl<'a> ResolvedQuery<'a> {
         self.push_static(calc);
     }
 
+    /// Marks a static already seated as one node's own, as
+    /// [`Self::push_internal`] seats one.
+    pub fn mark_internal(&self, pid: usize) {
+        self.internal.borrow_mut().push(pid);
+    }
+
     /// What a node that outputs the query carries: every projection so far
     /// but the internal ones. A merge built after the snapshot visitor once
     /// took its `MAX([Date]@d)` along and sent it, untranslated, to the

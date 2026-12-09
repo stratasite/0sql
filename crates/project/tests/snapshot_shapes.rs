@@ -138,3 +138,43 @@ fn every_snapshot_shape_plans_to_translated_sql() {
     );
     assert!(planned >= 80, "most shapes plan: {planned} did; refused: {refused:#?}");
 }
+
+#[test]
+fn a_top_n_by_a_snapshot_measure_ranks_at_the_snapshot() {
+    let (semantic, dialects) = semantic();
+    let sql = plan(
+        &semantic,
+        &dialects,
+        serde_json::json!({
+            "projections": [{ "field": "Item Brand" }, { "field": INVENTORY }],
+            "filters": [{ "field": "Item Brand", "predicate": "top_n", "value": "5", "top_n_measure": INVENTORY }]
+        }),
+    )
+    .expect("plans");
+    // The ranking CTE is the one with the LIMIT; it reads the as-of date.
+    let ctes = sql.rsplit_once("\n)\nSELECT").map(|(c, _)| c).unwrap_or_else(|| panic!("CTEs:\n{sql}"));
+    let ranking = ctes.split("), ").find(|cte| cte.contains("LIMIT 5")).unwrap_or_else(|| panic!("a ranking CTE:\n{sql}"));
+    assert!(ranking.contains("msre06fa27"), "the ranking sums the latest snapshot only:\n{ranking}");
+}
+
+#[test]
+fn a_month_over_month_snapshot_reads_the_earlier_month_s_snapshot() {
+    let (semantic, dialects) = semantic();
+    let sql = plan(
+        &semantic,
+        &dialects,
+        serde_json::json!({
+            "projections": [
+                { "field": "Date", "decorators": [{ "type": "truncate", "grain": "month" }] },
+                { "field": INVENTORY, "alias": "MoM", "decorators": [{ "type": "temporalize", "transform": "month_over_month" }] }
+            ],
+            "filters": [{ "field": "Date", "predicate": "greater_than_or_equal_to", "value": "2001-03-27" }]
+        }),
+    )
+    .expect("plans");
+    // The comparison and the snapshot dates it joins on are both filtered
+    // a month back; nothing still holds the unshifted bound.
+    assert!(!sql.contains("'2001-03-27'"), "{sql}");
+    assert_eq!(sql.matches("'2001-02-27'").count(), 2, "{sql}");
+    assert!(sql.contains(r#"AS "MoM""#), "the comparison is the output, not a snapshot node:\n{sql}");
+}
