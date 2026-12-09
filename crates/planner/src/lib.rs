@@ -179,6 +179,10 @@ pub enum Error {
     SegmentDatasource(String),
     #[error("{0}")]
     Dialect(#[from] zsql_dialect::Error),
+    /// The planned SQL still names a model field (`[Date]@d`): a planner
+    /// bug, refused here rather than sent for the warehouse to reject.
+    #[error("{0}")]
+    Untranslated(String),
 }
 
 impl Error {
@@ -191,6 +195,7 @@ impl Error {
             Error::SecurityPolicy(_) => "SecurityPolicy",
             Error::Unimplemented(_) => "Unimplemented",
             Error::Dialect(_) => "Dialect",
+            Error::Untranslated(_) => "PlannerBug",
         }
     }
 }
@@ -432,6 +437,12 @@ fn run_plan<'a>(
     phase!("alias", visitors::alias::run(&mut graph)?);
     phase!("sql", visitors::sql::run(&graph, semantic, rquery)?);
     let (sql, root_at) = phase!("final_query", visitors::final_query::to_sql(&graph)?);
+    if let Some(reference) = sql::expr::untranslated_reference(&sql) {
+        return Err(Error::Untranslated(format!(
+            "the planner left the model reference {reference} untranslated in its SQL. This is a bug in the planner, \
+             not in the query or the model: report it with the query"
+        )));
+    }
     let explain = explain.then(|| Explain { nodes: explain_nodes(&graph), phases });
     let columns = columns::of(&graph);
 

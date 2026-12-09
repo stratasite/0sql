@@ -180,7 +180,7 @@ fn setup_merge_node<'a>(
         root
     } else {
         let filters = q.filters.iter().filter(|f| f.is_measure() && graph.dialect.final_measure_filter()).cloned().collect();
-        let m = Node::merge(q.all_projections(), filters, graph.dialect.final_pass_measure_join_type().to_string());
+        let m = Node::merge(q.output_projections(), filters, graph.dialect.final_pass_measure_join_type().to_string());
         let mid = graph.add_node(m);
         graph.add_edge(id, mid);
         mid
@@ -276,6 +276,7 @@ fn create_non_local_measure_graph<'a>(
         hints: vec![],
         tree: FilledTree::Group("and".into(), filters.iter().map(|f| FilledTree::Leaf(f.fid)).collect()),
         extras: Default::default(),
+        internal: Default::default(),
         segments: vec![],
     };
     let opts = Options { auto_level_dims: true, datasource: Some(graph.datasource), ..Default::default() };
@@ -324,6 +325,7 @@ fn create_segmented_component_graph<'a>(
         hints: vec![],
         tree: FilledTree::Group("and".into(), filters.iter().map(|f| FilledTree::Leaf(f.fid)).collect()),
         extras: Default::default(),
+        internal: Default::default(),
         segments: vec![],
     };
     let mut required: Vec<&Field> = q.query_level_key_dimensions();

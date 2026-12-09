@@ -281,7 +281,18 @@ fn transformed_calculation<'a>(
             }
         }
         if !graph.nodes[agg].projections.iter().any(|p| p.is_measure() || p.is_calculation()) {
+            let inputs = graph.nodes[agg].inputs.clone();
             graph.destroy_node(agg);
+            // An input only this node read, the current period's snapshot
+            // dates once the comparison has its own, goes with it: left
+            // behind with no output, it would read as the graph's root.
+            let mut orphans = inputs;
+            while let Some(n) = orphans.pop() {
+                if !graph.nodes[n].removed && graph.nodes[n].outputs.is_empty() {
+                    orphans.extend(graph.nodes[n].inputs.clone());
+                    graph.destroy_node(n);
+                }
+            }
         }
     }
     Ok(calc)
@@ -327,6 +338,15 @@ fn find_or_create_transformed_node<'a>(
     graph.add_edge(id, root);
     for input in graph.nodes[agg].inputs.clone() {
         match graph.nodes[agg].strategies.iter().find(|s| s.node == input).cloned() {
+            // A snapshot measure's as-of dates come from a node filtered
+            // like the measure. The comparison period needs its own,
+            // filtered back as far as the measure is; sharing the current
+            // one held the earlier period to dates it never reached, and
+            // the first period compared with nothing.
+            Some(s) if graph.nodes[s.node].purpose == Some("snapshot") && graph.nodes[s.node].filters.iter().any(|f| f.is_date()) => {
+                let snap = shifted_snapshot(graph, semantic, q, s.node, t)?;
+                graph.add_strategy_edge(crate::dag::Strategy { node: snap, kind: s.kind.clone() }, id);
+            }
             Some(s) => graph.add_strategy_edge(s, id),
             None => graph.add_edge(input, id),
         }
@@ -334,6 +354,29 @@ fn find_or_create_transformed_node<'a>(
     graph.nodes[id].purpose = Some("temporal");
     graph.nodes[id].transform = Some(transform);
     transform_date_projections(graph, id, t, q)?;
+    transform_date_filters(graph, id, t, q)?;
+    Ok(id)
+}
+
+/// A copy of a snapshot node with its date filters moved back one period
+/// of the comparison. Its projections stay as they are: it answers which
+/// date each period's snapshot was taken on, and the rows join on that
+/// date itself.
+fn shifted_snapshot<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    snap: NodeId,
+    t: &Decorator,
+) -> Result<NodeId> {
+    let projections: Vec<Rc<ResolvedProjection<'a>>> = graph.nodes[snap].projections.iter().map(|p| p.proj.clone()).collect();
+    let mut filters: Vec<Filtered<'a>> = graph.nodes[snap].filters.iter().filter(|f| !f.is_date()).cloned().collect();
+    filters.extend(graph.nodes[snap].filters.iter().filter(|f| f.is_date()).map(|f| Filtered::new(f.filter.clone())));
+    let base = graph.nodes[snap].universe.clone().expect("snapshot universe");
+    let id = create_agg_node(graph, semantic, q, base, projections, vec![])?;
+    graph.nodes[id].filters = filters;
+    crate::resolver::set_subtrees(graph, id, semantic, q)?;
+    graph.nodes[id].purpose = Some("snapshot");
     transform_date_filters(graph, id, t, q)?;
     Ok(id)
 }

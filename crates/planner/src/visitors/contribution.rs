@@ -137,11 +137,17 @@ fn update_denominator_projection_refs<'a>(
     if !pj.is_calculation() && pj.is_measure() && pj.proj.pid != parent.pid {
         let total = total_calculation(graph, semantic, q, pj.field().expect("field"), c)?;
         out = entity_gsub(&out, &pj.proj.alias(), &format!("[{}]", total.alias()));
-    } else if pj.is_calculation() {
-        out = update_denominator_fields(graph, semantic, q, &pj.proj, &out, c)?;
+    } else if pj.is_calculation() && pj.proj.pid != parent.pid {
+        // The referenced calculation's own formula, totalled, goes in for
+        // its alias, as the temporal visitor does. Its measures were
+        // swapped in a formula that only named it by alias, so the inner
+        // calculation kept the current values and every share came to 1.
+        let mut inner = pj.proj.def.sql.clone().unwrap_or_default();
+        inner = update_denominator_fields(graph, semantic, q, &pj.proj, &inner, c)?;
         for sub in pj.proj.def.projection_refs.clone() {
-            out = update_denominator_projection_refs(graph, semantic, q, &out, &sub, merge, c, &pj.proj)?;
+            inner = update_denominator_projection_refs(graph, semantic, q, &inner, &sub, merge, c, &pj.proj)?;
         }
+        out = entity_gsub(&out, &pj.proj.alias(), &format!("({inner})"));
     }
     Ok(out)
 }

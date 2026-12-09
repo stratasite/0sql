@@ -171,7 +171,8 @@ fn create_snapshot_query<'a>(graph: &mut Graph<'a>, snap: NodeId, semantic: &'a 
         Some("measure"),
         true,
     ));
-    q.push_static(calc.clone());
+    // The snapshot node's own column: no output of the query.
+    q.push_internal(calc.clone());
 
     let mut projections: Vec<Rc<ResolvedProjection<'a>>> = Vec::new();
     if let Some(p) = &snap_date_proj {

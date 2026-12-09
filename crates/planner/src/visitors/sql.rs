@@ -3,7 +3,7 @@
 use crate::dag::{AliasKey, Entity, Filtered, Graph, Node, NodeId, Projected, RefKey, Reference};
 use crate::resolved::{FilledTree, ResolvedQuery};
 use crate::sql::dates;
-use crate::sql::expr::{entity_gsub, qualify, ungroupable};
+use crate::sql::expr::{as_comparand, qualify, substitute_refs, ungroupable};
 use crate::sql::Builder;
 use crate::{Error, Result};
 use zsql_semantic::{DataType, Expression, Field, Predicate, SemanticModel};
@@ -120,6 +120,11 @@ fn from_clauses<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>) -> Result<Vec<String>> {
             let cond = replace_ci(&replace_ci(&jd.sql, "left.", &format!("{left_alias}.")), "right.", &format!("{right_alias}."));
             clauses.push(format!("\n\t{join}\n\t\tON {cond}"));
             processed.push(jd.right_id);
+            // A placed join may be the left side a missed one waits for:
+            // only a whole pass that places nothing is a missing link.
+            // Counted over the whole walk, a valid tree whose joins came
+            // leaves first ran out of tries (#94).
+            missed = 1;
         } else {
             stack.push_back(jd);
             if missed > stack_size {
@@ -443,11 +448,19 @@ fn aliased_expression_sql<'a>(cx: &Ctx<'_, 'a>, parent: &Node<'a>, expression: &
 }
 
 /// Rails `Strategy::Base#append_path_joins`: joins along the path, cheapest
-/// first, skipping tables the parent already aliased.
+/// first of those whose left table is placed, skipping tables the parent
+/// already aliased.
 fn append_path_joins<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, parent: &Node<'a>, path: &zsql_semantic::Path) {
     let mut jds: Vec<&zsql_semantic::JoinDef> = path.joins.iter().filter_map(|j| cx.semantic.join(*j)).collect();
     jds.sort_by_key(|j| (j.cost, j.id));
-    for jd in jds {
+    // Cheapest first, as Rails has it, but a join only once its left table
+    // is in the FROM. Taken in cost order alone, a two-hop path whose far
+    // join is cheaper aliased the middle table on the far join's left, and
+    // its own join was then skipped as already there: `ON T3.day_id` with
+    // no T3. Should nothing be ready, the cheapest goes, as before.
+    while !jds.is_empty() {
+        let at = jds.iter().position(|j| parent.table_aliased(&AliasKey::Table(j.left_id))).unwrap_or(0);
+        let jd = jds.remove(at);
         if parent.table_aliased(&AliasKey::Table(jd.right_id)) {
             continue;
         }
@@ -733,6 +746,7 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
     };
     if let Some(exp) = expression {
         let mut base_sql = exp.sql();
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(sources.len());
         for rr in sources {
             let ref_sql = match rr {
                 Reference::Table { expression: rexp, .. } => {
@@ -754,8 +768,14 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
                 // A projection reference uses the projection's true alias.
                 Reference::Proj { proj } => proj.alias(),
             };
-            base_sql = entity_gsub(&base_sql, &name, &ref_sql);
+            pairs.push((name, ref_sql));
         }
+        // One pass over the formula: SQL put in for one reference is never
+        // read again as another (`T0.[sales]`, quoted the SQL Server way,
+        // was once taken for `[sales]`). An operand keeps its own
+        // precedence: `[Gross] / [Baskets]` over `sum(a) + sum(b)` divides
+        // the sum.
+        let base_sql = substitute_refs(&base_sql, &pairs);
         Ok(base_sql)
     } else {
         let node_refs = r.node_refs();
@@ -1008,7 +1028,8 @@ fn comparison_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) ->
         }
         let sql = ref_to_sql_any(cx, r, node)?;
         let sql = if node.is_merge() && node.group_by() && field.is_measure() { format!("max({sql})") } else { sql };
-        lower_sql(cx, &sql, field)
+        // An operand of the comparison: `[Flag] = [Other]` over `a OR b`.
+        lower_sql(cx, &sql, field).map(|s| as_comparand(&s))
     };
     let lhs = side(f.field())?;
     let rhs = f.others().iter().map(|o| side(o)).collect::<Result<Vec<_>>>()?;
@@ -1040,7 +1061,7 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
     if f.field().is_date()
         && matches!(f.predicate, Equals | DoesNotEqual | GreaterThan | GreaterThanOrEqualTo | LessThan | LessThanOrEqualTo | Between)
     {
-        let sql = filter_expression_sql(cx, node, f)?;
+        let sql = as_comparand(&filter_expression_sql(cx, node, f)?);
         return dates::filter_sql(&cx.graph.dialect, f.field(), &sql, f.predicate, &value, f.filter_value_end.as_deref(), f.shift)
             .map(Some)
             .map_err(Error::Resolution);
@@ -1049,11 +1070,13 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
         TopN => return Ok(None),
         Custom => return Err(Error::Unimplemented("custom predicate")),
         Equals | DoesNotEqual | GreaterThan | GreaterThanOrEqualTo | LessThan | LessThanOrEqualTo => {
+            // Each field's SQL is an operand of its predicate: `Flag = true`
+            // over `a OR b` is `(a OR b) = true`, not `a OR (b = true)`.
             let sql = filter_expression_sql(cx, node, f)?;
-            format!("{} {} {}", lower_sql(cx, &sql, f.field())?, predicate_op(f.predicate).unwrap(), lit(cx, f, &value)?)
+            format!("{} {} {}", as_comparand(&lower_sql(cx, &sql, f.field())?), predicate_op(f.predicate).unwrap(), lit(cx, f, &value)?)
         }
         Between => {
-            let sql = filter_expression_sql(cx, node, f)?;
+            let sql = as_comparand(&filter_expression_sql(cx, node, f)?);
             format!("{} BETWEEN {} AND {}", sql, lit(cx, f, &value)?, lit(cx, f, f.filter_value_end.as_deref().unwrap_or(""))?)
         }
         InList | ExcludeList => {
@@ -1069,16 +1092,16 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
                 }
             } else {
                 let op = if f.predicate == InList { "IN" } else { "NOT IN" };
-                format!("{} {} ({})", lower_sql(cx, &sql, f.field())?, op, list)
+                format!("{} {} ({})", as_comparand(&lower_sql(cx, &sql, f.field())?), op, list)
             }
         }
-        IsNull => format!("{} IS NULL", filter_expression_sql(cx, node, f)?),
-        IsNotNull => format!("{} IS NOT NULL", filter_expression_sql(cx, node, f)?),
+        IsNull => format!("{} IS NULL", as_comparand(&filter_expression_sql(cx, node, f)?)),
+        IsNotNull => format!("{} IS NOT NULL", as_comparand(&filter_expression_sql(cx, node, f)?)),
         // A pattern is a string literal like any other value: the
         // dialect quotes it, so a value holding a quote cannot end the
         // literal and continue the WHERE clause.
         Keyword => {
-            let sql = lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?;
+            let sql = as_comparand(&lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?);
             let d = &cx.graph.dialect;
             let parts: Vec<String> = value
                 .split(',')
@@ -1087,7 +1110,7 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
             format!("({})", parts.join(" OR "))
         }
         StartsWith | Contains | EndsWith | DoesNotStartWith | DoesNotContain | DoesNotEndWith => {
-            let sql = lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?;
+            let sql = as_comparand(&lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?);
             let val = value.trim().to_lowercase();
             let pattern = match f.predicate {
                 StartsWith | DoesNotStartWith => format!("{val}%"),
