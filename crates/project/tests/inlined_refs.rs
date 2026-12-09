@@ -77,6 +77,30 @@ fields:
     data_type: string
     expression: {sql: "concat(code, ' ) + ')"}
   - type: dimension
+    name: "Flag"
+    data_type: boolean
+    expression: {sql: "is_a or is_b"}
+  - type: dimension
+    name: "Not A"
+    data_type: boolean
+    expression: {sql: "NOT(is_a)"}
+  - type: dimension
+    name: "Not A Is B"
+    data_type: boolean
+    expression: {sql: "[Not A]@d = is_b"}
+  - type: dimension
+    name: "Even"
+    data_type: boolean
+    expression: {sql: "sales = disc"}
+  - type: dimension
+    name: "Distinct Code"
+    data_type: string
+    expression: {sql: "distinct code"}
+  - type: measure
+    name: "Codes"
+    data_type: integer
+    expression: {sql: "count([Distinct Code]@d)"}
+  - type: dimension
     name: "Labelled"
     data_type: string
     expression: {sql: "[Label]@d || name"}
@@ -168,7 +192,49 @@ fn a_calculation_over_a_compound_calculation_keeps_it_together() {
             ]
         }),
     );
-    assert!(sql.contains(r#") * 2 AS "B""#) && sql.contains(r#"AS "B""#), "{sql}");
-    let b = sql.lines().find(|l| l.contains(r#"AS "B""#)).unwrap();
-    assert!(b.trim_start().starts_with('('), "B multiplies the whole of A: {b}");
+    let b = sql.lines().find(|l| l.contains(r#"AS "B""#)).unwrap().trim();
+    let a = sql.lines().find(|l| l.contains(r#"AS "A""#)).unwrap().trim();
+    let a_sql = a.strip_suffix(r#" AS "A","#).or_else(|| a.strip_suffix(r#" AS "A""#)).unwrap();
+    assert_eq!(b.trim_end_matches(','), format!(r#"({a_sql}) * 2 AS "B""#), "B multiplies the whole of A:\n{sql}");
+}
+
+#[test]
+fn not_before_a_parenthesis_is_an_operator_not_a_call() {
+    // `NOT(a) = b` reads `NOT (a = b)`.
+    let sql = select_of("not", &["Not A Is B", "Sales"]);
+    assert!(sql.contains(r#"(NOT(T0."is_a")) = T0."is_b""#), "{sql}");
+}
+
+#[test]
+fn a_fragment_as_a_lone_argument_still_reads() {
+    let sql = select_of("distinct", &["Codes"]);
+    assert!(sql.contains(r#"count(distinct T0."code")"#), "{sql}");
+}
+
+fn filtered(name: &str, field: &str, predicate: &str, value: Option<&str>) -> String {
+    let mut f = serde_json::json!({ "field": field, "predicate": predicate });
+    if let Some(v) = value {
+        f["value"] = serde_json::json!(v);
+    }
+    plan(name, serde_json::json!({ "projections": [{ "field": "Sales" }], "filters": [f] }))
+}
+
+#[test]
+fn a_filter_on_a_disjunction_compares_all_of_it() {
+    let sql = filtered("filter-or", "Flag", "equals", Some("true"));
+    assert!(sql.contains(r#"(T0."is_a" or T0."is_b") = "#), "{sql}");
+}
+
+#[test]
+fn a_null_test_on_a_comparison_tests_all_of_it() {
+    let sql = filtered("filter-null", "Even", "is_not_null", None);
+    assert!(sql.contains(r#"(T0."sales" = T0."disc") IS NOT NULL"#), "{sql}");
+}
+
+#[test]
+fn a_filter_on_arithmetic_stays_as_it_was() {
+    // Arithmetic binds tighter than any predicate: no parentheses, and the
+    // SQL every earlier plan had.
+    let sql = filtered("filter-sum", "Total", "greater_than", Some("5"));
+    assert!(sql.contains(r#"T0."sales" + T0."disc" > 5"#), "{sql}");
 }

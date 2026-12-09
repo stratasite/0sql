@@ -27,30 +27,11 @@ fn plan(semantic: &SemanticModel, dialects: &Dialects, spec: serde_json::Value) 
     zsql_planner::Planner::new(semantic, dialects, None).plan_query(q, None).map(|p| p.sql).map_err(|e| e.to_string())
 }
 
-/// A model reference left in planned SQL: `[Name]@d` or `[Name]@m`, in
-/// either case, outside a string literal.
+/// A model reference left in planned SQL. The planner refuses such SQL
+/// itself (class `PlannerBug`); this looks again so a refusal is not the
+/// only line of defense.
 fn leftover_reference(sql: &str) -> Option<String> {
-    let mut in_string = false;
-    let b = sql.as_bytes();
-    for (i, c) in b.iter().enumerate() {
-        match c {
-            b'\'' => in_string = !in_string,
-            b']' if !in_string && b.get(i + 1) == Some(&b'@') && matches!(b.get(i + 2), Some(b'd' | b'm' | b'D' | b'M')) => {
-                let start = sql[..i].rfind('[').unwrap_or(i);
-                return Some(sql[start..(i + 3).min(sql.len())].to_string());
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-#[test]
-fn the_leftover_check_finds_what_it_must() {
-    assert_eq!(leftover_reference("SELECT MAX([Date]@d) AS x").as_deref(), Some("[Date]@d"));
-    assert_eq!(leftover_reference("SELECT [Net Paid]@M"), Some("[Net Paid]@M".into()));
-    assert_eq!(leftover_reference("SELECT '[Date]@d' AS label"), None);
-    assert_eq!(leftover_reference("SELECT T0.\"d_date\""), None);
+    zsql_planner::sql::expr::untranslated_reference(sql)
 }
 
 const INVENTORY: &str = "Inventory Quantity On Hand";
@@ -126,10 +107,17 @@ fn every_snapshot_shape_plans_to_translated_sql() {
                             if let Some(r) = leftover_reference(&sql) {
                                 failures.push(format!("{case}: {r} left in\n{sql}"));
                             }
+                            // Translated or not, the snapshot node's own
+                            // column is never an output.
+                            if sql.contains("SnapshotJoinDate") {
+                                failures.push(format!("{case}: SnapshotJoinDate is an output\n{sql}"));
+                            }
                         }
                         // A time comparison over no date has nothing to
                         // compare; a refusal there is the right answer.
-                        Err(e) if *dname == "month over month" && !gname.contains("month") => refused.push(format!("{case}: {e}")),
+                        Err(e) if *dname == "month over month" && !gname.contains("month") && !e.contains("bug in the planner") => {
+                            refused.push(format!("{case}: {e}"))
+                        }
                         // A share by a dimension the query leaves out is
                         // refused by validation, as it should be.
                         Err(e) if *dname == "share by brand" && !gname.contains("brand") && e.contains("not a projected dimension") => {

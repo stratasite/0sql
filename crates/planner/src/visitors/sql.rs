@@ -3,7 +3,7 @@
 use crate::dag::{AliasKey, Entity, Filtered, Graph, Node, NodeId, Projected, RefKey, Reference};
 use crate::resolved::{FilledTree, ResolvedQuery};
 use crate::sql::dates;
-use crate::sql::expr::{as_operand, entity_gsub, qualify, ungroupable};
+use crate::sql::expr::{as_comparand, entity_gsub_operand, qualify, ungroupable};
 use crate::sql::Builder;
 use crate::{Error, Result};
 use zsql_semantic::{DataType, Expression, Field, Predicate, SemanticModel};
@@ -760,10 +760,8 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
                 Reference::Proj { proj } => proj.alias(),
             };
             // An operand keeps its own precedence: `[Gross] / [Baskets]`
-            // over `sum(a) + sum(b)` divides the sum. A reference that is
-            // the whole formula is no operand and stays as it is.
-            let ref_sql = if entity_gsub(&base_sql, &name, "").trim().is_empty() { ref_sql } else { as_operand(&ref_sql) };
-            base_sql = entity_gsub(&base_sql, &name, &ref_sql);
+            // over `sum(a) + sum(b)` divides the sum.
+            base_sql = entity_gsub_operand(&base_sql, &name, &ref_sql);
         }
         Ok(base_sql)
     } else {
@@ -1017,7 +1015,8 @@ fn comparison_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) ->
         }
         let sql = ref_to_sql_any(cx, r, node)?;
         let sql = if node.is_merge() && node.group_by() && field.is_measure() { format!("max({sql})") } else { sql };
-        lower_sql(cx, &sql, field)
+        // An operand of the comparison: `[Flag] = [Other]` over `a OR b`.
+        lower_sql(cx, &sql, field).map(|s| as_comparand(&s))
     };
     let lhs = side(f.field())?;
     let rhs = f.others().iter().map(|o| side(o)).collect::<Result<Vec<_>>>()?;
@@ -1049,7 +1048,7 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
     if f.field().is_date()
         && matches!(f.predicate, Equals | DoesNotEqual | GreaterThan | GreaterThanOrEqualTo | LessThan | LessThanOrEqualTo | Between)
     {
-        let sql = filter_expression_sql(cx, node, f)?;
+        let sql = as_comparand(&filter_expression_sql(cx, node, f)?);
         return dates::filter_sql(&cx.graph.dialect, f.field(), &sql, f.predicate, &value, f.filter_value_end.as_deref(), f.shift)
             .map(Some)
             .map_err(Error::Resolution);
@@ -1058,11 +1057,13 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
         TopN => return Ok(None),
         Custom => return Err(Error::Unimplemented("custom predicate")),
         Equals | DoesNotEqual | GreaterThan | GreaterThanOrEqualTo | LessThan | LessThanOrEqualTo => {
+            // Each field's SQL is an operand of its predicate: `Flag = true`
+            // over `a OR b` is `(a OR b) = true`, not `a OR (b = true)`.
             let sql = filter_expression_sql(cx, node, f)?;
-            format!("{} {} {}", lower_sql(cx, &sql, f.field())?, predicate_op(f.predicate).unwrap(), lit(cx, f, &value)?)
+            format!("{} {} {}", as_comparand(&lower_sql(cx, &sql, f.field())?), predicate_op(f.predicate).unwrap(), lit(cx, f, &value)?)
         }
         Between => {
-            let sql = filter_expression_sql(cx, node, f)?;
+            let sql = as_comparand(&filter_expression_sql(cx, node, f)?);
             format!("{} BETWEEN {} AND {}", sql, lit(cx, f, &value)?, lit(cx, f, f.filter_value_end.as_deref().unwrap_or(""))?)
         }
         InList | ExcludeList => {
@@ -1078,16 +1079,16 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
                 }
             } else {
                 let op = if f.predicate == InList { "IN" } else { "NOT IN" };
-                format!("{} {} ({})", lower_sql(cx, &sql, f.field())?, op, list)
+                format!("{} {} ({})", as_comparand(&lower_sql(cx, &sql, f.field())?), op, list)
             }
         }
-        IsNull => format!("{} IS NULL", filter_expression_sql(cx, node, f)?),
-        IsNotNull => format!("{} IS NOT NULL", filter_expression_sql(cx, node, f)?),
+        IsNull => format!("{} IS NULL", as_comparand(&filter_expression_sql(cx, node, f)?)),
+        IsNotNull => format!("{} IS NOT NULL", as_comparand(&filter_expression_sql(cx, node, f)?)),
         // A pattern is a string literal like any other value: the
         // dialect quotes it, so a value holding a quote cannot end the
         // literal and continue the WHERE clause.
         Keyword => {
-            let sql = lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?;
+            let sql = as_comparand(&lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?);
             let d = &cx.graph.dialect;
             let parts: Vec<String> = value
                 .split(',')
@@ -1096,7 +1097,7 @@ fn filter_to_sql<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, f: &Filtered<'a>) -> Res
             format!("({})", parts.join(" OR "))
         }
         StartsWith | Contains | EndsWith | DoesNotStartWith | DoesNotContain | DoesNotEndWith => {
-            let sql = lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?;
+            let sql = as_comparand(&lower_sql(cx, &filter_expression_sql(cx, node, f)?, f.field())?);
             let val = value.trim().to_lowercase();
             let pattern = match f.predicate {
                 StartsWith | DoesNotStartWith => format!("{val}%"),

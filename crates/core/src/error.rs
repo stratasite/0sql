@@ -49,7 +49,11 @@ impl From<zsql_spec::Error> for Error {
 
 impl From<zsql_planner::Error> for Error {
     fn from(e: zsql_planner::Error) -> Self {
-        Self::unprocessable(e.error_class(), e.to_string())
+        match e {
+            // Nothing the caller sent is wrong: the fault is the planner's.
+            zsql_planner::Error::Untranslated(_) => Self::internal(e.error_class(), e.to_string()),
+            _ => Self::unprocessable(e.error_class(), e.to_string()),
+        }
     }
 }
 
