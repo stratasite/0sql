@@ -271,7 +271,7 @@ const NOT_CALLS: [&str; 12] = ["not", "distinct", "all", "any", "some", "exists"
 /// name (`T0."a b"`, `x.y`), a call (`sum(x)`, `s.f(a, ')')`), or one pair
 /// of parentheses around everything. Anything else, an operator, a space,
 /// `::`, `CASE … END`, `OVER (…)`, a sign, `NOT(x)`, a comment, is not.
-/// Quoted text is read every way a dialect may escape it ([`Escapes`]).
+/// Quoted text is read every way a dialect may escape it (`Escapes`).
 pub fn single_term(sql: &str) -> bool {
     let s = sql.trim();
     !s.is_empty() && READINGS.iter().all(|r| term_end(s, *r) == Some(s.len()))
@@ -386,7 +386,7 @@ fn group(b: &[u8], i: usize, r: Escapes) -> Option<usize> {
 /// A model reference left in planned SQL, `[Name]@d` or `[Name]@m`, as
 /// it is written there; `None` when there is none. Strings, quoted names
 /// and comments are stepped over, and a reference counts only when every
-/// reading of the quotes ([`Escapes`]) finds it, so text inside a literal
+/// reading of the quotes (`Escapes`) finds it, so text inside a literal
 /// in any dialect is never taken for one.
 pub fn untranslated_reference(sql: &str) -> Option<String> {
     let found = reference_outside_quotes(sql, Escapes::Doubled)?;
