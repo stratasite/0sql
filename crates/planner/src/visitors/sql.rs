@@ -120,6 +120,11 @@ fn from_clauses<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>) -> Result<Vec<String>> {
             let cond = replace_ci(&replace_ci(&jd.sql, "left.", &format!("{left_alias}.")), "right.", &format!("{right_alias}."));
             clauses.push(format!("\n\t{join}\n\t\tON {cond}"));
             processed.push(jd.right_id);
+            // A placed join may be the left side a missed one waits for:
+            // only a whole pass that places nothing is a missing link.
+            // Counted over the whole walk, a valid tree whose joins came
+            // leaves first ran out of tries (#94).
+            missed = 1;
         } else {
             stack.push_back(jd);
             if missed > stack_size {
