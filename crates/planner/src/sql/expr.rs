@@ -186,39 +186,51 @@ fn loose_at_top(s: &str, r: Escapes) -> bool {
     false
 }
 
-/// [`entity_gsub`] for a reference that is an operand: each occurrence is
-/// [`as_operand`] unless nothing but a bracket or a comma stands on either
-/// side of it, as for the whole formula or a lone argument
-/// (`count([Distinct Codes]@d)`), where no operator can reach into it and
-/// a fragment that is no expression (`distinct code`) still reads.
-pub fn entity_gsub_operand(sql: &str, entity_name: &str, replacement: &str) -> String {
-    let wrapped = as_operand(replacement);
-    if wrapped == replacement.trim() {
-        return entity_gsub(sql, entity_name, replacement);
-    }
-    let wanted = entity_name.trim();
-    let mut out = String::with_capacity(sql.len() + 2);
-    let mut rest = sql;
+/// Puts each `(name, sql)` in for its `[name]` (with any `@m`/`@d`) in one
+/// pass over `formula`, so SQL put in is never read again as a reference.
+/// Names match as [`entity_gsub`] matches them; the first pair named wins.
+/// A `[…]` right after a `.` is a qualified column (`T0.[sales]`), never a
+/// reference. Each occurrence is [`as_operand`] unless nothing but a
+/// bracket or a comma stands on either side of it, as for the whole
+/// formula or a lone argument (`count([Distinct Codes]@d)`), where no
+/// operator can reach into it and a fragment that is no expression
+/// (`distinct code`) still reads.
+pub fn substitute_refs(formula: &str, pairs: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(formula.len() + 16);
+    let mut rest = formula;
     while let Some(open) = rest.find('[') {
         let Some(close_rel) = rest[open + 1..].find(']') else { break };
         let close = open + 1 + close_rel;
+        let qualified = rest[..open].ends_with('.') || (open == 0 && out.ends_with('.'));
         let inner = rest[open + 1..close].trim();
-        if inner.eq_ignore_ascii_case(wanted) || inner.to_lowercase() == wanted.to_lowercase() {
-            let mut after = close + 1;
-            let tail = &rest.as_bytes()[after..];
-            if tail.len() >= 2 && tail[0] == b'@' && matches!(tail[1], b'm' | b'd' | b'M' | b'D') {
-                after += 2;
-            }
-            out.push_str(&rest[..open]);
-            let before = out.trim_end().chars().last();
-            let next = rest[after..].trim_start().chars().next();
-            let delimited = matches!(before, None | Some('(' | ',')) && matches!(next, None | Some(')' | ','));
-            out.push_str(if delimited { replacement } else { &wrapped });
-            rest = &rest[after..];
-        } else {
+        let found = (!qualified)
+            .then(|| {
+                pairs.iter().find(|(name, _)| {
+                    let wanted = name.trim();
+                    inner.eq_ignore_ascii_case(wanted) || inner.to_lowercase() == wanted.to_lowercase()
+                })
+            })
+            .flatten();
+        let Some((_, sql)) = found else {
             out.push_str(&rest[..close + 1]);
             rest = &rest[close + 1..];
+            continue;
+        };
+        let mut after = close + 1;
+        let tail = &rest.as_bytes()[after..];
+        if tail.len() >= 2 && tail[0] == b'@' && matches!(tail[1], b'm' | b'd' | b'M' | b'D') {
+            after += 2;
         }
+        out.push_str(&rest[..open]);
+        let before = out.trim_end().chars().last();
+        let next = rest[after..].trim_start().chars().next();
+        let delimited = matches!(before, None | Some('(' | ',')) && matches!(next, None | Some(')' | ','));
+        if delimited {
+            out.push_str(sql);
+        } else {
+            out.push_str(&as_operand(sql));
+        }
+        rest = &rest[after..];
     }
     out.push_str(rest);
     out
@@ -602,14 +614,30 @@ mod tests {
 
     #[test]
     fn a_lone_argument_or_whole_formula_stays_bare() {
-        assert_eq!(entity_gsub_operand("count([Dist]@d)", "Dist", "distinct x"), "count(distinct x)");
-        assert_eq!(entity_gsub_operand("[G]@m", "G", "a + b"), "a + b");
-        assert_eq!(entity_gsub_operand("f(1, [G], 2)", "G", "a + b"), "f(1, a + b, 2)");
-        assert_eq!(entity_gsub_operand("[G]@m / [N]@m", "G", "a + b"), "(a + b) / [N]@m");
-        assert_eq!(entity_gsub_operand("count(distinct [G]@d)", "G", "a + b"), "count(distinct (a + b))");
-        assert_eq!(entity_gsub_operand("([G]) * 2", "G", "a + b"), "(a + b) * 2");
-        assert_eq!(entity_gsub_operand("[G] * [G]", "g", "a + b"), "(a + b) * (a + b)");
-        assert_eq!(entity_gsub_operand("[G] * 2", "G", "sum(x)"), "sum(x) * 2");
+        let one = |f: &str, n: &str, sql: &str| substitute_refs(f, &[(n.to_string(), sql.to_string())]);
+        assert_eq!(one("count([Dist]@d)", "Dist", "distinct x"), "count(distinct x)");
+        assert_eq!(one("[G]@m", "G", "a + b"), "a + b");
+        assert_eq!(one("f(1, [G], 2)", "G", "a + b"), "f(1, a + b, 2)");
+        assert_eq!(one("[G]@m / [N]@m", "G", "a + b"), "(a + b) / [N]@m");
+        assert_eq!(one("count(distinct [G]@d)", "G", "a + b"), "count(distinct (a + b))");
+        assert_eq!(one("([G]) * 2", "G", "a + b"), "(a + b) * 2");
+        assert_eq!(one("[G] * [G]", "g", "a + b"), "(a + b) * (a + b)");
+        assert_eq!(one("[G] * 2", "G", "sum(x)"), "sum(x) * 2");
+    }
+
+    #[test]
+    fn what_is_put_in_is_never_read_again() {
+        let pairs = |p: &[(&str, &str)]| p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        // SQL Server quotes columns in brackets, like a reference.
+        let p = pairs(&[("Amount", "T0.[sales] + T0.[disc]"), ("disc", "T0.[disc]"), ("sales", "T0.[sales]")]);
+        assert_eq!(
+            substitute_refs("[Amount]@d * [disc]@d * [sales]@d + T0.[qty]", &p),
+            "(T0.[sales] + T0.[disc]) * T0.[disc] * T0.[sales] + T0.[qty]"
+        );
+        // A qualified column named like a field is the column.
+        assert_eq!(substitute_refs("T0.[sales] + [sales]@d", &pairs(&[("sales", "T1.[s]")])), "T0.[sales] + T1.[s]");
+        // A name no pair has is left as it is.
+        assert_eq!(substitute_refs("[Other] + 1", &pairs(&[("sales", "x")])), "[Other] + 1");
     }
 
     #[test]

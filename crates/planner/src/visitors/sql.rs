@@ -3,7 +3,7 @@
 use crate::dag::{AliasKey, Entity, Filtered, Graph, Node, NodeId, Projected, RefKey, Reference};
 use crate::resolved::{FilledTree, ResolvedQuery};
 use crate::sql::dates;
-use crate::sql::expr::{as_comparand, entity_gsub_operand, qualify, ungroupable};
+use crate::sql::expr::{as_comparand, qualify, substitute_refs, ungroupable};
 use crate::sql::Builder;
 use crate::{Error, Result};
 use zsql_semantic::{DataType, Expression, Field, Predicate, SemanticModel};
@@ -448,11 +448,19 @@ fn aliased_expression_sql<'a>(cx: &Ctx<'_, 'a>, parent: &Node<'a>, expression: &
 }
 
 /// Rails `Strategy::Base#append_path_joins`: joins along the path, cheapest
-/// first, skipping tables the parent already aliased.
+/// first of those whose left table is placed, skipping tables the parent
+/// already aliased.
 fn append_path_joins<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, parent: &Node<'a>, path: &zsql_semantic::Path) {
     let mut jds: Vec<&zsql_semantic::JoinDef> = path.joins.iter().filter_map(|j| cx.semantic.join(*j)).collect();
     jds.sort_by_key(|j| (j.cost, j.id));
-    for jd in jds {
+    // Cheapest first, as Rails has it, but a join only once its left table
+    // is in the FROM. Taken in cost order alone, a two-hop path whose far
+    // join is cheaper aliased the middle table on the far join's left, and
+    // its own join was then skipped as already there: `ON T3.day_id` with
+    // no T3. Should nothing be ready, the cheapest goes, as before.
+    while !jds.is_empty() {
+        let at = jds.iter().position(|j| parent.table_aliased(&AliasKey::Table(j.left_id))).unwrap_or(0);
+        let jd = jds.remove(at);
         if parent.table_aliased(&AliasKey::Table(jd.right_id)) {
             continue;
         }
@@ -738,6 +746,7 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
     };
     if let Some(exp) = expression {
         let mut base_sql = exp.sql();
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(sources.len());
         for rr in sources {
             let ref_sql = match rr {
                 Reference::Table { expression: rexp, .. } => {
@@ -759,10 +768,14 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
                 // A projection reference uses the projection's true alias.
                 Reference::Proj { proj } => proj.alias(),
             };
-            // An operand keeps its own precedence: `[Gross] / [Baskets]`
-            // over `sum(a) + sum(b)` divides the sum.
-            base_sql = entity_gsub_operand(&base_sql, &name, &ref_sql);
+            pairs.push((name, ref_sql));
         }
+        // One pass over the formula: SQL put in for one reference is never
+        // read again as another (`T0.[sales]`, quoted the SQL Server way,
+        // was once taken for `[sales]`). An operand keeps its own
+        // precedence: `[Gross] / [Baskets]` over `sum(a) + sum(b)` divides
+        // the sum.
+        let base_sql = substitute_refs(&base_sql, &pairs);
         Ok(base_sql)
     } else {
         let node_refs = r.node_refs();
