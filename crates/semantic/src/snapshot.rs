@@ -340,6 +340,19 @@ impl DataType {
             _ => return None,
         })
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DataType::String => "string",
+            DataType::Integer => "integer",
+            DataType::Decimal => "decimal",
+            DataType::Date => "date",
+            DataType::DateTime => "date_time",
+            DataType::Boolean => "boolean",
+            DataType::Bigint => "bigint",
+            DataType::Binary => "binary",
+        }
+    }
 }
 
 impl Field {
@@ -347,11 +360,22 @@ impl Field {
     /// format or sampling. What the planner makes for a query, where a
     /// model's field is loaded from its file.
     pub fn measure(id: Id, uid: String, name: String, data_type: Option<DataType>) -> Field {
+        Self::synthetic(id, uid, name, FieldKind::Measure, data_type)
+    }
+
+    /// A planner-synthesized dimension layered over the model for one query
+    /// (e.g. `lod: "row"` non-aggregating expression or `lod: fixed` entity
+    /// attribute).
+    pub fn dimension(id: Id, uid: String, name: String, data_type: Option<DataType>) -> Field {
+        Self::synthetic(id, uid, name, FieldKind::Dimension, data_type)
+    }
+
+    fn synthetic(id: Id, uid: String, name: String, kind: FieldKind, data_type: Option<DataType>) -> Field {
         Field {
             id,
             uid,
             name,
-            kind: FieldKind::Measure,
+            kind,
             data_type,
             hidden: false,
             tags: vec![],

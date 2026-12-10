@@ -281,7 +281,7 @@ fn resolve_inner<'a>(
             for f in calc_measures.iter().chain(calc_dimensions.iter()) {
                 if ref_uids.contains(&f.uid.as_str())
                     && u.has_field(f.id)
-                    && !projections.iter().any(|p| p.field_id() == Some(f.id) && !p.is_filtered())
+                    && !projections.iter().any(|p| p.field_id() == Some(f.id) && !p.is_filtered() && !p.has_lod())
                 {
                     let mut rp = ResolvedProjection::for_field(f);
                     rp.def.ordinal = Some((projections.len() as i64 - 1).max(0));
@@ -294,7 +294,7 @@ fn resolve_inner<'a>(
             for f in q.filters.iter().filter(|f| f.is_measure()) {
                 for m in f.fields().filter(|m| m.is_measure() && u.has_field(m.id)) {
                     let clean = |p: &Rc<ResolvedProjection<'a>>| {
-                        p.field_id() == Some(m.id) && p.def.decorators.is_empty() && !p.is_filtered()
+                        p.field_id() == Some(m.id) && p.def.decorators.is_empty() && !p.is_filtered() && !p.has_lod()
                     };
                     let projected = q.projections.iter().any(clean) || (f.is_comparison() && projections.iter().any(clean));
                     if !projected {
@@ -419,7 +419,7 @@ fn can_inline_single_universe<'a>(
     // Any post-aggregation decorator, measure-level segment link, or projection-level
     // filter requires a Merge (so segment_fork can fork cleanly).
     for p in &q.projections {
-        if !p.links.is_empty() || p.is_filtered() {
+        if !p.links.is_empty() || p.is_filtered() || p.has_lod() {
             return false;
         }
         if p.def

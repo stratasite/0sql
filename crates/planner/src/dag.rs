@@ -259,6 +259,9 @@ pub enum StrategyKind<'a> {
     ExcludeByJoinKeys,
     /// Join on the keys only and carry the node's expanding columns in.
     ExpandByJoinKeys { sid: usize, left: bool },
+    /// 1:1 `LEFT JOIN` on plain `=` for a `lod: fixed` entity CTE (with
+    /// `WHERE <key_dims> IS NOT NULL` on the CTE side).
+    LodEntityJoin { key_pids: Vec<usize>, query_filters: zsql_spec::LodQueryFilters },
 }
 
 /// The segment an imported node belongs to: its WHERE prunes against the
@@ -277,6 +280,7 @@ impl StrategyKind<'_> {
             StrategyKind::SegmentByJoinKeys { .. } => "segment_by_join_keys",
             StrategyKind::ExcludeByJoinKeys => "exclude_by_join_keys",
             StrategyKind::ExpandByJoinKeys { .. } => "expand_by_join_keys",
+            StrategyKind::LodEntityJoin { .. } => "lod_entity_join",
         }
     }
 }
@@ -584,6 +588,11 @@ impl<'a> Node<'a> {
             ew.sort();
             s.push_str("\nextra_where: \n\t");
             s.push_str(&ew.join("\n\t"));
+        }
+        if let Some(t) = &self.transform {
+            if matches!(self.purpose, Some("lod_entity" | "lod_shifted")) {
+                s.push_str(&format!("\ntransform: {t}"));
+            }
         }
         if let Some(o) = &self.owner {
             s.push_str(&o.identity);

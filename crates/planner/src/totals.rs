@@ -155,6 +155,17 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
     let keeps_date = field_dims.iter().any(|x| is_date(x) && level.keep.contains(&x.reference));
     let names: Vec<&str> = aggregates.iter().map(String::as_str).collect();
 
+    // Simplify `lod: exclude` when excluded dimensions are already dropped by
+    // this level (§7: exclude simplifies at coarser levels).
+    for p in query.projections.iter_mut() {
+        if let Some(zsql_spec::Lod { kind: zsql_spec::LodKind::Exclude(dims), .. }) = &mut p.lod {
+            dims.retain(|d| !dropped_uids.contains(&d.field_uid.as_str()));
+            if dims.is_empty() {
+                p.lod = None;
+            }
+        }
+    }
+
     let mut absent: Vec<String> = Vec::new();
     loop {
         let removed_names: Vec<String> =
@@ -180,11 +191,13 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
                     }
                     _ => false,
                 });
+                let lod_plain_fixed_dropped = !p.is_calculation()
+                    && matches!(&p.lod, Some(zsql_spec::Lod { kind: zsql_spec::LodKind::Fixed(dims), .. }) if dims.iter().any(|d| dropped_uids.contains(&d.field_uid.as_str())));
                 let calc = p.is_calculation()
                     && (p.projection_refs.iter().any(|r| removed_names.contains(&r.trim().to_lowercase()))
                         || (p.dimension_refs.iter().any(|u| dropped_uids.contains(&u.as_str()))
                             && !all_dropped_dims_aggregated(semantic, p, &dropped_uids, &names)));
-                decorated || calc
+                decorated || calc || lod_plain_fixed_dropped
             })
             .collect();
         if newly.is_empty() {

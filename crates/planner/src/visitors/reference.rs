@@ -78,7 +78,9 @@ fn only_carried(graph: &Graph, id: NodeId, field: &Field) -> bool {
     let n = &graph.nodes[id];
     let projs: Vec<_> =
         n.projections.iter().filter(|p| !p.is_calculation() && p.field().map(|f| f.id == field.id).unwrap_or(false)).collect();
-    !projs.is_empty() && projs.iter().all(|p| p.proj.is_carried()) && !n.filters.iter().any(|f| f.reads(field.id))
+    !projs.is_empty()
+        && projs.iter().all(|p| p.proj.is_carried() || n.field_refs.contains_key(&RefKey::Proj(p.proj.pid)))
+        && !n.filters.iter().any(|f| f.reads(field.id))
 }
 
 /// Rails `create_reference`: the field's expression on the cheapest path
@@ -210,7 +212,9 @@ fn build_out_multi_source_reference<'a>(graph: &mut Graph<'a>, id: NodeId, seman
                 .find(|p| {
                     p.field().map(|f| f.id == field.id).unwrap_or(false)
                         && (!unconstrained_only
-                            || (!p.proj.is_filtered() && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
+                            || (!p.proj.is_filtered()
+                                && !p.proj.has_lod()
+                                && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
                 })
                 .map(|p| Reference::Node { entity: Entity::Proj(p.proj.clone()), node: *i })
         };
@@ -330,7 +334,8 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
     let (plain, constrained): (Vec<_>, Vec<_>) = projections.into_iter().partition(|p| {
         !(p.is_measure()
             && (!crate::visitors::segmentation::component_links(p).is_empty()
-                || p.is_filtered()))
+                || p.is_filtered()
+                || p.has_lod()))
     });
     let projections: Vec<_> = plain.into_iter().chain(constrained).collect();
     for p in projections {
@@ -391,7 +396,9 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
                 graph.nodes[*i].projections.iter().any(|p| {
                     p.field().map(|x| x.id == field.id).unwrap_or(false)
                         && (!field.is_measure()
-                            || (!p.proj.is_filtered() && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
+                            || (!p.proj.is_filtered()
+                                && !p.proj.has_lod()
+                                && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
                 })
             })
             .or_else(|| {

@@ -52,7 +52,36 @@ pub enum DecoratorKind {
     Customize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LodQueryFilters {
+    #[default]
+    Apply,
+    Ignore,
+    IgnoreExcluded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LodDim {
+    pub field_uid: String,
+    pub decorators: Vec<Decorator>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LodKind {
+    Row,
+    Include(Vec<LodDim>),
+    Exclude(Vec<LodDim>),
+    Fixed(Vec<LodDim>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lod {
+    pub kind: LodKind,
+    pub query_filters: LodQueryFilters,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decorator {
     pub kind: DecoratorKind,
     pub attrs: Attrs,
@@ -216,6 +245,8 @@ pub struct Projection {
     /// When true, projection `filters` replace query-level filters on the same
     /// field(s) instead of intersecting with them.
     pub override_filters: bool,
+    /// Explicit Level-of-Detail specification (`"row"`, `include`, `exclude`, `fixed`).
+    pub lod: Option<Lod>,
     /// The field reference as the author wrote it in a spec (a uid or a
     /// name, with or without an `@d`/`@m` suffix); kept for error messages
     /// and for serializing back. Absent on definitions loaded from records.
@@ -248,6 +279,9 @@ impl Projection {
     }
     pub fn is_filtered(&self) -> bool {
         !self.filters.is_empty() || self.override_filters
+    }
+    pub fn has_lod(&self) -> bool {
+        self.lod.is_some()
     }
 }
 

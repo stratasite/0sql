@@ -480,7 +480,11 @@ fn bucket_measures<'a>(
 /// (so query-level `HAVING` stays on an unconstrained bucket / root `Merge`).
 fn owner_projection<'a>(node: &crate::dag::Node<'a>, f: &Filtered<'a>) -> Option<Rc<ResolvedProjection<'a>>> {
     let matches_field = |p: &Projected<'a>| {
-        p.proj.persisted && !p.is_calculation() && !p.proj.is_filtered() && p.field().map(|x| x.id == f.field().id).unwrap_or(false)
+        p.proj.persisted
+            && !p.is_calculation()
+            && !p.proj.is_filtered()
+            && !p.proj.has_lod()
+            && p.field().map(|x| x.id == f.field().id).unwrap_or(false)
     };
     node.projections
         .iter()

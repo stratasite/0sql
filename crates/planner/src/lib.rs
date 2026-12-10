@@ -277,7 +277,7 @@ impl<'a> Planner<'a> {
     /// Decomposes `CalcKind::Aggregate` calculations and validates `PostAgg`
     /// projected-dimension guards. Returns `None` when no rewrite was needed.
     fn decompose(&self, query: &zsql_spec::Query) -> Result<Option<decompose::Decomposed>> {
-        if !query.projections.iter().any(|p| p.is_calculation()) {
+        if !query.projections.iter().any(|p| p.is_calculation() || p.has_lod()) {
             return Ok(None);
         }
         decompose::decompose(self.semantic, &self.universes, self.dialects, query)
@@ -379,12 +379,13 @@ impl<'a> Planner<'a> {
                 principal,
                 explain,
                 &dec.auto_includes,
+                &dec.lod_specs,
                 &dec.projection_extra_wheres,
                 &dec.internal_refs,
                 &dec.inferred_lods,
             );
         }
-        self.plan_resolved(query, principal, explain, &[], &[], &[], &[])
+        self.plan_resolved(query, principal, explain, &[], &[], &[], &[], &[])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -394,6 +395,7 @@ impl<'a> Planner<'a> {
         principal: Option<&SecurityContext>,
         explain: bool,
         auto_includes: &[decompose::AutoIncludeSpec],
+        lod_specs: &[decompose::LodSpec],
         projection_extra_wheres: &[(String, decompose::ExtraWhere)],
         internal_refs: &[String],
         inferred_lods: &[InferredLod],
@@ -420,11 +422,33 @@ impl<'a> Planner<'a> {
             }
         }
         resolved::check_supported(&rquery, self.semantic, principal)?;
-        match run_plan(self.semantic, &self.universes, self.dialects, &rquery, principal, vec![], explain, auto_includes, inferred_lods) {
+        match run_plan(
+            self.semantic,
+            &self.universes,
+            self.dialects,
+            &rquery,
+            principal,
+            vec![],
+            explain,
+            auto_includes,
+            lod_specs,
+            inferred_lods,
+        ) {
             // A segment keyed in another datasource: resolve again with every key required.
             Err(Error::SegmentDatasource(_)) => {
                 let required = visitors::segmentation::all_key_dimensions(&rquery);
-                run_plan(self.semantic, &self.universes, self.dialects, &rquery, principal, required, explain, auto_includes, inferred_lods)
+                run_plan(
+                    self.semantic,
+                    &self.universes,
+                    self.dialects,
+                    &rquery,
+                    principal,
+                    required,
+                    explain,
+                    auto_includes,
+                    lod_specs,
+                    inferred_lods,
+                )
             }
             other => other,
         }
@@ -442,9 +466,14 @@ fn run_plan<'a>(
     required_dims: Vec<&'a zsql_semantic::Field>,
     explain: bool,
     auto_includes: &[decompose::AutoIncludeSpec],
+    lod_specs: &[decompose::LodSpec],
     inferred_lods: &[InferredLod],
 ) -> Result<Plan> {
-    let opts = resolver::Options { required_dims, has_auto_includes: !auto_includes.is_empty(), ..Default::default() };
+    let opts = resolver::Options {
+        required_dims,
+        has_auto_includes: !auto_includes.is_empty() || !lod_specs.is_empty(),
+        ..Default::default()
+    };
     let mut phases: Vec<Phase> = Vec::new();
     macro_rules! phase {
         ($name:literal, $e:expr) => {{
@@ -474,6 +503,7 @@ fn run_plan<'a>(
     phase!("inclusion", visitors::inclusion::run(&mut graph, semantic, rquery)?);
     phase!("snapshot", visitors::snapshot::run(&mut graph, semantic, rquery)?);
     phase!("auto_include", visitors::auto_include::run(&mut graph, semantic, universes, dialects, rquery, auto_includes)?);
+    phase!("lod", visitors::lod::run(&mut graph, semantic, universes, dialects, rquery, lod_specs)?);
     phase!("contribution", visitors::contribution::run(&mut graph, semantic, rquery)?);
     phase!("temporal", visitors::temporal::run(&mut graph, semantic, rquery)?);
     phase!("top_n", visitors::top_n::run(&mut graph, semantic, universes, dialects, rquery)?);

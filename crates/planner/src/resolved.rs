@@ -73,6 +73,7 @@ impl<'a> ResolvedProjection<'a> {
             filters: vec![],
             filter_tree: None,
             override_filters: false,
+            lod: None,
             source_ref: None,
         };
         ResolvedProjection {
@@ -139,6 +140,7 @@ impl<'a> ResolvedProjection<'a> {
             filters: vec![],
             filter_tree: None,
             override_filters: false,
+            lod: None,
             source_ref: None,
         };
         def.projection_refs = vec![];
@@ -189,6 +191,9 @@ impl<'a> ResolvedProjection<'a> {
 
     pub fn is_filtered(&self) -> bool {
         !self.filters.is_empty() || self.def.override_filters || !self.extra_where.is_empty()
+    }
+    pub fn has_lod(&self) -> bool {
+        self.def.has_lod()
     }
 
     /// Rails `Calculation#has_aggregate_functions?` over the raw formula.
@@ -248,10 +253,11 @@ impl<'a> ResolvedProjection<'a> {
         } else {
             format!("<proj:{}>", self.field.map(field_identity).unwrap_or_default())
         };
-        if !self.is_filtered() {
+        let base = if !self.is_filtered() { base } else { format!("{base}[flt:{}]", self.alias()) };
+        if !self.has_lod() {
             base
         } else {
-            format!("{base}[flt:{}]", self.alias())
+            format!("{base}[lod:{}]", self.alias())
         }
     }
 
@@ -262,10 +268,10 @@ impl<'a> ResolvedProjection<'a> {
             return serde_json::json!(["calc", self.def.sql, decs]).to_string();
         }
         let decs: Vec<_> = sorted_decorators(&self.def.decorators).iter().map(|d| d.column_key()).collect();
-        if !self.is_filtered() {
+        if !self.is_filtered() && !self.has_lod() {
             serde_json::json!([self.def.field_uid, decs]).to_string()
         } else {
-            serde_json::json!([self.def.field_uid, decs, self.alias(), self.def.override_filters]).to_string()
+            serde_json::json!([self.def.field_uid, decs, self.alias(), self.def.override_filters, self.has_lod()]).to_string()
         }
     }
 

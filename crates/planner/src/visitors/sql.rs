@@ -408,6 +408,43 @@ fn apply_strategy<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, parent: &Node<'a>, st
             }
             join_keys_strategy(cx, sql, parent, strategy.node, keyword, &extra, false)?;
         }
+        crate::dag::StrategyKind::LodEntityJoin { key_pids, .. } => {
+            let node_alias = parent.table_alias(AliasKey::Node(strategy.node), child.kind.alias_letter());
+            let mut conds = Vec::new();
+            for pid in key_pids {
+                let Some(key) = child.projected(*pid) else { continue };
+                let left = if parent.is_merge() {
+                    let left_input = parent.plain_inputs()[0];
+                    node_dimension_column(cx, parent, left_input, key)
+                } else {
+                    let field = key.field().ok_or_else(|| Error::Resolution("lod entity join key without field".into()))?;
+                    let expression = resolve_expression(cx, sql, parent, field, None)?;
+                    let mut raw = aliased_expression_sql(cx, parent, expression);
+                    for dec in crate::resolved::sorted_decorators(&key.proj.def.decorators) {
+                        raw = match dec.kind {
+                            DecoratorKind::Truncate => match dec.grain() {
+                                None | Some("raw") => raw,
+                                Some(g) => cx.graph.dialect.truncate_date(g, &raw)?,
+                            },
+                            DecoratorKind::Extract => {
+                                cx.graph.dialect.extract(dec.str("extract").unwrap_or(""), &raw, dec.bool("abbreviate", true))?
+                            }
+                            DecoratorKind::Customize => dec.str("custom_sql").unwrap_or("").replace("@expression", &raw),
+                            _ => raw,
+                        };
+                    }
+                    raw
+                };
+                conds.push(format!("{left} = {node_alias}.{}", key.alias));
+            }
+            let entry = format!(
+                "\n\tLEFT JOIN {} AS {}\n\t\tON {}",
+                child.alias(cx.graph),
+                node_alias,
+                conds.join(" AND\n\t\t")
+            );
+            sql.from(entry);
+        }
     }
     Ok(())
 }

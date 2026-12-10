@@ -199,6 +199,10 @@ pub struct ProjectionSpec {
     /// rather than intersecting with them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub override_filters: bool,
+    /// Explicit Level-of-Detail: `"row"`, `{"include": [...]}`, `{"exclude": [...]}`,
+    /// or `{"fixed": [...]}` with optional `query_filters`. Requires an explicit `alias`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lod: Option<Value>,
     // Bookkeeping Rails' serializer emits and the spec never reads.
     #[serde(default, skip_serializing)]
     pub id: Option<Value>,
@@ -560,13 +564,14 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     }
 
     // Lower each calculation, resolving `[Name]` against all peers EXCEPT itself.
-    let mut lowered_calcs: Vec<(Projection, bool, bool)> = Vec::with_capacity(pending.len());
+    let mut lowered_calcs: Vec<(Projection, bool, bool, bool)> = Vec::with_capacity(pending.len());
     for c in &pending {
         let proj = lower_calculation(&cx, c.spec, c.reference.clone(), c.ordinal, &c.alias, c.sql.clone(), c.data_type.clone(), c.axis.clone(), &c.parsed, &peer_aliases)?;
         let has_agg = c.parsed.has_aggregate_functions();
-        let has_win = c.parsed.has_window_functions()
+        let has_over = c.parsed.has_window_functions();
+        let has_win = has_over
             || proj.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize));
-        lowered_calcs.push((proj, has_agg, has_win));
+        lowered_calcs.push((proj, has_agg, has_win, has_over));
     }
 
     // Topological sort over calculation-to-calculation `projection_refs`,
@@ -582,7 +587,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
             if matching_field {
                 continue;
             }
-            if let Some(j) = lowered_calcs.iter().position(|(p, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone())) {
+            if let Some(j) = lowered_calcs.iter().position(|(p, _, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone())) {
                 if !deps[i].contains(&j) {
                     deps[i].push(j);
                 }
@@ -595,7 +600,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     fn dfs_calc(
         u: usize,
         deps: &[Vec<usize>],
-        calcs: &[(Projection, bool, bool)],
+        calcs: &[(Projection, bool, bool, bool)],
         state: &mut [u8],
         stack: &mut Vec<usize>,
         topo: &mut Vec<usize>,
@@ -624,8 +629,16 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
         }
     }
     for i in topo {
-        let (_, has_agg, has_win) = lowered_calcs[i];
+        let (_, has_agg, has_win, has_over) = lowered_calcs[i];
         let kind = if has_agg {
+            if let Some(lod) = &lowered_calcs[i].0.lod {
+                if has_over && matches!(lod.kind, crate::LodKind::Row | crate::LodKind::Include(_) | crate::LodKind::Fixed(_)) {
+                    return Err(record_invalid(format!(
+                        "Calculation '{}' cannot combine explicit `lod` with a window OVER (...) expression",
+                        lowered_calcs[i].0.alias.as_deref().unwrap_or("")
+                    )));
+                }
+            }
             CalcKind::Aggregate
         } else {
             let reads_measure_field = !lowered_calcs[i].0.measure_refs.is_empty();
@@ -637,21 +650,59 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                 } else {
                     lowered_calcs
                         .iter()
-                        .find(|(p, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone()))
-                        .map(|(p, _, _)| p.is_measure_like())
+                        .find(|(p, _, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone()))
+                        .map(|(p, _, _, _)| p.is_measure_like())
                         .unwrap_or(false)
                 }
             });
-            if has_win || reads_measure_field || reads_measure_peer {
-                CalcKind::PostAgg
-            } else {
-                CalcKind::Dimension
+            let c_alias = lowered_calcs[i].0.alias.as_deref().unwrap_or("");
+            match lowered_calcs[i].0.lod.as_ref().map(|l| &l.kind) {
+                Some(crate::LodKind::Row) => {
+                    if has_over {
+                        return Err(record_invalid(format!(
+                            "Calculation '{c_alias}' cannot combine lod: \"row\" with a window OVER (...) expression"
+                        )));
+                    }
+                    CalcKind::Dimension
+                }
+                Some(crate::LodKind::Fixed(dims)) => {
+                    if has_over {
+                        return Err(record_invalid(format!(
+                            "Calculation '{c_alias}' cannot combine lod: fixed with a window OVER (...) expression"
+                        )));
+                    }
+                    if dims.is_empty() {
+                        CalcKind::PostAgg
+                    } else {
+                        CalcKind::Dimension
+                    }
+                }
+                Some(crate::LodKind::Include(_)) => {
+                    return Err(record_invalid(format!(
+                        "Calculation '{c_alias}' with lod: include requires an aggregating expression (e.g. avg(...), sum(...)) to roll up to the query grain"
+                    )));
+                }
+                Some(crate::LodKind::Exclude(_)) => {
+                    if !(reads_measure_field || reads_measure_peer) {
+                        return Err(record_invalid(format!(
+                            "Calculation '{c_alias}' with lod: exclude must reference a measure"
+                        )));
+                    }
+                    CalcKind::PostAgg
+                }
+                None => {
+                    if has_win || reads_measure_field || reads_measure_peer {
+                        CalcKind::PostAgg
+                    } else {
+                        CalcKind::Dimension
+                    }
+                }
             }
         };
         lowered_calcs[i].0.calc_kind = Some(kind);
     }
 
-    for (calc, _, _) in lowered_calcs {
+    for (calc, _, _, _) in lowered_calcs {
         if calc.is_filtered() && calc.calc_kind == Some(CalcKind::Dimension) {
             return Err(record_invalid(format!(
                 "Projection filters on '{}' apply only to measures or measure calculations, not dimensions",
@@ -742,7 +793,8 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
 
     let (filters, filter_tree) = lower_filters(&cx, spec.filters.as_ref(), "")?;
 
-    // Validate `override_filters: true` against query-level OR branches.
+    // Validate `override_filters: true` and `lod` against projected dimensions & query filters.
+    validate_lods(&cx, &projections, &filters, filter_tree.as_ref())?;
     if let Some(tree) = &filter_tree {
         for p in projections.iter().filter(|p| p.override_filters) {
             let p_alias = display_alias(&cx, p);
@@ -957,6 +1009,7 @@ fn lower_field_projection(cx: &Cx, p: &ProjectionSpec, reference: String, ordina
         &reference,
         Some(field.kind),
     )?;
+    let lod = lower_lod(cx, p.lod.as_ref(), alias.as_deref(), Some(field.kind))?;
 
     let projection = Projection {
         reference,
@@ -982,6 +1035,7 @@ fn lower_field_projection(cx: &Cx, p: &ProjectionSpec, reference: String, ordina
         filters: proj_filters,
         filter_tree: proj_filter_tree,
         override_filters: p.override_filters,
+        lod,
         source_ref: Some(source),
     };
     Ok(projection)
@@ -1087,6 +1141,8 @@ fn lower_calculation(
         &reference,
         None,
     )?;
+    let explicit_alias = p.alias.as_deref().map(str::trim).filter(|a| !a.is_empty());
+    let lod = lower_lod(cx, p.lod.as_ref(), explicit_alias, None)?;
 
     Ok(Projection {
         reference,
@@ -1112,6 +1168,7 @@ fn lower_calculation(
         filters: proj_filters,
         filter_tree: proj_filter_tree,
         override_filters: p.override_filters,
+        lod,
         source_ref: None,
     })
 }
@@ -1438,6 +1495,265 @@ fn lower_projection_filters(
         }
     }
     Ok((filters, tree))
+}
+
+/// Lowers `ProjectionSpec.lod` (`"row"`, `{"include": [...]}`, `{"exclude": [...]}`,
+/// `{"fixed": [...]}` + optional `query_filters`) and enforces mandatory `alias`.
+fn lower_lod(
+    cx: &Cx,
+    spec: Option<&Value>,
+    alias: Option<&str>,
+    field_kind: Option<FieldKind>,
+) -> Result<Option<crate::Lod>> {
+    let Some(val) = spec.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let alias = alias.ok_or_else(|| {
+        record_invalid("A projection with `lod` must declare an explicit `alias` so later `[Field]` references stay unambiguous")
+    })?;
+    if field_kind == Some(FieldKind::Dimension) {
+        return Err(record_invalid(format!(
+            "lod on '{alias}' cannot be applied to a dimension projection; apply `lod` to a calculation or measure"
+        )));
+    }
+    let lod = match val {
+        Value::String(s) if s.trim().eq_ignore_ascii_case("row") => {
+            crate::Lod { kind: crate::LodKind::Row, query_filters: crate::LodQueryFilters::Apply }
+        }
+        Value::String(other) => {
+            return Err(invalid(format!(
+                "lod on '{alias}': unknown string '{other}'; expected \"row\" or an object with `include`, `exclude`, or `fixed`"
+            )));
+        }
+        Value::Object(map) => {
+            let mut mode_keys: Vec<&str> = Vec::new();
+            let mut query_filters = crate::LodQueryFilters::Apply;
+            for (k, v) in map {
+                match k.as_str() {
+                    "include" | "exclude" | "fixed" => mode_keys.push(k.as_str()),
+                    "query_filters" => {
+                        let s = v.as_str().ok_or_else(|| {
+                            invalid(format!("lod on '{alias}': `query_filters` must be \"apply\", \"ignore\", or \"ignore_excluded\""))
+                        })?;
+                        query_filters = match s.trim().to_ascii_lowercase().as_str() {
+                            "apply" => crate::LodQueryFilters::Apply,
+                            "ignore" => crate::LodQueryFilters::Ignore,
+                            "ignore_excluded" => crate::LodQueryFilters::IgnoreExcluded,
+                            other => {
+                                return Err(invalid(format!(
+                                    "lod on '{alias}': unknown `query_filters` '{other}'; expected \"apply\", \"ignore\", or \"ignore_excluded\""
+                                )));
+                            }
+                        };
+                    }
+                    other => {
+                        return Err(invalid(format!(
+                            "lod on '{alias}': unknown key '{other}'; expected `include`, `exclude`, `fixed`, and optional `query_filters`"
+                        )));
+                    }
+                }
+            }
+            if mode_keys.len() != 1 {
+                return Err(invalid(format!(
+                    "lod on '{alias}': specify exactly one of `include`, `exclude`, or `fixed`"
+                )));
+            }
+            let mode = mode_keys[0];
+            let raw_dims = map.get(mode).and_then(Value::as_array).ok_or_else(|| {
+                invalid(format!("lod on '{alias}': `{mode}` must be an array of dimension references"))
+            })?;
+            if matches!(mode, "include" | "exclude") && raw_dims.is_empty() {
+                return Err(invalid(format!("lod on '{alias}': `{mode}` requires at least one dimension")));
+            }
+            let mut dims = Vec::with_capacity(raw_dims.len());
+            for entry in raw_dims {
+                dims.push(lower_lod_dim(cx, entry, alias)?);
+            }
+            if mode == "include" && query_filters == crate::LodQueryFilters::IgnoreExcluded {
+                return Err(record_invalid(format!(
+                    "lod on '{alias}': `query_filters: \"ignore_excluded\"` is only valid with `exclude` or `fixed`"
+                )));
+            }
+            let kind = match mode {
+                "include" => crate::LodKind::Include(dims),
+                "exclude" => crate::LodKind::Exclude(dims),
+                "fixed" => crate::LodKind::Fixed(dims),
+                _ => unreachable!(),
+            };
+            crate::Lod { kind, query_filters }
+        }
+        other => {
+            return Err(invalid(format!(
+                "lod on '{alias}': expected \"row\" or an object with `include`, `exclude`, or `fixed`, not {other}"
+            )));
+        }
+    };
+    if field_kind == Some(FieldKind::Measure)
+        && matches!(lod.kind, crate::LodKind::Row | crate::LodKind::Include(_))
+    {
+        return Err(record_invalid(format!(
+            "lod on plain measure '{alias}' supports `exclude` or `fixed` only; use an aggregating calculation for `row` or `include`"
+        )));
+    }
+    Ok(Some(lod))
+}
+
+fn lower_lod_dim(cx: &Cx, entry: &Value, owner: &str) -> Result<crate::LodDim> {
+    match entry {
+        Value::String(s) => {
+            let f = cx.resolve(s, Some("dimension"))?;
+            Ok(crate::LodDim { field_uid: f.uid.clone(), decorators: vec![] })
+        }
+        Value::Object(map) => {
+            let field_val = map.get("field").ok_or_else(|| {
+                invalid(format!("lod on '{owner}': dimension object must specify `field`"))
+            })?;
+            let src = ref_text(field_val)?;
+            let f = cx.resolve(&src, Some("dimension"))?;
+            let mut decorators = Vec::new();
+            if let Some(decs_val) = map.get("decorators") {
+                let dec_specs: Vec<DecoratorSpec> = serde_json::from_value(decs_val.clone()).map_err(|e| {
+                    invalid(format!("lod on '{owner}': malformed decorators on '{}': {e}", f.name))
+                })?;
+                for d in &dec_specs {
+                    decorators.push(lower_decorator(d, Some(f), &src)?);
+                }
+            }
+            for k in map.keys() {
+                if k != "field" && k != "decorators" {
+                    return Err(invalid(format!("lod on '{owner}': unknown key '{k}' in dimension object")));
+                }
+            }
+            Ok(crate::LodDim { field_uid: f.uid.clone(), decorators })
+        }
+        other => Err(invalid(format!(
+            "lod on '{owner}': dimension entry must be a dimension name/uid or {{\"field\": ..., \"decorators\": [...]}} object, not {other}"
+        ))),
+    }
+}
+
+/// Validates query-wide LOD constraints once all projections and query filters are lowered.
+fn validate_lods(cx: &Cx, projections: &[Projection], filters: &[Filter], filter_tree: Option<&Tree>) -> Result<()> {
+    let proj_dim_uids: Vec<String> = projections
+        .iter()
+        .filter(|p| !p.is_calculation() && p.field_kind == Some(FieldKind::Dimension))
+        .filter_map(|p| p.field_uid.clone())
+        .collect();
+    let dim_name = |uid: &str| -> String {
+        cx.semantic
+            .field_by_uid(uid, Some(FieldKind::Dimension))
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| uid.to_string())
+    };
+    for p in projections {
+        let Some(lod) = &p.lod else { continue };
+        let alias = display_alias(cx, p);
+        // v1 scope (§7): refuse contribute / temporalize on lod: exclude or lod: fixed measures.
+        if p.is_measure_like()
+            && matches!(lod.kind, crate::LodKind::Exclude(_) | crate::LodKind::Fixed(_))
+            && p.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Contribute | DecoratorKind::Temporalize))
+        {
+            return Err(record_invalid(format!(
+                "Projection '{alias}': `contribute` and `temporalize` are not supported on `lod: exclude` or `lod: fixed` measures yet"
+            )));
+        }
+        match &lod.kind {
+            crate::LodKind::Exclude(dims) => {
+                for d in dims {
+                    if !proj_dim_uids.contains(&d.field_uid) {
+                        return Err(record_invalid(format!(
+                            "lod: exclude on '{alias}' names dimension '{}', which is not projected by the query",
+                            dim_name(&d.field_uid)
+                        )));
+                    }
+                }
+                if lod.query_filters == crate::LodQueryFilters::IgnoreExcluded {
+                    if let Some(tree) = filter_tree {
+                        for d in dims {
+                            if field_in_or_branch(tree, filters, &d.field_uid) {
+                                return Err(record_invalid(format!(
+                                    "lod: exclude with query_filters: \"ignore_excluded\" on '{alias}' cannot drop '{}' because it appears inside an OR branch of the query's filters",
+                                    dim_name(&d.field_uid)
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            crate::LodKind::Fixed(dims) => {
+                if !p.is_calculation() {
+                    for d in dims {
+                        if !proj_dim_uids.contains(&d.field_uid) {
+                            return Err(record_invalid(format!(
+                                "lod: fixed on plain measure '{alias}' names dimension '{}', which is not projected by the query; use an aggregating calculation (e.g. avg([{}])) to roll up entity-level totals",
+                                dim_name(&d.field_uid),
+                                p.field_uid
+                                    .as_deref()
+                                    .and_then(|u| cx.semantic.field_by_uid(u, Some(FieldKind::Measure)))
+                                    .map(|f| f.name.as_str())
+                                    .unwrap_or(&alias)
+                            )));
+                        }
+                    }
+                }
+                if lod.query_filters == crate::LodQueryFilters::IgnoreExcluded {
+                    if let Some(tree) = filter_tree {
+                        let kept_uids: Vec<&str> = dims.iter().map(|d| d.field_uid.as_str()).collect();
+                        for f in filters.iter().filter(|f| f.field_kind == Some(FieldKind::Dimension)) {
+                            if !kept_uids.contains(&f.field_uid.as_str()) && field_in_or_branch(tree, filters, &f.field_uid) {
+                                return Err(record_invalid(format!(
+                                    "lod: fixed with query_filters: \"ignore_excluded\" on '{alias}' cannot drop '{}' because it appears inside an OR branch of the query's filters",
+                                    dim_name(&f.field_uid)
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            crate::LodKind::Row | crate::LodKind::Include(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn lod_spec(lod: &crate::Lod) -> Value {
+    let dim_val = |d: &crate::LodDim| -> Value {
+        if d.decorators.is_empty() {
+            Value::String(d.field_uid.clone())
+        } else {
+            json!({
+                "field": d.field_uid,
+                "decorators": d.decorators.iter().map(decorator_spec).collect::<Vec<_>>()
+            })
+        }
+    };
+    match &lod.kind {
+        crate::LodKind::Row => Value::String("row".into()),
+        crate::LodKind::Include(dims) => {
+            let mut m = serde_json::Map::new();
+            m.insert("include".into(), Value::Array(dims.iter().map(dim_val).collect()));
+            if lod.query_filters != crate::LodQueryFilters::Apply {
+                m.insert("query_filters".into(), json!(lod.query_filters));
+            }
+            Value::Object(m)
+        }
+        crate::LodKind::Exclude(dims) => {
+            let mut m = serde_json::Map::new();
+            m.insert("exclude".into(), Value::Array(dims.iter().map(dim_val).collect()));
+            if lod.query_filters != crate::LodQueryFilters::Apply {
+                m.insert("query_filters".into(), json!(lod.query_filters));
+            }
+            Value::Object(m)
+        }
+        crate::LodKind::Fixed(dims) => {
+            let mut m = serde_json::Map::new();
+            m.insert("fixed".into(), Value::Array(dims.iter().map(dim_val).collect()));
+            if lod.query_filters != crate::LodQueryFilters::Apply {
+                m.insert("query_filters".into(), json!(lod.query_filters));
+            }
+            Value::Object(m)
+        }
+    }
 }
 
 /// True when any filter leaf referencing `field_uid` sits inside an `or` group
@@ -1923,6 +2239,7 @@ fn segment_projection(reference: String, f: &Field, ordinal: i64, kind: Projecti
         filters: vec![],
         filter_tree: None,
         override_filters: false,
+        lod: None,
         source_ref: Some(source),
     }
 }
@@ -2026,6 +2343,7 @@ fn projection_spec(p: &Projection) -> ProjectionSpec {
         decorators: p.decorators.iter().map(decorator_spec).collect(),
         filters: filters_spec(&p.filters, p.filter_tree.as_ref()),
         override_filters: p.override_filters,
+        lod: p.lod.as_ref().map(lod_spec),
         ..Default::default()
     };
     if p.is_calculation() {

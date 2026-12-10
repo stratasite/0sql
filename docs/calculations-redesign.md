@@ -1,6 +1,6 @@
 # Calculations, Filtered Measures, LOD, and Post-Aggregation Filtering
 
-Status: rev 4 (2026-12-10) — approved; Phases 0, 1, and 2 complete.
+Status: rev 4 (2026-12-10) — approved; Phases 0, 1, 2, and 3 complete.
 
 This document specifies the redesign of 0sql's calculation system and the
 closely related query primitives that make ad-hoc analytical queries

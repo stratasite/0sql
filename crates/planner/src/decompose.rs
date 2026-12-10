@@ -31,11 +31,76 @@ use zsql_semantic::{DataType, Expression, Field, FieldKind, Id, Path, SemanticMo
 use zsql_spec::expr::{
     analyze_aggregates, tokenize, unwrap_simple_aggregate, AggregateSpan, RefTag, SimpleAggregate, Token, TokenKind,
 };
-use zsql_spec::{CalcKind, DecoratorKind, Projection, ProjectionKind, Query};
+use zsql_spec::{CalcKind, DecoratorKind, Lod, LodDim, LodKind, LodQueryFilters, Projection, ProjectionKind, Query};
 
 /// What every synthetic measure's name and uid start with. No spec can
 /// name one: lowering resolves a spec against the model before any exists.
 pub const SYNTHETIC_MEASURE: &str = "synmsr:";
+
+/// What every synthetic dimension's name and uid start with (`lod: "row"`
+/// non-aggregating expressions and `lod: fixed` entity attributes).
+pub const SYNTHETIC_DIMENSION: &str = "syndir:";
+
+/// Explicit LOD specifications emitted by `decompose.rs` and realized by `visitors::lod`.
+#[derive(Debug, Clone)]
+pub enum LodSpec {
+    /// `lod: {"include": [...]}` — inner aggregation at `query_dims ∪ include_dims`,
+    /// rolled up via `outer_sql` grouped by `query_dims`.
+    Include {
+        field_id: Id,
+        calc_alias: String,
+        include_dims: Vec<LodDim>,
+        measure_uids: Vec<String>,
+        outer_sql: String,
+        outer_dim_uids: Vec<String>,
+        outer_measure_uids: Vec<String>,
+        query_filters: LodQueryFilters,
+    },
+    /// `lod: {"exclude": [...]}` — coarser aggregation at `query_dims − exclude_dims`.
+    Exclude {
+        proj_ref: String,
+        placeholder_field_id: Option<Id>,
+        calc_alias: String,
+        exclude_dims: Vec<LodDim>,
+        measure_uids: Vec<String>,
+        dim_uids: Vec<String>,
+        calc_sql: Option<String>,
+        query_filters: LodQueryFilters,
+    },
+    /// `lod: {"fixed": [...]}` Sub-mode 2 — coarse measure or calc with `fixed_dims ⊆ query_dims`
+    /// (including `fixed: []` grand total).
+    FixedCoarse {
+        proj_ref: String,
+        placeholder_field_id: Option<Id>,
+        calc_alias: String,
+        fixed_dims: Vec<LodDim>,
+        measure_uids: Vec<String>,
+        dim_uids: Vec<String>,
+        calc_sql: Option<String>,
+        query_filters: LodQueryFilters,
+    },
+    /// `lod: {"fixed": [...]}` Sub-mode 3 — aggregating calc with entity `fixed_dims ⊄ query_dims`.
+    FixedRollup {
+        field_id: Id,
+        calc_alias: String,
+        fixed_dims: Vec<LodDim>,
+        measure_uids: Vec<String>,
+        outer_sql: String,
+        outer_dim_uids: Vec<String>,
+        outer_measure_uids: Vec<String>,
+        query_filters: LodQueryFilters,
+    },
+    /// `lod: {"fixed": [...]}` Sub-mode 1 — non-aggregating entity attribute (`CalcKind::Dimension`).
+    FixedEntity {
+        field_id: Id,
+        calc_alias: String,
+        fixed_dims: Vec<LodDim>,
+        measure_uids: Vec<String>,
+        dim_uids: Vec<String>,
+        entity_sql: String,
+        query_filters: LodQueryFilters,
+    },
+}
 
 /// A pure-dimension SQL predicate extracted from a Rule 4c `CASE WHEN` / `FILTER`
 /// to be pushed into the inner CTE's `WHERE` clause.
@@ -70,6 +135,7 @@ pub struct Decomposed {
     pub paths: Vec<Path>,
     pub query: Query,
     pub auto_includes: Vec<AutoIncludeSpec>,
+    pub lod_specs: Vec<LodSpec>,
     pub projection_extra_wheres: Vec<(String, ExtraWhere)>,
     pub internal_refs: Vec<String>,
     pub inferred_lods: Vec<InferredLod>,
@@ -107,7 +173,7 @@ pub fn decompose(
     dialects: &Dialects,
     query: &Query,
 ) -> Result<Option<Decomposed>> {
-    if !query.projections.iter().any(|p| p.is_calculation()) {
+    if !query.projections.iter().any(|p| p.is_calculation() || p.has_lod()) {
         return Ok(None);
     }
     let aggregates = project_aggregates(semantic, dialects)?;
@@ -125,6 +191,7 @@ pub fn decompose(
         paths: vec![],
         made: vec![],
         auto_includes: vec![],
+        lod_specs: vec![],
         projection_extra_wheres: vec![],
         internal_refs: vec![],
         inferred_lods: vec![],
@@ -135,13 +202,105 @@ pub fn decompose(
     let calc_order = topo_order_calcs(&out_query, semantic);
 
     for idx in calc_order {
-        if out_query.projections[idx].calc_kind != Some(CalcKind::Aggregate) {
-            continue;
+        let lod = out_query.projections[idx].lod.clone();
+        let ck = out_query.projections[idx].calc_kind;
+        match (ck, lod) {
+            // 1. `lod: "row"` non-aggregating calc -> synthetic row-level dimension (`syndir:`).
+            (Some(CalcKind::Dimension), Some(Lod { kind: LodKind::Row, .. })) => {
+                decompose_row_dim_calc(&mut state, &mut out_query, idx)?;
+            }
+            // 2. `lod: fixed(...)` non-aggregating calc -> 1:1 entity-attribute CTE (`FixedEntity`).
+            (Some(CalcKind::Dimension), Some(Lod { kind: LodKind::Fixed(dims), query_filters })) => {
+                decompose_fixed_entity_calc(&mut state, &mut out_query, idx, dims, query_filters)?;
+            }
+            // 3. `lod: include(...)` aggregating calc -> unified inner CTE + outer rollup (`Include`).
+            (Some(CalcKind::Aggregate), Some(Lod { kind: LodKind::Include(dims), query_filters })) => {
+                decompose_lod_include_calc(&mut state, &mut out_query, idx, dims, query_filters)?;
+            }
+            // 4. `lod: fixed(...)` aggregating calc -> Sub-mode 2 (coarse) if dims ⊆ projected dims, else Sub-mode 3 (entity rollup).
+            (Some(CalcKind::Aggregate), Some(Lod { kind: LodKind::Fixed(dims), query_filters })) => {
+                if fixed_dims_are_projected(&out_query, &dims) {
+                    decompose_calc(&mut state, &mut out_query, idx)?;
+                    if out_query.projections[idx].is_calculation() {
+                        decompose_postagg_coarse_lod(&mut state, &mut out_query, idx, LodKind::Fixed(dims), query_filters)?;
+                    }
+                } else {
+                    decompose_lod_fixed_rollup_calc(&mut state, &mut out_query, idx, dims, query_filters)?;
+                }
+            }
+            // 5. `lod: exclude(...)` aggregating calc -> decompose inner aggregates, then wrap as coarse `Exclude`.
+            (Some(CalcKind::Aggregate), Some(Lod { kind: LodKind::Exclude(dims), query_filters })) => {
+                decompose_calc(&mut state, &mut out_query, idx)?;
+                if out_query.projections[idx].is_calculation() {
+                    decompose_postagg_coarse_lod(&mut state, &mut out_query, idx, LodKind::Exclude(dims), query_filters)?;
+                }
+            }
+            // 6. Non-aggregating `PostAgg` calc with `lod: exclude(...)` or `lod: fixed([])`.
+            (Some(CalcKind::PostAgg), Some(Lod { kind: kind @ (LodKind::Exclude(_) | LodKind::Fixed(_)), query_filters })) => {
+                decompose_postagg_coarse_lod(&mut state, &mut out_query, idx, kind, query_filters)?;
+            }
+            // 7. Standard `CalcKind::Aggregate` (no `lod`, or `lod: "row"` overriding 4c).
+            (Some(CalcKind::Aggregate), _) => {
+                decompose_calc(&mut state, &mut out_query, idx)?;
+                if matches!(out_query.projections[idx].lod.as_ref().map(|l| &l.kind), Some(LodKind::Row)) {
+                    out_query.projections[idx].lod = None;
+                }
+            }
+            _ => {}
         }
-        decompose_calc(&mut state, &mut out_query, idx)?;
     }
 
-    // Validate the PostAgg projected-dimension guard on every PostAgg calc
+    // Emit `LodSpec::Exclude` / `LodSpec::FixedCoarse` for plain field projections
+    // (including `CalcKind::Aggregate` calcs rewritten to synthetic field projections above).
+    for p in &out_query.projections {
+        if p.is_calculation() || p.field_kind != Some(FieldKind::Measure) {
+            continue;
+        }
+        let Some(lod) = &p.lod else { continue };
+        let Some(uid) = p.field_uid.clone() else { continue };
+        // Skip placeholders already registered as `Include` / `FixedRollup` / `PostAgg` coarse LOD.
+        if state.lod_specs.iter().any(|s| match s {
+            LodSpec::Include { field_id, .. } | LodSpec::FixedRollup { field_id, .. } => {
+                state.fields.iter().find(|f| f.id == *field_id).is_some_and(|f| f.uid == uid)
+            }
+            LodSpec::Exclude { proj_ref, .. } | LodSpec::FixedCoarse { proj_ref, .. } => *proj_ref == p.reference,
+            LodSpec::FixedEntity { .. } => false,
+        }) {
+            continue;
+        }
+        let alias = display_alias(semantic, p);
+        match &lod.kind {
+            LodKind::Exclude(dims) => {
+                state.lod_specs.push(LodSpec::Exclude {
+                    proj_ref: p.reference.clone(),
+                    placeholder_field_id: None,
+                    calc_alias: alias,
+                    exclude_dims: dims.clone(),
+                    measure_uids: vec![uid],
+                    dim_uids: vec![],
+                    calc_sql: None,
+                    query_filters: lod.query_filters,
+                });
+                state.changed = true;
+            }
+            LodKind::Fixed(dims) => {
+                state.lod_specs.push(LodSpec::FixedCoarse {
+                    proj_ref: p.reference.clone(),
+                    placeholder_field_id: None,
+                    calc_alias: alias,
+                    fixed_dims: dims.clone(),
+                    measure_uids: vec![uid],
+                    dim_uids: vec![],
+                    calc_sql: None,
+                    query_filters: lod.query_filters,
+                });
+                state.changed = true;
+            }
+            LodKind::Row | LodKind::Include(_) => {}
+        }
+    }
+
+    // Validate the PostAgg projected-dimension guard on every remaining PostAgg calc
     // (including Aggregate calcs whose outer wrapper became PostAgg).
     for p in &out_query.projections {
         if p.is_calculation() && p.calc_kind == Some(CalcKind::PostAgg) {
@@ -159,6 +318,7 @@ pub fn decompose(
         paths: state.paths,
         query: out_query,
         auto_includes: state.auto_includes,
+        lod_specs: state.lod_specs,
         projection_extra_wheres: state.projection_extra_wheres,
         internal_refs: state.internal_refs,
         inferred_lods: state.inferred_lods,
@@ -185,6 +345,7 @@ struct State<'a> {
     paths: Vec<Path>,
     made: Vec<MadeField>,
     auto_includes: Vec<AutoIncludeSpec>,
+    lod_specs: Vec<LodSpec>,
     projection_extra_wheres: Vec<(String, ExtraWhere)>,
     internal_refs: Vec<String>,
     inferred_lods: Vec<InferredLod>,
@@ -353,13 +514,14 @@ fn resolve_bracket_ref<'a>(
                     } else if peer.kind == ProjectionKind::Field {
                         let peer_name = display_alias(semantic, peer);
                         if peer.field_kind == Some(FieldKind::Measure) {
-                            if peer
-                                .decorators
-                                .iter()
-                                .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
+                            if peer.has_lod()
+                                || peer
+                                    .decorators
+                                    .iter()
+                                    .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
                             {
                                 return Err(Error::Resolution(format!(
-                                    "Calculation \"{outer_alias}\" cannot aggregate over decorated projection \"{peer_name}\" (window/contribute/temporalize)."
+                                    "Calculation \"{outer_alias}\" cannot aggregate over decorated or LOD projection \"{peer_name}\" (window/contribute/temporalize/lod)."
                                 )));
                             }
                             let uid = peer.field_uid.as_deref().unwrap_or("");
@@ -582,6 +744,7 @@ fn decompose_calc(state: &mut State<'_>, query: &mut Query, idx: usize) -> Resul
                         filters,
                         filter_tree,
                         override_filters,
+                        lod: None,
                         parent: None,
                         source_ref: None,
                         hidden: true,
@@ -787,7 +950,16 @@ fn decompose_span(
 
     // ---- Rule D: Pure Structure Default Grain (Rules 4a–4d) ----
     let normalized_sql = normalize_filter_to_case(&inlined_call, &eff_span);
-    let structure = classify_call_structure(&inlined_call, &eff_span, calc, query, state.semantic, alias)?;
+    let force_row = matches!(calc.lod.as_ref().map(|l| &l.kind), Some(LodKind::Row));
+    let structure = if force_row {
+        let conditional_sum = eff_span.func == "sum"
+            && !eff_span.distinct
+            && (eff_span.filter_start.is_some()
+                || call_tokens.iter().any(|t| matches!(&t.kind, TokenKind::Word(w) if w == "case" || w == "if" || w == "iif")));
+        CallStructure::RowGrain { conditional_sum }
+    } else {
+        classify_call_structure(&inlined_call, &eff_span, calc, query, state.semantic, alias)?
+    };
 
     match structure {
         CallStructure::RowGrain { conditional_sum } => {
@@ -2306,5 +2478,642 @@ fn check_postagg_projected_dims(semantic: &SemanticModel, query: &Query, p: &Pro
             unprojected.join(", ")
         )));
     }
+    Ok(())
+}
+
+// ------------------------------------------------ Phase 3: Explicit LOD decomposition
+
+fn fixed_dims_are_projected(query: &Query, dims: &[LodDim]) -> bool {
+    let proj_dims: Vec<&Projection> = query
+        .projections
+        .iter()
+        .filter(|p| !p.is_calculation() && p.field_kind == Some(FieldKind::Dimension))
+        .collect();
+    dims.iter().all(|d| {
+        proj_dims.iter().any(|p| {
+            p.field_uid.as_deref() == Some(d.field_uid.as_str())
+                && (d.decorators.is_empty() || p.decorators == d.decorators)
+        })
+    })
+}
+
+fn unique_syn_dim_name(state: &State<'_>, base_label: &str) -> (String, String) {
+    let mut name = format!("{SYNTHETIC_DIMENSION}{base_label}");
+    let mut n = 1;
+    loop {
+        let taken_local = state.fields.iter().any(|f| f.name.eq_ignore_ascii_case(&name));
+        let taken_model = state.semantic.field_by_name(&name, FieldKind::Dimension).is_some();
+        if !taken_local && !taken_model {
+            let uid = name.to_lowercase();
+            return (name, uid);
+        }
+        n += 1;
+        name = format!("{SYNTHETIC_DIMENSION}{base_label}#{n}");
+    }
+}
+
+/// `lod: "row"` on a non-aggregating calculation (e.g. `case when [Revenue] > 100 then 'Big' else 'Small' end`):
+/// unwraps every referenced simple measure to its row-level expression and registers
+/// a synthetic dimension (`syndir:`) layered over the semantic model so it enters `GROUP BY`.
+fn decompose_row_dim_calc(state: &mut State<'_>, query: &mut Query, idx: usize) -> Result<()> {
+    let calc = query.projections[idx].clone();
+    let alias = calc.alias.clone().unwrap_or_default();
+    let raw_sql = calc.sql.clone().unwrap_or_default();
+    let data_type = calc.calculation_data_type.clone().unwrap_or_else(|| "string".into());
+
+    let inlined = inline_dim_calcs(&raw_sql, &calc, query, state.semantic, &alias, &mut vec![])?;
+    let tokens = tokenize(&inlined, "\"@exp\"");
+    let mut measures: Vec<&Field> = Vec::new();
+    let mut dims: Vec<&Field> = Vec::new();
+    for tok in &tokens {
+        if let TokenKind::BracketRef { name, tag } = &tok.kind {
+            let raw = &inlined[tok.start..tok.end];
+            match resolve_bracket_ref(name, *tag, raw, &calc, query, state.semantic, &alias)? {
+                RefTarget::Measure { field, .. } => {
+                    if !measures.iter().any(|f| f.id == field.id) {
+                        measures.push(field);
+                    }
+                }
+                RefTarget::Dimension { field, .. } => {
+                    if !dims.iter().any(|f| f.id == field.id) {
+                        dims.push(field);
+                    }
+                }
+                RefTarget::DimCalc { .. } => {}
+            }
+        }
+    }
+
+    for m in &measures {
+        if m.exclusion_type.is_some() || !m.exclusions.is_empty() || m.inclusions.is_some() || m.snapshot.is_some() {
+            return Err(Error::Resolution(format!(
+                "Calculation \"{alias}\" with lod: \"row\" cannot unwrap rule-bearing measure \"{}\".",
+                m.name
+            )));
+        }
+    }
+
+    let dim_ids: Vec<Id> = dims.iter().map(|d| d.id).collect();
+    let candidate_tables: Vec<&zsql_semantic::Table> = state
+        .universes
+        .bases
+        .iter()
+        .filter(|b| {
+            measures.iter().all(|m| state.semantic.expression_for(b.root.id, m.id).is_some())
+                && dim_ids.iter().all(|did| b.has_dimension(*did))
+        })
+        .map(|b| b.root)
+        .collect();
+
+    if candidate_tables.is_empty() {
+        return Err(Error::Resolution(format!(
+            "Calculation \"{alias}\" with lod: \"row\" references fields that no single table reaches together."
+        )));
+    }
+
+    let mut per_table: Vec<(&zsql_semantic::Table, String, Vec<String>, Vec<Id>)> = Vec::new();
+    let mut last_err: Option<String> = None;
+
+    for table in &candidate_tables {
+        let quote = state.quote_for_table(table);
+        let mut unwrapped: Vec<(Id, String, Vec<String>, Vec<Id>)> = Vec::new();
+        let mut ok = true;
+        for m in &measures {
+            let Some(exp) = state.semantic.expression_for(table.id, m.id) else {
+                ok = false;
+                break;
+            };
+            if !exp.measure_ref_ids.is_empty() {
+                last_err = Some(format!(
+                    "Calculation \"{alias}\" with lod: \"row\" cannot unwrap compound measure \"{}\" (`{}`).",
+                    m.name,
+                    exp.sql.as_deref().unwrap_or("")
+                ));
+                ok = false;
+                break;
+            }
+            let raw_exp = exp.sql.as_deref().unwrap_or("");
+            let Some(sa) = unwrap_simple_aggregate(raw_exp, &quote) else {
+                last_err = Some(format!(
+                    "Calculation \"{alias}\" with lod: \"row\" cannot unwrap measure \"{}\" (`{}`): only single top-level `sum`/`avg`/`min`/`max` expressions can be unwrapped to row grain.",
+                    m.name, raw_exp
+                ));
+                ok = false;
+                break;
+            };
+            if sa.distinct || !matches!(sa.func.as_str(), "sum" | "avg" | "min" | "max") {
+                last_err = Some(format!(
+                    "Calculation \"{alias}\" with lod: \"row\" cannot unwrap `{}` measure \"{}\" (`{}`) to row grain.",
+                    sa.func, m.name, raw_exp
+                ));
+                ok = false;
+                break;
+            }
+            unwrapped.push((m.id, sa.inner, exp.column_refs.clone(), exp.dimension_ref_ids.clone()));
+        }
+        if !ok {
+            continue;
+        }
+        let mut reps: Vec<(usize, usize, String)> = Vec::new();
+        for tok in &tokens {
+            if let TokenKind::BracketRef { name, tag } = &tok.kind {
+                let raw = &inlined[tok.start..tok.end];
+                match resolve_bracket_ref(name, *tag, raw, &calc, query, state.semantic, &alias)? {
+                    RefTarget::Measure { field, .. } => {
+                        if let Some((_, inner, _, _)) = unwrapped.iter().find(|(id, _, _, _)| *id == field.id) {
+                            let rep = if is_single_ident(inner, &quote) { inner.clone() } else { format!("({inner})") };
+                            reps.push((tok.start, tok.end, rep));
+                        }
+                    }
+                    RefTarget::Dimension { field, .. } => {
+                        reps.push((tok.start, tok.end, format!("[{}]@d", field.name)));
+                    }
+                    RefTarget::DimCalc { .. } => {}
+                }
+            }
+        }
+        let table_sql = format!("({})", splice(&inlined, &reps));
+        let mut col_refs: Vec<String> = Vec::new();
+        let mut table_dim_ids: Vec<Id> = dim_ids.clone();
+        for (_, _, cols, d_ids) in unwrapped {
+            for c in cols {
+                if !col_refs.contains(&c) {
+                    col_refs.push(c);
+                }
+            }
+            for d in d_ids {
+                if !table_dim_ids.contains(&d) {
+                    table_dim_ids.push(d);
+                }
+            }
+        }
+        per_table.push((table, table_sql, col_refs, table_dim_ids));
+    }
+
+    if per_table.is_empty() {
+        return Err(Error::Resolution(last_err.unwrap_or_else(|| {
+            format!("Calculation \"{alias}\" with lod: \"row\" cannot be unwrapped to row grain.")
+        })));
+    }
+
+    let (name, uid) = unique_syn_dim_name(state, &alias);
+    let field_id = state.fresh();
+    state.fields.push(Field::dimension(field_id, uid.clone(), name, DataType::from_name(&data_type)));
+    for (table, sql, col_refs, d_ids) in per_table {
+        let eid = state.fresh();
+        let pid = state.fresh();
+        state.expressions.push(Expression::synthetic(eid, table.id, field_id, sql, col_refs, d_ids));
+        state.paths.push(Path::at_root(pid, table, field_id, FieldKind::Dimension));
+    }
+
+    let p = &mut query.projections[idx];
+    p.kind = ProjectionKind::Field;
+    p.field_uid = Some(uid);
+    p.field_kind = Some(FieldKind::Dimension);
+    p.sql = None;
+    p.calc_kind = None;
+    p.lod = None;
+    p.dimension_refs = vec![];
+    p.measure_refs = vec![];
+    p.projection_refs = vec![];
+    state.inferred_lods.push(InferredLod { calculation: alias, inferred_lod: json!("row") });
+    state.changed = true;
+    Ok(())
+}
+
+/// Expands `Dimension` and `PostAgg` peer calc aliases recursively inside a `lod`
+/// formula, normalizes any `FILTER (WHERE ...)` to `CASE WHEN`, canonicalizes
+/// every reference to `[Name]@m` / `[Name]@d`, and collects measure + dim uids.
+fn expand_lod_formula(
+    sql: &str,
+    calc: &Projection,
+    query: &Query,
+    state: &State<'_>,
+    alias: &str,
+    normalize_filters: bool,
+) -> Result<(String, Vec<String>, Vec<String>, Vec<(&'static str, String)>)> {
+    fn expand_peers(
+        sql: &str,
+        owner: &Projection,
+        query: &Query,
+        semantic: &SemanticModel,
+        outer_alias: &str,
+        visiting: &mut Vec<usize>,
+    ) -> Result<String> {
+        let tokens = tokenize(sql, "\"@exp\"");
+        let mut reps: Vec<(usize, usize, String)> = Vec::new();
+        for tok in &tokens {
+            if let TokenKind::BracketRef { name, tag } = &tok.kind {
+                if *tag == RefTag::Untyped {
+                    let want = name.trim().to_lowercase();
+                    if let Some((pi, peer)) = query
+                        .projections
+                        .iter()
+                        .enumerate()
+                        .find(|(_, q)| q.reference != owner.reference && display_alias(semantic, q).trim().to_lowercase() == want)
+                    {
+                        if peer.is_calculation() {
+                            if peer.has_lod()
+                                || peer.decorators.iter().any(|d| {
+                                    matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize)
+                                })
+                            {
+                                return Err(Error::Resolution(format!(
+                                    "Calculation \"{outer_alias}\" cannot reference decorated or LOD calculation \"{}\".",
+                                    display_alias(semantic, peer)
+                                )));
+                            }
+                            if visiting.contains(&pi) {
+                                return Err(Error::Resolution(format!(
+                                    "Calculation \"{outer_alias}\" has a circular reference through \"{}\".",
+                                    display_alias(semantic, peer)
+                                )));
+                            }
+                            let peer_sql = peer.sql.as_deref().unwrap_or_default();
+                            visiting.push(pi);
+                            let inner = expand_peers(peer_sql, peer, query, semantic, outer_alias, visiting)?;
+                            visiting.pop();
+                            reps.push((tok.start, tok.end, format!("({inner})")));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(if reps.is_empty() { sql.to_string() } else { splice(sql, &reps) })
+    }
+
+    let mut expanded = expand_peers(sql, calc, query, state.semantic, alias, &mut vec![])?;
+
+    if normalize_filters {
+        let (spans, _) = analyze_aggregates(&expanded, state.agg_refs, "\"@exp\"");
+        let mut reps = Vec::new();
+        for span in &spans {
+            if span.filter_start.is_some() {
+                let raw_call = &expanded[span.start..span.end];
+                let shifted = AggregateSpan {
+                    func: span.func.clone(),
+                    start: 0,
+                    end: raw_call.len(),
+                    args_start: span.args_start - span.start,
+                    args_end: span.args_end - span.start,
+                    filter_start: span.filter_start.map(|x| x - span.start),
+                    filter_end: span.filter_end.map(|x| x - span.start),
+                    distinct: span.distinct,
+                    measures: span.measures.clone(),
+                    dimensions: span.dimensions.clone(),
+                    aliases: span.aliases.clone(),
+                };
+                reps.push((span.start, span.end, normalize_filter_to_case(raw_call, &shifted)));
+            }
+        }
+        if !reps.is_empty() {
+            expanded = splice(&expanded, &reps);
+        }
+    }
+
+    let tokens = tokenize(&expanded, "\"@exp\"");
+    let mut reps: Vec<(usize, usize, String)> = Vec::new();
+    let mut measure_uids: Vec<String> = Vec::new();
+    let mut dim_uids: Vec<String> = Vec::new();
+    let mut target_entity_dims: Vec<(&'static str, String)> = Vec::new();
+
+    for tok in &tokens {
+        if let TokenKind::BracketRef { name, tag } = &tok.kind {
+            let raw = &expanded[tok.start..tok.end];
+            match resolve_bracket_ref(name, *tag, raw, calc, query, state.semantic, alias)? {
+                RefTarget::Measure { field, .. } => {
+                    if !measure_uids.contains(&field.uid) {
+                        measure_uids.push(field.uid.clone());
+                    }
+                    reps.push((tok.start, tok.end, format!("[{}]@m", field.name)));
+                }
+                RefTarget::Dimension { field, .. } => {
+                    if !dim_uids.contains(&field.uid) {
+                        dim_uids.push(field.uid.clone());
+                    }
+                    reps.push((tok.start, tok.end, format!("[{}]@d", field.name)));
+                }
+                RefTarget::DimCalc { .. } => {}
+            }
+        }
+    }
+    let canon = if reps.is_empty() { expanded } else { splice(&expanded, &reps) };
+    // Check if any aggregate call inside `canon` also has a Rule 4c target entity dim not yet listed.
+    if normalize_filters {
+        let (spans, _) = analyze_aggregates(&canon, state.agg_refs, "\"@exp\"");
+        for span in &spans {
+            let call_sql = &canon[span.start..span.end];
+            let shifted = AggregateSpan {
+                func: span.func.clone(),
+                start: 0,
+                end: call_sql.len(),
+                args_start: span.args_start - span.start,
+                args_end: span.args_end - span.start,
+                filter_start: None,
+                filter_end: None,
+                distinct: span.distinct,
+                measures: span.measures.clone(),
+                dimensions: span.dimensions.clone(),
+                aliases: span.aliases.clone(),
+            };
+            if let Ok(CallStructure::AutoInclude { entity_dims, .. }) =
+                classify_call_structure(call_sql, &shifted, calc, query, state.semantic, alias)
+            {
+                for d in entity_dims {
+                    if !target_entity_dims.iter().any(|(_, u)| u == &d.uid) {
+                        target_entity_dims.push(("entity", d.uid.clone()));
+                    }
+                }
+            }
+        }
+    }
+    Ok((canon, measure_uids, dim_uids, target_entity_dims))
+}
+
+fn anchor_measure_tables<'a>(state: &State<'a>, query: &Query, measure_uids: &[String], alias: &str) -> Result<Vec<&'a zsql_semantic::Table>> {
+    let first_m = measure_uids
+        .first()
+        .and_then(|u| {
+            state
+                .semantic
+                .field_by_uid(u, Some(FieldKind::Measure))
+                .or_else(|| state.fields.iter().find(|f| f.uid == *u))
+        });
+    let q_dim_ids: Vec<Id> = query
+        .projections
+        .iter()
+        .filter(|p| !p.is_calculation() && p.field_kind == Some(FieldKind::Dimension))
+        .filter_map(|p| p.field_uid.as_deref().and_then(|u| state.semantic.field_by_uid(u, Some(FieldKind::Dimension))))
+        .map(|f| f.id)
+        .collect();
+
+    let mut tables: Vec<&zsql_semantic::Table> = match first_m {
+        Some(m) => {
+            let mut ts: Vec<_> = state
+                .universes
+                .bases
+                .iter()
+                .filter(|b| b.has_measure(m.id) && q_dim_ids.iter().all(|d| b.has_dimension(*d)))
+                .map(|b| b.root)
+                .collect();
+            if ts.is_empty() {
+                ts = state.universes.bases.iter().filter(|b| b.has_measure(m.id)).map(|b| b.root).collect();
+            }
+            ts
+        }
+        None => state
+            .universes
+            .bases
+            .iter()
+            .filter(|b| q_dim_ids.iter().all(|d| b.has_dimension(*d)))
+            .map(|b| b.root)
+            .collect(),
+    };
+    if tables.is_empty() {
+        tables = state.universes.bases.iter().map(|b| b.root).collect();
+    }
+    if tables.is_empty() {
+        return Err(Error::Resolution(format!("LOD calculation \"{alias}\" has no resolvable table.")));
+    }
+    Ok(tables)
+}
+
+fn register_measure_placeholder(
+    state: &mut State<'_>,
+    query: &Query,
+    alias: &str,
+    data_type: &str,
+    measure_uids: &[String],
+) -> Result<(Id, String)> {
+    let tables = anchor_measure_tables(state, query, measure_uids, alias)?;
+    let (name, uid) = state.unique_syn_name(&format!("lod_{alias}"));
+    let field_id = state.fresh();
+    state.fields.push(Field::measure(field_id, uid.clone(), name.clone(), DataType::from_name(data_type)));
+    for table in tables {
+        let eid = state.fresh();
+        let pid = state.fresh();
+        state.expressions.push(Expression::over_dimensions(eid, table.id, field_id, "0".to_string(), vec![]));
+        state.paths.push(Path::at_root(pid, table, field_id, FieldKind::Measure));
+    }
+    state.made.push(MadeField { name, uid: uid.clone(), data_type: data_type.to_string(), signature: vec![] });
+    Ok((field_id, uid))
+}
+
+fn decompose_lod_include_calc(
+    state: &mut State<'_>,
+    query: &mut Query,
+    idx: usize,
+    mut include_dims: Vec<LodDim>,
+    query_filters: LodQueryFilters,
+) -> Result<()> {
+    let calc = query.projections[idx].clone();
+    let alias = calc.alias.clone().unwrap_or_default();
+    let raw_sql = calc.sql.clone().unwrap_or_default();
+    let data_type = calc.calculation_data_type.clone().unwrap_or_else(|| "decimal".into());
+
+    let (outer_sql, measure_uids, dim_uids, extra_entities) = expand_lod_formula(&raw_sql, &calc, query, state, &alias, true)?;
+    for (_, euid) in extra_entities {
+        if !include_dims.iter().any(|d| d.field_uid == euid) {
+            include_dims.push(LodDim { field_uid: euid, decorators: vec![] });
+        }
+    }
+
+    let (field_id, uid) = register_measure_placeholder(state, query, &alias, &data_type, &measure_uids)?;
+    let inc_names: Vec<String> = include_dims
+        .iter()
+        .map(|d| {
+            state
+                .semantic
+                .field_by_uid(&d.field_uid, Some(FieldKind::Dimension))
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| d.field_uid.clone())
+        })
+        .collect();
+    state.inferred_lods.push(InferredLod { calculation: alias.clone(), inferred_lod: json!({ "include": inc_names }) });
+
+    state.lod_specs.push(LodSpec::Include {
+        field_id,
+        calc_alias: alias,
+        include_dims,
+        measure_uids: measure_uids.clone(),
+        outer_sql,
+        outer_dim_uids: dim_uids,
+        outer_measure_uids: measure_uids,
+        query_filters,
+    });
+
+    let p = &mut query.projections[idx];
+    p.kind = ProjectionKind::Field;
+    p.field_uid = Some(uid);
+    p.field_kind = Some(FieldKind::Measure);
+    p.sql = None;
+    p.calc_kind = None;
+    p.dimension_refs = vec![];
+    p.measure_refs = vec![];
+    p.projection_refs = vec![];
+    state.changed = true;
+    Ok(())
+}
+
+fn decompose_lod_fixed_rollup_calc(
+    state: &mut State<'_>,
+    query: &mut Query,
+    idx: usize,
+    fixed_dims: Vec<LodDim>,
+    query_filters: LodQueryFilters,
+) -> Result<()> {
+    let calc = query.projections[idx].clone();
+    let alias = calc.alias.clone().unwrap_or_default();
+    let raw_sql = calc.sql.clone().unwrap_or_default();
+    let data_type = calc.calculation_data_type.clone().unwrap_or_else(|| "decimal".into());
+
+    let (outer_sql, measure_uids, dim_uids, _) = expand_lod_formula(&raw_sql, &calc, query, state, &alias, true)?;
+    let (field_id, uid) = register_measure_placeholder(state, query, &alias, &data_type, &measure_uids)?;
+
+    state.lod_specs.push(LodSpec::FixedRollup {
+        field_id,
+        calc_alias: alias,
+        fixed_dims,
+        measure_uids: measure_uids.clone(),
+        outer_sql,
+        outer_dim_uids: dim_uids,
+        outer_measure_uids: measure_uids,
+        query_filters,
+    });
+
+    let p = &mut query.projections[idx];
+    p.kind = ProjectionKind::Field;
+    p.field_uid = Some(uid);
+    p.field_kind = Some(FieldKind::Measure);
+    p.sql = None;
+    p.calc_kind = None;
+    p.dimension_refs = vec![];
+    p.measure_refs = vec![];
+    p.projection_refs = vec![];
+    state.changed = true;
+    Ok(())
+}
+
+fn decompose_postagg_coarse_lod(
+    state: &mut State<'_>,
+    query: &mut Query,
+    idx: usize,
+    kind: LodKind,
+    query_filters: LodQueryFilters,
+) -> Result<()> {
+    let calc = query.projections[idx].clone();
+    let alias = calc.alias.clone().unwrap_or_default();
+    let raw_sql = calc.sql.clone().unwrap_or_default();
+    let data_type = calc.calculation_data_type.clone().unwrap_or_else(|| "decimal".into());
+
+    let (calc_sql, measure_uids, dim_uids, _) = expand_lod_formula(&raw_sql, &calc, query, state, &alias, false)?;
+    let (field_id, uid) = register_measure_placeholder(state, query, &alias, &data_type, &measure_uids)?;
+    let proj_ref = calc.reference.clone();
+
+    match kind {
+        LodKind::Exclude(exclude_dims) => {
+            state.lod_specs.push(LodSpec::Exclude {
+                proj_ref,
+                placeholder_field_id: Some(field_id),
+                calc_alias: alias,
+                exclude_dims,
+                measure_uids,
+                dim_uids,
+                calc_sql: Some(calc_sql),
+                query_filters,
+            });
+        }
+        LodKind::Fixed(fixed_dims) => {
+            state.lod_specs.push(LodSpec::FixedCoarse {
+                proj_ref,
+                placeholder_field_id: Some(field_id),
+                calc_alias: alias,
+                fixed_dims,
+                measure_uids,
+                dim_uids,
+                calc_sql: Some(calc_sql),
+                query_filters,
+            });
+        }
+        _ => unreachable!(),
+    }
+
+    let p = &mut query.projections[idx];
+    p.kind = ProjectionKind::Field;
+    p.field_uid = Some(uid);
+    p.field_kind = Some(FieldKind::Measure);
+    p.sql = None;
+    p.calc_kind = None;
+    p.dimension_refs = vec![];
+    p.measure_refs = vec![];
+    p.projection_refs = vec![];
+    state.changed = true;
+    Ok(())
+}
+
+fn decompose_fixed_entity_calc(
+    state: &mut State<'_>,
+    query: &mut Query,
+    idx: usize,
+    fixed_dims: Vec<LodDim>,
+    query_filters: LodQueryFilters,
+) -> Result<()> {
+    let calc = query.projections[idx].clone();
+    let alias = calc.alias.clone().unwrap_or_default();
+    let raw_sql = calc.sql.clone().unwrap_or_default();
+    let data_type = calc.calculation_data_type.clone().unwrap_or_else(|| "string".into());
+
+    let (entity_sql, measure_uids, dim_uids, _) = expand_lod_formula(&raw_sql, &calc, query, state, &alias, false)?;
+
+    // Anchor the placeholder dimension `syndir:lod_...` on every base universe that
+    // reaches ALL entity key dimensions `fixed_dims`, so every consuming Aggregation/Query
+    // node in the main query resolves it cleanly and `visitors::lod` attaches `LEFT JOIN`.
+    let key_dim_ids: Vec<Id> = fixed_dims
+        .iter()
+        .filter_map(|d| state.semantic.field_by_uid(&d.field_uid, Some(FieldKind::Dimension)).map(|f| f.id))
+        .collect();
+    let tables: Vec<&zsql_semantic::Table> = state
+        .universes
+        .bases
+        .iter()
+        .filter(|b| key_dim_ids.iter().all(|did| b.has_dimension(*did)))
+        .map(|b| b.root)
+        .collect();
+    if tables.is_empty() {
+        return Err(Error::Resolution(format!(
+            "Calculation \"{alias}\" with lod: fixed references entity dimension(s) that no table reaches together."
+        )));
+    }
+
+    let (name, uid) = unique_syn_dim_name(state, &format!("lod_{alias}"));
+    let field_id = state.fresh();
+    state.fields.push(Field::dimension(field_id, uid.clone(), name, DataType::from_name(&data_type)));
+    for table in tables {
+        let eid = state.fresh();
+        let pid = state.fresh();
+        state.expressions.push(Expression::over_dimensions(eid, table.id, field_id, "''".to_string(), vec![]));
+        state.paths.push(Path::at_root(pid, table, field_id, FieldKind::Dimension));
+    }
+
+    state.lod_specs.push(LodSpec::FixedEntity {
+        field_id,
+        calc_alias: alias,
+        fixed_dims,
+        measure_uids,
+        dim_uids,
+        entity_sql,
+        query_filters,
+    });
+
+    let p = &mut query.projections[idx];
+    p.kind = ProjectionKind::Field;
+    p.field_uid = Some(uid);
+    p.field_kind = Some(FieldKind::Dimension);
+    p.sql = None;
+    p.calc_kind = None;
+    p.dimension_refs = vec![];
+    p.measure_refs = vec![];
+    p.projection_refs = vec![];
+    state.changed = true;
     Ok(())
 }
