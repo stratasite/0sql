@@ -191,6 +191,14 @@ pub struct ProjectionSpec {
     /// projection Rails' serializer emits the output type; it is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_type: Option<String>,
+    /// Projection-scoped dimension filters (same array or `{and/or}` tree
+    /// accepted at query top-level). Requires an explicit `alias`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<Value>,
+    /// When true, `filters` replace query-level filters on the same field(s)
+    /// rather than intersecting with them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub override_filters: bool,
     // Bookkeeping Rails' serializer emits and the spec never reads.
     #[serde(default, skip_serializing)]
     pub id: Option<Value>,
@@ -644,6 +652,12 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     }
 
     for (calc, _, _) in lowered_calcs {
+        if calc.is_filtered() && calc.calc_kind == Some(CalcKind::Dimension) {
+            return Err(record_invalid(format!(
+                "Projection filters on '{}' apply only to measures or measure calculations, not dimensions",
+                calc.alias.as_deref().unwrap_or("")
+            )));
+        }
         let ord = calc.ordinal;
         let at = projections.iter().position(|q| q.ordinal > ord).unwrap_or(projections.len());
         projections.insert(at, calc);
@@ -727,6 +741,31 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     }
 
     let (filters, filter_tree) = lower_filters(&cx, spec.filters.as_ref(), "")?;
+
+    // Validate `override_filters: true` against query-level OR branches.
+    if let Some(tree) = &filter_tree {
+        for p in projections.iter().filter(|p| p.override_filters) {
+            let p_alias = display_alias(&cx, p);
+            for pf in &p.filters {
+                let pf_uids: Vec<&str> = std::iter::once(pf.field_uid.as_str())
+                    .chain(pf.value_field.as_ref().map(|o| o.field_uid.as_str()))
+                    .chain(pf.value_end_field.as_ref().map(|o| o.field_uid.as_str()))
+                    .collect();
+                for uid in pf_uids {
+                    if field_in_or_branch(tree, &filters, uid) {
+                        let fname = cx
+                            .semantic
+                            .field_by_uid(uid, Some(FieldKind::Dimension))
+                            .map(|f| f.name.as_str())
+                            .unwrap_or(uid);
+                        return Err(record_invalid(format!(
+                            "override_filters on '{p_alias}' cannot override '{fname}' because '{fname}' appears inside an OR branch of the query's filters"
+                        )));
+                    }
+                }
+            }
+        }
+    }
 
     let mut segments = Vec::new();
     for (i, s) in spec.segments.iter().enumerate() {
@@ -909,12 +948,22 @@ fn lower_field_projection(cx: &Cx, p: &ProjectionSpec, reference: String, ordina
         }
     }
 
+    let alias = p.alias.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
+    let (proj_filters, proj_filter_tree) = lower_projection_filters(
+        cx,
+        p.filters.as_ref(),
+        p.override_filters,
+        alias.as_deref(),
+        &reference,
+        Some(field.kind),
+    )?;
+
     let projection = Projection {
         reference,
         kind: ProjectionKind::Field,
         field_uid: Some(field.uid.clone()),
         field_kind: Some(field.kind),
-        alias: p.alias.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string),
+        alias,
         ordinal: Some(ordinal),
         axis,
         hidden: p.hidden.unwrap_or(false),
@@ -930,6 +979,9 @@ fn lower_field_projection(cx: &Cx, p: &ProjectionSpec, reference: String, ordina
         decorators,
         parent: None,
         is_static: false,
+        filters: proj_filters,
+        filter_tree: proj_filter_tree,
+        override_filters: p.override_filters,
         source_ref: Some(source),
     };
     Ok(projection)
@@ -1027,6 +1079,15 @@ fn lower_calculation(
         decorators.push(lower_decorator(d, None, alias)?);
     }
 
+    let (proj_filters, proj_filter_tree) = lower_projection_filters(
+        cx,
+        p.filters.as_ref(),
+        p.override_filters,
+        Some(alias),
+        &reference,
+        None,
+    )?;
+
     Ok(Projection {
         reference,
         kind: ProjectionKind::Calculation,
@@ -1048,6 +1109,9 @@ fn lower_calculation(
         decorators,
         parent: None,
         is_static: false,
+        filters: proj_filters,
+        filter_tree: proj_filter_tree,
+        override_filters: p.override_filters,
         source_ref: None,
     })
 }
@@ -1331,6 +1395,74 @@ fn alias_matches(cx: &Cx, p: &Projection, other: &str) -> bool {
 }
 
 // ---- filters
+
+/// Lowers and validates projection-scoped filters (`ProjectionSpec.filters`).
+fn lower_projection_filters(
+    cx: &Cx,
+    spec: Option<&Value>,
+    override_filters: bool,
+    alias: Option<&str>,
+    proj_ref: &str,
+    field_kind: Option<FieldKind>,
+) -> Result<(Vec<Filter>, Option<Tree>)> {
+    let (filters, tree) = lower_filters(cx, spec, &format!("{proj_ref}.f"))?;
+    if filters.is_empty() && !override_filters {
+        return Ok((vec![], None));
+    }
+    let Some(alias) = alias else {
+        return Err(record_invalid(
+            "A projection with `filters` or `override_filters` must declare an explicit `alias` so later `[Field]` references stay unambiguous",
+        ));
+    };
+    if override_filters && filters.is_empty() {
+        return Err(record_invalid(format!("override_filters on '{alias}' requires at least one filter")));
+    }
+    if field_kind == Some(FieldKind::Dimension) {
+        return Err(record_invalid(format!(
+            "Projection filters on '{alias}' apply only to measures or measure calculations, not dimensions"
+        )));
+    }
+    for f in &filters {
+        let is_msr = f.field_kind == Some(FieldKind::Measure)
+            || f.value_field.as_ref().map(|o| o.field_kind == FieldKind::Measure).unwrap_or(false)
+            || f.value_end_field.as_ref().map(|o| o.field_kind == FieldKind::Measure).unwrap_or(false);
+        if is_msr {
+            let name = cx
+                .semantic
+                .field_by_uid(&f.field_uid, f.field_kind)
+                .map(|fld| fld.name.as_str())
+                .unwrap_or(&f.field_uid);
+            return Err(record_invalid(format!(
+                "Projection filters on '{alias}' support dimension filters only (got measure '{name}'). Use a segment for entity cohorts or a PostAgg CASE expression for group masking."
+            )));
+        }
+    }
+    Ok((filters, tree))
+}
+
+/// True when any filter leaf referencing `field_uid` sits inside an `or` group
+/// of `tree`.
+fn field_in_or_branch(tree: &Tree, filters: &[Filter], field_uid: &str) -> bool {
+    fn walk(node: &Tree, filters: &[Filter], field_uid: &str, under_or: bool) -> bool {
+        match node {
+            Tree::Leaf(r) => {
+                if !under_or {
+                    return false;
+                }
+                filters.iter().find(|f| f.reference == *r).is_some_and(|f| {
+                    f.field_uid == field_uid
+                        || f.value_field.as_ref().is_some_and(|o| o.field_uid == field_uid)
+                        || f.value_end_field.as_ref().is_some_and(|o| o.field_uid == field_uid)
+                })
+            }
+            Tree::Group(op, kids) => {
+                let is_or = under_or || op.eq_ignore_ascii_case("or");
+                kids.iter().any(|k| walk(k, filters, field_uid, is_or))
+            }
+        }
+    }
+    walk(tree, filters, field_uid, false)
+}
 
 fn lower_filters(cx: &Cx, spec: Option<&Value>, prefix: &str) -> Result<(Vec<Filter>, Option<Tree>)> {
     let Some(node) = spec.map(parse_filters).transpose()?.flatten() else { return Ok((vec![], None)) };
@@ -1788,6 +1920,9 @@ fn segment_projection(reference: String, f: &Field, ordinal: i64, kind: Projecti
         decorators: vec![],
         parent: None,
         is_static: false,
+        filters: vec![],
+        filter_tree: None,
+        override_filters: false,
         source_ref: Some(source),
     }
 }
@@ -1889,6 +2024,8 @@ fn projection_spec(p: &Projection) -> ProjectionSpec {
         display_type: p.display_type.clone(),
         hidden: if p.hidden { Some(true) } else { None },
         decorators: p.decorators.iter().map(decorator_spec).collect(),
+        filters: filters_spec(&p.filters, p.filter_tree.as_ref()),
+        override_filters: p.override_filters,
         ..Default::default()
     };
     if p.is_calculation() {

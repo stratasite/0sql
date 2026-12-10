@@ -203,16 +203,25 @@ fn build_out_multi_source_reference<'a>(graph: &mut Graph<'a>, id: NodeId, seman
     let full = graph.nodes[id].join_type == "full";
     let mut sources = Vec::new();
     for field in fields {
-        let source_refs: Vec<Reference<'a>> = inputs
-            .iter()
-            .filter_map(|i| {
-                graph.nodes[*i]
-                    .projections
-                    .iter()
-                    .find(|p| p.field().map(|f| f.id == field.id).unwrap_or(false))
-                    .map(|p| Reference::Node { entity: Entity::Proj(p.proj.clone()), node: *i })
-            })
-            .collect();
+        let pick_proj = |i: &NodeId, unconstrained_only: bool| -> Option<Reference<'a>> {
+            graph.nodes[*i]
+                .projections
+                .iter()
+                .find(|p| {
+                    p.field().map(|f| f.id == field.id).unwrap_or(false)
+                        && (!unconstrained_only
+                            || (!p.proj.is_filtered() && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
+                })
+                .map(|p| Reference::Node { entity: Entity::Proj(p.proj.clone()), node: *i })
+        };
+        let mut source_refs: Vec<Reference<'a>> = if field.is_measure() {
+            inputs.iter().filter_map(|i| pick_proj(i, true)).collect()
+        } else {
+            vec![]
+        };
+        if source_refs.is_empty() {
+            source_refs = inputs.iter().filter_map(|i| pick_proj(i, false)).collect();
+        }
         let Some(first) = source_refs.first().cloned() else {
             if let Some(prebound) = graph.nodes[id].field_refs.get(&RefKey::Field(field.id)).cloned() {
                 sources.push(prebound);
@@ -317,9 +326,12 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
     }
 
     // Unconstrained copies bind first, so the field-keyed fallback always
-    // belongs to an unsegmented copy when one exists.
-    let (plain, constrained): (Vec<_>, Vec<_>) =
-        projections.into_iter().partition(|p| !(p.is_measure() && !crate::visitors::segmentation::component_links(p).is_empty()));
+    // belongs to an unsegmented, unfiltered copy when one exists.
+    let (plain, constrained): (Vec<_>, Vec<_>) = projections.into_iter().partition(|p| {
+        !(p.is_measure()
+            && (!crate::visitors::segmentation::component_links(p).is_empty()
+                || p.is_filtered()))
+    });
     let projections: Vec<_> = plain.into_iter().chain(constrained).collect();
     for p in projections {
         build_out_multi_source_reference(graph, id, semantic, RefKey::Proj(p.pid))?;
@@ -375,7 +387,19 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
         let source = inputs
             .iter()
             .copied()
-            .find(|i| graph.nodes[*i].projections.iter().any(|p| p.field().map(|x| x.id == field.id).unwrap_or(false)));
+            .find(|i| {
+                graph.nodes[*i].projections.iter().any(|p| {
+                    p.field().map(|x| x.id == field.id).unwrap_or(false)
+                        && (!field.is_measure()
+                            || (!p.proj.is_filtered() && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
+                })
+            })
+            .or_else(|| {
+                inputs
+                    .iter()
+                    .copied()
+                    .find(|i| graph.nodes[*i].projections.iter().any(|p| p.field().map(|x| x.id == field.id).unwrap_or(false)))
+            });
         let Some(source) = source else {
             return Err(Error::Resolution(format!(
                 "The filter on {} cannot be applied at the final pass: no input outputs that column. Filter a projected copy of the field, or remove the filter.",

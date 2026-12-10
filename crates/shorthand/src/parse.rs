@@ -108,6 +108,8 @@ pub struct Projection {
     pub expr: Expr,
     pub alias: Option<String>,
     pub order: Option<String>,
+    pub filters: Option<FilterNode>,
+    pub override_filters: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -580,9 +582,29 @@ impl<'a> P<'a> {
             return true;
         }
         match mode {
-            Mode::Top => false,
+            Mode::Top => w.eq_ignore_ascii_case("where") && self.where_follows(),
             Mode::Args => w.eq_ignore_ascii_case("by") || (w.eq_ignore_ascii_case("order") && self.order_by_follows()),
             Mode::Tail => ["for", "left", "inner", "dedupe"].iter().any(|k| w.eq_ignore_ascii_case(k)),
+        }
+    }
+
+    /// Whether the cursor is at `where` followed by `(`, `! (`, or `override (`.
+    fn where_follows(&self) -> bool {
+        let mut q = P { s: self.s, i: self.i, depth: self.depth, last_bare: None, pred_start: 0, nest: 0 };
+        if !q.kw("where") {
+            return false;
+        }
+        if q.eat("!") {
+            q.ws();
+            return q.peek() == Some('(');
+        }
+        q.ws();
+        if q.peek() == Some('(') {
+            return true;
+        }
+        q.kw("override") && {
+            q.ws();
+            q.peek() == Some('(')
         }
     }
 
@@ -614,7 +636,7 @@ impl<'a> P<'a> {
 
     fn projection(&mut self) -> Soft<Projection> {
         let Some(expr) = self.expr(Mode::Top)? else { return Ok(None) };
-        let (mut alias, mut order) = (None, None);
+        let (mut alias, mut order, mut filters, mut override_filters) = (None, None, None, false);
         loop {
             let save = self.i;
             if !self.sp() {
@@ -636,12 +658,39 @@ impl<'a> P<'a> {
                 if order.replace(dir).is_some() {
                     return self.err(at, "the direction is given twice");
                 }
+            } else if self.where_follows() {
+                self.kw("where");
+                let mut is_override = false;
+                if self.eat("!") {
+                    is_override = true;
+                    self.ws();
+                } else {
+                    self.ws();
+                    if self.kw("override") {
+                        is_override = true;
+                        self.ws();
+                    }
+                }
+                let open_at = self.i;
+                self.i += 1; // '('
+                self.any_ws();
+                let Some(fnode) = self.filter()? else {
+                    return self.err(open_at, "where(...) needs a filter inside the parentheses");
+                };
+                self.any_ws();
+                if !self.eat(")") {
+                    return self.err(self.i, "where(...) is missing its closing ')'");
+                }
+                if filters.replace(fnode).is_some() {
+                    return self.err(at, "`where` is given twice on the same projection");
+                }
+                override_filters = is_override;
             } else {
                 self.i = save;
                 break;
             }
         }
-        Ok(Some(Projection { expr, alias, order }))
+        Ok(Some(Projection { expr, alias, order, filters, override_filters }))
     }
 
     fn expr(&mut self, mode: Mode) -> Soft<Expr> {

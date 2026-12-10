@@ -374,20 +374,51 @@ impl<'a> Planner<'a> {
             let semantic = self.semantic.layered(dec.fields, dec.expressions);
             let universes = self.universes.layered(&semantic, &dec.paths);
             let planner = Planner { semantic: &semantic, dialects: self.dialects, universes };
-            return planner.plan_resolved(dec.query, principal, explain, &dec.auto_includes, &dec.inferred_lods);
+            return planner.plan_resolved(
+                dec.query,
+                principal,
+                explain,
+                &dec.auto_includes,
+                &dec.projection_extra_wheres,
+                &dec.internal_refs,
+                &dec.inferred_lods,
+            );
         }
-        self.plan_resolved(query, principal, explain, &[], &[])
+        self.plan_resolved(query, principal, explain, &[], &[], &[], &[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_resolved(
         &self,
         query: zsql_spec::Query,
         principal: Option<&SecurityContext>,
         explain: bool,
         auto_includes: &[decompose::AutoIncludeSpec],
+        projection_extra_wheres: &[(String, decompose::ExtraWhere)],
+        internal_refs: &[String],
         inferred_lods: &[InferredLod],
     ) -> Result<Plan> {
-        let rquery = resolved::ResolvedQuery::resolve(self.semantic, query)?;
+        let mut rquery = resolved::ResolvedQuery::resolve(self.semantic, query)?;
+        for iref in internal_refs {
+            if let Some(p) = rquery.projections.iter().find(|p| p.def.reference == *iref) {
+                rquery.mark_internal(p.pid);
+            }
+        }
+        for (pref, ew) in projection_extra_wheres {
+            if let Some(p) = rquery.projections.iter_mut().find(|p| p.def.reference == *pref) {
+                let mut fields = Vec::new();
+                for uid in &ew.dimension_uids {
+                    if let Some(f) = self.semantic.field_by_uid(uid, Some(zsql_semantic::FieldKind::Dimension)) {
+                        if !fields.iter().any(|x: &&zsql_semantic::Field| x.id == f.id) {
+                            fields.push(f);
+                        }
+                    }
+                }
+                if let Some(rp) = std::rc::Rc::get_mut(p) {
+                    rp.extra_where.push(dag::ExtraWhereClause { sql: ew.sql.clone(), fields });
+                }
+            }
+        }
         resolved::check_supported(&rquery, self.semantic, principal)?;
         match run_plan(self.semantic, &self.universes, self.dialects, &rquery, principal, vec![], explain, auto_includes, inferred_lods) {
             // A segment keyed in another datasource: resolve again with every key required.

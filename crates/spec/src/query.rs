@@ -210,6 +210,12 @@ pub struct Projection {
     /// Engine-injected and read-only: rendered, never validated, and not a
     /// measure for the purpose of typing the query.
     pub is_static: bool,
+    /// Projection-scoped dimension filters (`ProjectionSpec.filters`).
+    pub filters: Vec<Filter>,
+    pub filter_tree: Option<Tree>,
+    /// When true, projection `filters` replace query-level filters on the same
+    /// field(s) instead of intersecting with them.
+    pub override_filters: bool,
     /// The field reference as the author wrote it in a spec (a uid or a
     /// name, with or without an `@d`/`@m` suffix); kept for error messages
     /// and for serializing back. Absent on definitions loaded from records.
@@ -239,6 +245,9 @@ impl Projection {
     /// A carried expansion column lives on a consumer and points at its definition.
     pub fn is_carried(&self) -> bool {
         self.is_expansion() && self.parent.is_some()
+    }
+    pub fn is_filtered(&self) -> bool {
+        !self.filters.is_empty() || self.override_filters
     }
 }
 

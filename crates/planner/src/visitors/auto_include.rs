@@ -117,15 +117,30 @@ fn apply_one<'a>(
         }
     }
 
-    // Carry query-level dimension filters into the inner sub-query.
-    let sub_filters: Vec<Rc<ResolvedFilter<'a>>> = q.filters.iter().filter(|f| f.is_dimension()).cloned().collect();
-    let sub_fids: Vec<usize> = sub_filters.iter().map(|f| f.fid).collect();
-    let sub_tree = prune_filled_tree(&q.tree, &sub_fids)
-        .unwrap_or_else(|| FilledTree::Group("and".into(), sub_fids.iter().map(|&fid| FilledTree::Leaf(fid)).collect()));
+    // Carry query-level dimension filters into the inner sub-query, intersected
+    // or overridden by any projection-scoped slice filters on the placeholder.
+    let q_dim_filters: Vec<Rc<ResolvedFilter<'a>>> = q.filters.iter().filter(|f| f.is_dimension()).cloned().collect();
+    let q_dim_fids: Vec<usize> = q_dim_filters.iter().map(|f| f.fid).collect();
+    let q_dim_tree = prune_filled_tree(&q.tree, &q_dim_fids)
+        .unwrap_or_else(|| FilledTree::Group("and".into(), q_dim_fids.iter().map(|&fid| FilledTree::Leaf(fid)).collect()));
+    let (sub_filters, sub_tree, slice_extra_where) = match crate::visitors::segmentation::component_filters(&placeholder) {
+        Some(sf) => {
+            let q_dim_w: Vec<crate::dag::Filtered<'a>> = q_dim_filters.into_iter().map(crate::dag::Filtered::new).collect();
+            let (eff_w, eff_tree, eff_ew) =
+                crate::visitors::segment_fork::build_effective_slice_filters(&q_dim_w, &q_dim_tree, &sf);
+            let fs: Vec<Rc<ResolvedFilter<'a>>> = eff_w.into_iter().map(|f| f.filter).collect();
+            let tr = eff_tree.unwrap_or_else(|| FilledTree::Group("and".into(), vec![]));
+            (fs, tr, eff_ew)
+        }
+        None => (q_dim_filters, q_dim_tree, vec![]),
+    };
 
     // Resolve extra WHERE clauses extracted from top-level pure-dim AND conjuncts.
-    let mut extra_clauses: Vec<ExtraWhereClause<'a>> = Vec::new();
-    let mut extra_req_dims: Vec<&'a Field> = Vec::new();
+    let mut extra_clauses: Vec<ExtraWhereClause<'a>> = slice_extra_where;
+    let mut extra_req_dims: Vec<&'a Field> = extra_clauses
+        .iter()
+        .flat_map(|ew| ew.fields.iter().copied())
+        .collect();
     for ew in &spec.extra_where {
         let mut fields = Vec::new();
         for uid in &ew.dimension_uids {

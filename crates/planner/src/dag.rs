@@ -316,6 +316,9 @@ pub struct Node<'a> {
     pub strategies: Vec<Strategy<'a>>,
     pub projections: Vec<Projected<'a>>,
     pub filters: Vec<Filtered<'a>>,
+    /// Node-local filter logic tree (used by filtered measure forks whose
+    /// filters combine query-level and projection-level filters).
+    pub filter_tree: Option<crate::resolved::FilledTree>,
     /// Extra SQL WHERE clauses pushed into this node (e.g. from Rule 4c predicates).
     pub extra_where: Vec<ExtraWhereClause<'a>>,
     pub inputs: Vec<NodeId>,
@@ -366,6 +369,7 @@ impl<'a> Node<'a> {
             strategies: vec![],
             projections: projections.into_iter().map(Projected::new).collect(),
             filters: filters.into_iter().map(Filtered::new).collect(),
+            filter_tree: None,
             extra_where: vec![],
             inputs: vec![],
             outputs: vec![],
@@ -570,6 +574,11 @@ impl<'a> Node<'a> {
         filters.sort();
         let mut s =
             format!("{} \nprojections: \n\t{} \nfilters: \n\t{}", self.kind.class_name(), projections.join("\n\t"), filters.join("\n\t"));
+        if let Some(ft) = &self.filter_tree {
+            if ft.custom() {
+                s.push_str(&format!("\nfilter_tree: {ft:?}"));
+            }
+        }
         if !self.extra_where.is_empty() {
             let mut ew: Vec<String> = self.extra_where.iter().map(|w| w.sql.clone()).collect();
             ew.sort();

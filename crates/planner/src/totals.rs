@@ -172,7 +172,12 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
                         reads_dropped(uids)
                     }
                     DecoratorKind::Contribute => reads_dropped(d.strs("partition_refs")),
-                    DecoratorKind::Temporalize => !has_date_filter && !keeps_date,
+                    DecoratorKind::Temporalize => {
+                        let own_date_filter = p.filters.iter().any(|f| {
+                            semantic.field_by_uid(&f.field_uid, f.field_kind).map(Field::is_date).unwrap_or(false)
+                        });
+                        !has_date_filter && !keeps_date && !own_date_filter
+                    }
                     _ => false,
                 });
                 let calc = p.is_calculation()

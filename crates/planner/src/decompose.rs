@@ -62,6 +62,7 @@ pub struct AutoIncludeSpec {
 
 /// Output of the decomposition pass: synthetic schema records layered over
 /// the semantic model, the rewritten query, any Rule 4c auto-include plans,
+/// Rule 4a slice-fork extra WHERE predicates, internal helper projection refs,
 /// and `/explain` metadata.
 pub struct Decomposed {
     pub fields: Vec<Field>,
@@ -69,6 +70,8 @@ pub struct Decomposed {
     pub paths: Vec<Path>,
     pub query: Query,
     pub auto_includes: Vec<AutoIncludeSpec>,
+    pub projection_extra_wheres: Vec<(String, ExtraWhere)>,
+    pub internal_refs: Vec<String>,
     pub inferred_lods: Vec<InferredLod>,
 }
 
@@ -116,11 +119,14 @@ pub fn decompose(
         dialects,
         agg_refs: &agg_refs,
         next_id: 0,
+        hidden_seq: 0,
         fields: vec![],
         expressions: vec![],
         paths: vec![],
         made: vec![],
         auto_includes: vec![],
+        projection_extra_wheres: vec![],
+        internal_refs: vec![],
         inferred_lods: vec![],
         changed: false,
     };
@@ -153,6 +159,8 @@ pub fn decompose(
         paths: state.paths,
         query: out_query,
         auto_includes: state.auto_includes,
+        projection_extra_wheres: state.projection_extra_wheres,
+        internal_refs: state.internal_refs,
         inferred_lods: state.inferred_lods,
     }))
 }
@@ -171,11 +179,14 @@ struct State<'a> {
     dialects: &'a Dialects,
     agg_refs: &'a [&'a str],
     next_id: Id,
+    hidden_seq: usize,
     fields: Vec<Field>,
     expressions: Vec<Expression>,
     paths: Vec<Path>,
     made: Vec<MadeField>,
     auto_includes: Vec<AutoIncludeSpec>,
+    projection_extra_wheres: Vec<(String, ExtraWhere)>,
+    internal_refs: Vec<String>,
     inferred_lods: Vec<InferredLod>,
     changed: bool,
 }
@@ -292,7 +303,7 @@ fn topo_order_calcs(query: &Query, semantic: &SemanticModel) -> Vec<usize> {
 
 #[derive(Debug, Clone)]
 enum RefTarget<'a> {
-    Measure { field: &'a Field, raw_ref: String, alias_ref: Option<String> },
+    Measure { field: &'a Field, raw_ref: String, alias_ref: Option<String>, peer_idx: Option<usize> },
     Dimension { field: &'a Field, raw_ref: String },
     DimCalc { peer_idx: usize },
 }
@@ -311,7 +322,7 @@ fn resolve_bracket_ref<'a>(
             let f = semantic
                 .field_by_name(name, FieldKind::Measure)
                 .ok_or_else(|| Error::Resolution(format!("Calculation \"{outer_alias}\" references unknown measure [{name}]@m.")))?;
-            Ok(RefTarget::Measure { field: f, raw_ref: raw_ref.to_string(), alias_ref: None })
+            Ok(RefTarget::Measure { field: f, raw_ref: raw_ref.to_string(), alias_ref: None, peer_idx: None })
         }
         RefTag::Dimension => {
             let f = semantic
@@ -359,6 +370,7 @@ fn resolve_bracket_ref<'a>(
                                 field: f,
                                 raw_ref: raw_ref.to_string(),
                                 alias_ref: Some(raw_ref.to_string()),
+                                peer_idx: Some(peer_idx),
                             });
                         } else if peer.field_kind == Some(FieldKind::Dimension) {
                             if !peer.decorators.is_empty() {
@@ -382,7 +394,7 @@ fn resolve_bracket_ref<'a>(
                 .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure)))
                 .find(|f| f.name.trim().eq_ignore_ascii_case(name.trim()))
             {
-                return Ok(RefTarget::Measure { field: f, raw_ref: raw_ref.to_string(), alias_ref: None });
+                return Ok(RefTarget::Measure { field: f, raw_ref: raw_ref.to_string(), alias_ref: None, peer_idx: None });
             }
             if let Some(f) = calc
                 .dimension_refs
@@ -397,7 +409,7 @@ fn resolve_bracket_ref<'a>(
                 return Ok(RefTarget::Dimension { field: f, raw_ref: raw_ref.to_string() });
             }
             if let Some(f) = semantic.field_by_name(name, FieldKind::Measure) {
-                return Ok(RefTarget::Measure { field: f, raw_ref: raw_ref.to_string(), alias_ref: None });
+                return Ok(RefTarget::Measure { field: f, raw_ref: raw_ref.to_string(), alias_ref: None, peer_idx: None });
             }
             Err(Error::Resolution(format!("Calculation \"{outer_alias}\" references unknown symbol [{name}].")))
         }
@@ -460,6 +472,13 @@ fn splice(sql: &str, replacements: &[(usize, usize, String)]) -> String {
 
 // --------------------------------------------------- per-calc decomposition
 
+#[derive(Debug, Clone)]
+struct PeerSlice {
+    filters: Vec<zsql_spec::Filter>,
+    filter_tree: Option<zsql_spec::Tree>,
+    override_filters: bool,
+}
+
 enum SpanOutcome {
     Inline {
         sql: String,
@@ -467,6 +486,8 @@ enum SpanOutcome {
     Synthetic {
         field_uid: String,
         field_name: String,
+        peer_slice: Option<PeerSlice>,
+        extra_where: Option<ExtraWhere>,
     },
 }
 
@@ -522,16 +543,57 @@ fn decompose_calc(state: &mut State<'_>, query: &mut Query, idx: usize) -> Resul
     let whole_calc = spans.len() == 1 && !windowed && is_whole_span(&raw_sql, &spans[0]);
 
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut whole_synthetic: Option<String> = None;
+    let mut whole_synthetic: Option<(String, Option<PeerSlice>, Option<ExtraWhere>)> = None;
 
     for (si, span) in spans.iter().enumerate() {
         let label = if whole_calc { alias.clone() } else { format!("{alias}_agg{}", si + 1) };
         let span_dt = if whole_calc { data_type.as_str() } else { "decimal" };
         let outcome = decompose_span(state, query, &calc, &alias, &raw_sql, span, &label, span_dt)?;
         match outcome {
-            SpanOutcome::Synthetic { field_uid, field_name } => {
+            SpanOutcome::Synthetic { field_uid, field_name, peer_slice, extra_where } => {
                 if whole_calc {
-                    whole_synthetic = Some(field_uid);
+                    whole_synthetic = Some((field_uid, peer_slice, extra_where));
+                } else if peer_slice.is_some() || extra_where.is_some() {
+                    state.hidden_seq += 1;
+                    let helper_alias = format!("__syn_{}_{}", alias, state.hidden_seq);
+                    let helper_ref = format!("__synref_{}", state.hidden_seq);
+                    let next_ord = query.projections.iter().filter_map(|p| p.ordinal).max().map(|m| m + 1).unwrap_or(0);
+                    let (filters, filter_tree, override_filters) = match peer_slice {
+                        Some(ps) => (ps.filters, ps.filter_tree, ps.override_filters),
+                        None => (vec![], None, false),
+                    };
+                    let helper = Projection {
+                        reference: helper_ref.clone(),
+                        kind: ProjectionKind::Field,
+                        field_uid: Some(field_uid),
+                        field_kind: Some(FieldKind::Measure),
+                        alias: Some(helper_alias.clone()),
+                        ordinal: Some(next_ord),
+                        order_by: None,
+                        decorators: vec![],
+                        axis: String::new(),
+                        is_static: false,
+                        sql: None,
+                        dimension_refs: vec![],
+                        measure_refs: vec![],
+                        projection_refs: vec![],
+                        calculation_data_type: None,
+                        calc_kind: None,
+                        filters,
+                        filter_tree,
+                        override_filters,
+                        parent: None,
+                        source_ref: None,
+                        hidden: true,
+                        format: None,
+                        display_type: None,
+                    };
+                    if let Some(ew) = extra_where {
+                        state.projection_extra_wheres.push((helper_ref.clone(), ew));
+                    }
+                    state.internal_refs.push(helper_ref);
+                    query.projections.push(helper);
+                    replacements.push((span.start, span.end, format!("[{helper_alias}]")));
                 } else {
                     replacements.push((span.start, span.end, format!("[{field_name}]@m")));
                 }
@@ -542,7 +604,17 @@ fn decompose_calc(state: &mut State<'_>, query: &mut Query, idx: usize) -> Resul
         }
     }
 
-    if let Some(uid) = whole_synthetic {
+    if let Some((uid, peer_slice, extra_where)) = whole_synthetic {
+        if let Some(ps) = peer_slice {
+            let merged = merge_spec_slice(ps, &query.projections[idx], &alias)?;
+            let p = &mut query.projections[idx];
+            p.filters = merged.filters;
+            p.filter_tree = merged.filter_tree;
+            p.override_filters = merged.override_filters;
+        }
+        if let Some(ew) = extra_where {
+            state.projection_extra_wheres.push((query.projections[idx].reference.clone(), ew));
+        }
         let p = &mut query.projections[idx];
         p.kind = ProjectionKind::Field;
         p.field_uid = Some(uid);
@@ -654,15 +726,15 @@ fn decompose_span(
 
     // Classify every bracket ref inside `inlined_call`.
     let call_tokens = tokenize(&inlined_call, "\"@exp\"");
-    let mut measures: Vec<(&Field, String, Option<String>)> = Vec::new(); // (field, raw_ref, alias_ref)
+    let mut measures: Vec<(&Field, String, Option<String>, Option<usize>)> = Vec::new(); // (field, raw_ref, alias_ref, peer_idx)
     let mut dims: Vec<(&Field, String)> = Vec::new();
     for tok in &call_tokens {
         if let TokenKind::BracketRef { name, tag } = &tok.kind {
             let raw = &inlined_call[tok.start..tok.end];
             match resolve_bracket_ref(name, *tag, raw, calc, query, state.semantic, alias)? {
-                RefTarget::Measure { field, raw_ref, alias_ref } => {
-                    if !measures.iter().any(|(f, _, _)| f.id == field.id) {
-                        measures.push((field, raw_ref, alias_ref));
+                RefTarget::Measure { field, raw_ref, alias_ref, peer_idx } => {
+                    if !measures.iter().any(|(f, _, ar, pi)| f.id == field.id && *ar == alias_ref && *pi == peer_idx) {
+                        measures.push((field, raw_ref, alias_ref, peer_idx));
                     }
                 }
                 RefTarget::Dimension { field, raw_ref } => {
@@ -683,7 +755,7 @@ fn decompose_span(
     // ---- Rule B: Identity shortcut (`sum([M])`, `avg([Avg])`, `min([Min])`, `max([Max])`) ----
     if eff_span.filter_start.is_none() && !eff_span.distinct && dims.is_empty() && measures.len() == 1 {
         if let Some(ref_text) = single_ref_arg(&inlined_call, &eff_span) {
-            let (m_field, _, alias_ref) = &measures[0];
+            let (m_field, _, alias_ref, _) = &measures[0];
             if is_identity_shortcut(state, &eff_span.func, m_field) {
                 let replacement = alias_ref.clone().unwrap_or_else(|| ref_text);
                 return Ok(SpanOutcome::Inline { sql: replacement });
@@ -696,12 +768,22 @@ fn decompose_span(
         let arg_sql = &inlined_call[eff_span.args_start..eff_span.args_end];
         if let Some(lin) = parse_linear_expr(arg_sql, calc, query, state.semantic, alias)? {
             // Verify every measure term is sum/count-distributable.
-            let all_distributable = lin.terms.iter().all(|(_, m, _)| is_sum_distributable(state, m));
-            if all_distributable && (lin.terms.len() >= 2 || (lin.terms.len() == 1 && (lin.constant != 0.0 || (lin.terms[0].0 - 1.0).abs() > f64::EPSILON))) {
+            let all_distributable = lin.terms.iter().all(|(_, m, _, _)| is_sum_distributable(state, m));
+            let any_filtered_peer = lin.terms.iter().any(|(_, _, _, pi)| {
+                pi.is_some_and(|i| !query.projections[i].filters.is_empty() || query.projections[i].override_filters)
+            });
+            if all_distributable
+                && !(any_filtered_peer && lin.constant.abs() > 1e-12)
+                && (lin.terms.len() >= 2
+                    || (lin.terms.len() == 1 && (lin.constant != 0.0 || (lin.terms[0].0 - 1.0).abs() > f64::EPSILON)))
+            {
                 return compile_linear_sum(state, alias, label, lin);
             }
         }
     }
+
+    // Extract consistent filtered peer slice (e.g. `avg([US Revenue])`), refusing mixed slices in one call.
+    let peer_slice = extract_peer_slice(&measures, query, alias, &eff_span.func)?;
 
     // ---- Rule D: Pure Structure Default Grain (Rules 4a–4d) ----
     let normalized_sql = normalize_filter_to_case(&inlined_call, &eff_span);
@@ -710,7 +792,21 @@ fn decompose_span(
     match structure {
         CallStructure::RowGrain { conditional_sum } => {
             state.inferred_lods.push(InferredLod { calculation: alias.to_string(), inferred_lod: json!("row") });
-            pushdown_row_grain(state, calc, query, alias, &normalized_sql, &eff_span, &measures, &dims, conditional_sum, label, data_type)
+            pushdown_row_grain(
+                state,
+                calc,
+                query,
+                alias,
+                &inlined_call,
+                &normalized_sql,
+                &eff_span,
+                &measures,
+                &dims,
+                conditional_sum,
+                peer_slice,
+                label,
+                data_type,
+            )
         }
         CallStructure::AutoInclude { entity_dims, extra_where, outer_sql } => {
             let dim_names: Vec<String> = entity_dims.iter().map(|f| f.name.clone()).collect();
@@ -718,7 +814,18 @@ fn decompose_span(
                 calculation: alias.to_string(),
                 inferred_lod: json!({ "include": dim_names }),
             });
-            register_auto_include(state, query, alias, label, data_type, &entity_dims, &measures, extra_where, outer_sql)
+            register_auto_include(
+                state,
+                query,
+                alias,
+                label,
+                data_type,
+                &entity_dims,
+                &measures,
+                extra_where,
+                peer_slice,
+                outer_sql,
+            )
         }
         CallStructure::RefuseMixedPredicates { cond_dims } => Err(Error::Resolution(format!(
             "Calculation \"{alias}\" mixes condition-only dimension(s) ({}) with a measure predicate across OR or multiple WHEN branches inside `{}(...)`. Specify an explicit `lod` (`\"row\"` or `{{\"include\": [...]}}`) or separate filtered calculations.",
@@ -769,7 +876,7 @@ fn lift_dim_or_zero_field(
 
     let per_table = tables.into_iter().map(|t| (t, expr_sql.clone(), vec![], dim_ids.clone())).collect();
     let (_, uid, name) = state.register_synthetic(label, data_type, per_table);
-    Ok(SpanOutcome::Synthetic { field_uid: uid, field_name: name })
+    Ok(SpanOutcome::Synthetic { field_uid: uid, field_name: name, peer_slice: None, extra_where: None })
 }
 
 fn pick_zero_field_hosts<'a>(
@@ -973,8 +1080,8 @@ fn is_sum_distributable(state: &State<'_>, field: &Field) -> bool {
 // ------------------------------------------------ Rule C: linear sum
 
 struct LinearExpr<'a> {
-    /// `(coefficient, field, original_ref_text)`
-    terms: Vec<(f64, &'a Field, String)>,
+    /// `(coefficient, field, original_ref_text, peer_idx)`
+    terms: Vec<(f64, &'a Field, String, Option<usize>)>,
     constant: f64,
 }
 
@@ -1012,8 +1119,8 @@ fn parse_linear_expr<'a>(
                 };
                 self.pos += 1;
                 let Some(rhs) = self.parse_term()? else { return Ok(None) };
-                for (c, f, r) in rhs.terms {
-                    acc.terms.push((sign * c, f, r));
+                for (c, f, r, pi) in rhs.terms {
+                    acc.terms.push((sign * c, f, r, pi));
                 }
                 acc.constant += sign * rhs.constant;
             }
@@ -1033,12 +1140,12 @@ fn parse_linear_expr<'a>(
                     if acc.terms.is_empty() {
                         let k = acc.constant;
                         acc = LinearExpr {
-                            terms: rhs.terms.into_iter().map(|(c, f, r)| (k * c, f, r)).collect(),
+                            terms: rhs.terms.into_iter().map(|(c, f, r, pi)| (k * c, f, r, pi)).collect(),
                             constant: k * rhs.constant,
                         };
                     } else if rhs.terms.is_empty() {
                         let k = rhs.constant;
-                        for (c, _, _) in &mut acc.terms {
+                        for (c, _, _, _) in &mut acc.terms {
                             *c *= k;
                         }
                         acc.constant *= k;
@@ -1051,7 +1158,7 @@ fn parse_linear_expr<'a>(
                         return Ok(None);
                     }
                     let k = rhs.constant;
-                    for (c, _, _) in &mut acc.terms {
+                    for (c, _, _, _) in &mut acc.terms {
                         *c /= k;
                     }
                     acc.constant /= k;
@@ -1068,7 +1175,7 @@ fn parse_linear_expr<'a>(
                 if op == "-" {
                     self.pos += 1;
                     let Some(mut inner) = self.parse_unary()? else { return Ok(None) };
-                    for (c, _, _) in &mut inner.terms {
+                    for (c, _, _, _) in &mut inner.terms {
                         *c = -*c;
                     }
                     inner.constant = -inner.constant;
@@ -1098,9 +1205,9 @@ fn parse_linear_expr<'a>(
                     self.pos += 1;
                     let raw = &self.sql[tok.start..tok.end];
                     match resolve_bracket_ref(name, *tag, raw, self.calc, self.query, self.semantic, self.alias)? {
-                        RefTarget::Measure { field, raw_ref, alias_ref } => {
+                        RefTarget::Measure { field, raw_ref, alias_ref, peer_idx } => {
                             let use_ref = alias_ref.unwrap_or(raw_ref);
-                            Ok(Some(LinearExpr { terms: vec![(1.0, field, use_ref)], constant: 0.0 }))
+                            Ok(Some(LinearExpr { terms: vec![(1.0, field, use_ref, peer_idx)], constant: 0.0 }))
                         }
                         _ => Ok(None),
                     }
@@ -1127,10 +1234,11 @@ fn format_coeff(c: f64) -> String {
 }
 
 fn compile_linear_sum(state: &mut State<'_>, alias: &str, label: &str, lin: LinearExpr<'_>) -> Result<SpanOutcome> {
-    // Combine duplicate references to the same measure (e.g. `[A] + [A]` -> `2 * [A]`).
+    // Combine duplicate references to the exact same measure & ref text
+    // (keep `[US Revenue]` and `[EU Revenue]` separate even when they share a field!).
     let mut terms: Vec<(f64, &Field, String)> = Vec::new();
-    for (c, f, r) in lin.terms {
-        if let Some((ec, _, _)) = terms.iter_mut().find(|(_, ef, _)| ef.id == f.id) {
+    for (c, f, r, _) in lin.terms {
+        if let Some((ec, _, _)) = terms.iter_mut().find(|(_, ef, er)| ef.id == f.id && er.eq_ignore_ascii_case(&r)) {
             *ec += c;
         } else {
             terms.push((c, f, r));
@@ -1660,17 +1768,40 @@ fn pushdown_row_grain(
     calc: &Projection,
     query: &Query,
     alias: &str,
+    inlined_call: &str,
     normalized_sql: &str,
     span: &AggregateSpan,
-    measures: &[(&Field, String, Option<String>)],
+    measures: &[(&Field, String, Option<String>, Option<usize>)],
     dims: &[(&Field, String)],
     conditional_sum: bool,
+    peer_slice: Option<PeerSlice>,
     label: &str,
     data_type: &str,
 ) -> Result<SpanOutcome> {
+    // Helper: Rule 4a filtered-slice lowering fallback for `sum(case when <dim_cond> then [M] end)`
+    // (or `sum([M]) filter (where <dim_cond>)`) when `M` is non-unwrappable
+    // (`count(distinct ...)`, compound ratio, or rule-bearing measure).
+    let maybe_slice_fork = || -> Result<Option<SpanOutcome>> {
+        if conditional_sum && measures.len() == 1 {
+            let m = measures[0].0;
+            if let Some(ew) = try_rule4a_slice_fork(inlined_call, span, m, calc, query, state.semantic, alias)? {
+                return Ok(Some(SpanOutcome::Synthetic {
+                    field_uid: m.uid.clone(),
+                    field_name: m.name.clone(),
+                    peer_slice: peer_slice.clone(),
+                    extra_where: Some(ew),
+                }));
+            }
+        }
+        Ok(None)
+    };
+
     // Verify no measure carries semantic rules (exclusions, inclusions, snapshot).
-    for (m, _, _) in measures {
+    for (m, _, _, _) in measures {
         if m.exclusion_type.is_some() || !m.exclusions.is_empty() || m.inclusions.is_some() || m.snapshot.is_some() {
+            if let Some(forked) = maybe_slice_fork()? {
+                return Ok(forked);
+            }
             return Err(Error::Resolution(format!(
                 "Calculation \"{alias}\" cannot push `{}(...)` to row grain over measure \"{}\", which carries semantic aggregation rules (exclusion/inclusion/snapshot). Use an explicit `lod` instead.",
                 span.func, m.name
@@ -1685,14 +1816,14 @@ fn pushdown_row_grain(
         .bases
         .iter()
         .filter(|b| {
-            measures.iter().all(|(m, _, _)| state.semantic.expression_for(b.root.id, m.id).is_some())
+            measures.iter().all(|(m, _, _, _)| state.semantic.expression_for(b.root.id, m.id).is_some())
                 && dim_ids.iter().all(|did| b.has_dimension(*did))
         })
         .map(|b| b.root)
         .collect();
 
     if candidate_tables.is_empty() {
-        let m_names: Vec<&str> = measures.iter().map(|(m, _, _)| m.name.as_str()).collect();
+        let m_names: Vec<&str> = measures.iter().map(|(m, _, _, _)| m.name.as_str()).collect();
         if measures.len() > 1 {
             return Err(Error::Resolution(format!(
                 "Calculation \"{alias}\" combines measures from different tables ({}) inside `{}(...)`. Compute them in separate aggregate calls or specify an explicit `lod` (e.g. `lod: {{\"include\": [...]}}`).",
@@ -1716,7 +1847,7 @@ fn pushdown_row_grain(
         let quote = state.quote_for_table(table);
         let mut unwrapped_map: Vec<(Id, String, Vec<String>, Vec<Id>)> = Vec::new();
         let mut ok = true;
-        for (m, _, _) in measures {
+        for (m, _, _, _) in measures {
             let Some(exp) = state.semantic.expression_for(table.id, m.id) else {
                 ok = false;
                 break;
@@ -1797,13 +1928,16 @@ fn pushdown_row_grain(
     }
 
     if per_table.is_empty() {
+        if let Some(forked) = maybe_slice_fork()? {
+            return Ok(forked);
+        }
         return Err(Error::Resolution(last_err.unwrap_or_else(|| {
             format!("Calculation \"{alias}\" cannot push `{}(...)` to row grain.", span.func)
         })));
     }
 
     let (_, uid, name) = state.register_synthetic(label, data_type, per_table);
-    Ok(SpanOutcome::Synthetic { field_uid: uid, field_name: name })
+    Ok(SpanOutcome::Synthetic { field_uid: uid, field_name: name, peer_slice, extra_where: None })
 }
 
 fn unwrap_for_outer(outer_func: &str, sa: &SimpleAggregate, conditional_sum: bool) -> std::result::Result<String, &'static str> {
@@ -1852,8 +1986,9 @@ fn register_auto_include(
     label: &str,
     data_type: &str,
     entity_dims: &[&Field],
-    measures: &[(&Field, String, Option<String>)],
+    measures: &[(&Field, String, Option<String>, Option<usize>)],
     extra_where: Vec<ExtraWhere>,
+    peer_slice: Option<PeerSlice>,
     outer_sql: String,
 ) -> Result<SpanOutcome> {
     // Placeholder synthetic measure anchored on the first measure's host tables
@@ -1897,7 +2032,7 @@ fn register_auto_include(
     state.made.push(MadeField { name: name.clone(), uid: uid.clone(), data_type: data_type.to_string(), signature: vec![] });
 
     let outer_dim_uids: Vec<String> = entity_dims.iter().map(|d| d.uid.clone()).collect();
-    let measure_uids: Vec<String> = measures.iter().map(|(m, _, _)| m.uid.clone()).collect();
+    let measure_uids: Vec<String> = measures.iter().map(|(m, _, _, _)| m.uid.clone()).collect();
 
     state.auto_includes.push(AutoIncludeSpec {
         field_id,
@@ -1912,7 +2047,207 @@ fn register_auto_include(
         outer_measure_uids: measure_uids,
     });
     state.changed = true;
-    Ok(SpanOutcome::Synthetic { field_uid: uid, field_name: name })
+    Ok(SpanOutcome::Synthetic { field_uid: uid, field_name: name, peer_slice, extra_where: None })
+}
+
+// ------------------------------------------------ filtered-alias & Rule 4a slice helpers
+
+fn spec_slice_key(p: &Projection) -> String {
+    if p.filters.is_empty() && !p.override_filters {
+        return String::new();
+    }
+    let mut parts: Vec<String> = p
+        .filters
+        .iter()
+        .map(|f| {
+            format!(
+                "{}:{}:{:?}:{:?}:{:?}",
+                f.field_uid,
+                f.predicate.name(),
+                f.filter_value,
+                f.filter_value_end,
+                f.top_n_measure
+            )
+        })
+        .collect();
+    parts.sort();
+    format!("ov={}|{}", p.override_filters, parts.join(";"))
+}
+
+fn extract_peer_slice(
+    measures: &[(&Field, String, Option<String>, Option<usize>)],
+    query: &Query,
+    alias: &str,
+    func: &str,
+) -> Result<Option<PeerSlice>> {
+    let mut chosen_key: Option<String> = None;
+    let mut chosen_slice: Option<PeerSlice> = None;
+    for (_, _, _, peer_idx) in measures {
+        let (key, slice) = match peer_idx {
+            Some(pi) => {
+                let peer = &query.projections[*pi];
+                let k = spec_slice_key(peer);
+                if k.is_empty() {
+                    (String::new(), None)
+                } else {
+                    (
+                        k,
+                        Some(PeerSlice {
+                            filters: peer.filters.clone(),
+                            filter_tree: peer.filter_tree.clone(),
+                            override_filters: peer.override_filters,
+                        }),
+                    )
+                }
+            }
+            None => (String::new(), None),
+        };
+        match &chosen_key {
+            None => {
+                chosen_key = Some(key);
+                chosen_slice = slice;
+            }
+            Some(prev) if *prev == key => {}
+            Some(_) => {
+                return Err(Error::Resolution(format!(
+                    "Calculation \"{alias}\" mixes differently filtered measure aliases inside one `{func}(...)` call. Compute each filtered slice in its own aggregate call."
+                )));
+            }
+        }
+    }
+    Ok(chosen_slice)
+}
+
+/// Merges a peer projection's filters with the outer calculation's own filters
+/// (intersecting by default, or overriding same-field peer filters when
+/// `outer.override_filters == true`).
+fn merge_spec_slice(peer: PeerSlice, outer: &Projection, alias: &str) -> Result<PeerSlice> {
+    if outer.filters.is_empty() && !outer.override_filters {
+        return Ok(peer);
+    }
+    let outer_uids: Vec<&str> = outer.filters.iter().map(|f| f.field_uid.as_str()).collect();
+    let kept_peer: Vec<zsql_spec::Filter> = if outer.override_filters {
+        if let Some(pt) = &peer.filter_tree {
+            for uid in &outer_uids {
+                if spec_field_in_or(pt, &peer.filters, uid) {
+                    return Err(Error::Resolution(format!(
+                        "override_filters on \"{alias}\" cannot override a field inside an OR branch of the referenced filtered projection."
+                    )));
+                }
+            }
+        }
+        peer.filters.iter().filter(|f| !outer_uids.contains(&f.field_uid.as_str())).cloned().collect()
+    } else {
+        peer.filters.clone()
+    };
+    let kept_refs: Vec<String> = kept_peer.iter().map(|f| f.reference.clone()).collect();
+    let peer_tree = peer
+        .filter_tree
+        .as_ref()
+        .and_then(|t| prune_spec_tree(t, &kept_refs))
+        .or_else(|| {
+            (!kept_refs.is_empty())
+                .then(|| zsql_spec::Tree::Group("and".into(), kept_refs.iter().cloned().map(zsql_spec::Tree::Leaf).collect()))
+        });
+    let outer_tree = outer.filter_tree.clone().or_else(|| {
+        (!outer.filters.is_empty())
+            .then(|| zsql_spec::Tree::Group("and".into(), outer.filters.iter().map(|f| zsql_spec::Tree::Leaf(f.reference.clone())).collect()))
+    });
+    let mut filters = kept_peer;
+    filters.extend(outer.filters.iter().cloned());
+    let filter_tree = match (peer_tree, outer_tree) {
+        (None, None) => None,
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (Some(a), Some(b)) => Some(zsql_spec::Tree::Group("and".into(), vec![a, b])),
+    };
+    Ok(PeerSlice { filters, filter_tree, override_filters: peer.override_filters || outer.override_filters })
+}
+
+fn spec_field_in_or(tree: &zsql_spec::Tree, filters: &[zsql_spec::Filter], field_uid: &str) -> bool {
+    fn walk(t: &zsql_spec::Tree, filters: &[zsql_spec::Filter], uid: &str, under_or: bool) -> bool {
+        match t {
+            zsql_spec::Tree::Leaf(r) => under_or && filters.iter().find(|f| f.reference == *r).is_some_and(|f| f.field_uid == uid),
+            zsql_spec::Tree::Group(op, kids) => {
+                let is_or = under_or || op.eq_ignore_ascii_case("or");
+                kids.iter().any(|k| walk(k, filters, uid, is_or))
+            }
+        }
+    }
+    walk(tree, filters, field_uid, false)
+}
+
+fn prune_spec_tree(tree: &zsql_spec::Tree, keep: &[String]) -> Option<zsql_spec::Tree> {
+    match tree {
+        zsql_spec::Tree::Leaf(r) => keep.contains(r).then(|| zsql_spec::Tree::Leaf(r.clone())),
+        zsql_spec::Tree::Group(op, kids) => {
+            let kept: Vec<zsql_spec::Tree> = kids.iter().filter_map(|k| prune_spec_tree(k, keep)).collect();
+            if kept.is_empty() { None } else { Some(zsql_spec::Tree::Group(op.clone(), kept)) }
+        }
+    }
+}
+
+/// Rule 4a filtered-slice lowering: when `sum(case when <dim_cond> then [M] end)`
+/// (or `sum([M]) filter (where <dim_cond>)`) wraps a single non-unwrappable
+/// measure `[M]` (e.g. `count(distinct ...)`, compound ratio, or rule-bearing
+/// measure) under a single pure-dimension condition with no non-NULL `ELSE`,
+/// extracts the condition as a canonical `ExtraWhere` for §4 slice-forking.
+fn try_rule4a_slice_fork(
+    inlined_call: &str,
+    span: &AggregateSpan,
+    measure: &Field,
+    calc: &Projection,
+    query: &Query,
+    semantic: &SemanticModel,
+    alias: &str,
+) -> Result<Option<ExtraWhere>> {
+    let Some(sb) = extract_single_branch_condition(inlined_call, span) else {
+        return Ok(None);
+    };
+    // Verify `then_sql` is solely the single measure bracket ref (optional outer parens).
+    let then_toks = tokenize(&sb.then_sql, "\"@exp\"");
+    let mut lo = 0;
+    let mut hi = then_toks.len();
+    while hi > lo + 2
+        && matches!(then_toks[lo].kind, TokenKind::LParen)
+        && matching_rparen_tok(&then_toks, lo) == Some(hi - 1)
+    {
+        lo += 1;
+        hi -= 1;
+    }
+    if hi != lo + 1 {
+        return Ok(None);
+    }
+    let TokenKind::BracketRef { name, tag } = &then_toks[lo].kind else {
+        return Ok(None);
+    };
+    let raw = &sb.then_sql[then_toks[lo].start..then_toks[lo].end];
+    match resolve_bracket_ref(name, *tag, raw, calc, query, semantic, alias)? {
+        RefTarget::Measure { field, .. } if field.id == measure.id => {}
+        _ => return Ok(None),
+    }
+
+    // Collect pure-dimension refs from `cond_sql` and confirm no measures appear.
+    let cond_toks = tokenize(&sb.cond_sql, "\"@exp\"");
+    let mut dim_uids: Vec<String> = Vec::new();
+    for tok in &cond_toks {
+        if let TokenKind::BracketRef { name, tag } = &tok.kind {
+            let r = &sb.cond_sql[tok.start..tok.end];
+            match resolve_bracket_ref(name, *tag, r, calc, query, semantic, alias)? {
+                RefTarget::Measure { .. } => return Ok(None),
+                RefTarget::Dimension { field, .. } => {
+                    if !dim_uids.contains(&field.uid) {
+                        dim_uids.push(field.uid.clone());
+                    }
+                }
+                RefTarget::DimCalc { .. } => {}
+            }
+        }
+    }
+    if dim_uids.is_empty() {
+        return Ok(None);
+    }
+    let canon_sql = canonicalize_all_refs(&sb.cond_sql, calc, query, semantic, alias)?;
+    Ok(Some(ExtraWhere { sql: canon_sql, dimension_uids: dim_uids }))
 }
 
 // ------------------------------------------------ PostAgg projected-dim guard

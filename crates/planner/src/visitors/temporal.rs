@@ -26,7 +26,10 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
     if measures.is_empty() {
         return Ok(());
     }
-    let has_dates = q.filters.iter().any(|f| f.is_date()) || q.projections.iter().any(|p| p.field.map(|f| f.is_date()).unwrap_or(false));
+    let has_dates = q.filters.iter().any(|f| f.is_date())
+        || q.projections
+            .iter()
+            .any(|p| p.field.map(|f| f.is_date()).unwrap_or(false) || p.filters.iter().any(|f| f.is_date()));
     if !has_dates {
         return Ok(());
     }
@@ -72,9 +75,10 @@ fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &Res
     let agg = agg.ok_or_else(|| Error::Resolution(format!("No aggregation node holds {}", mp.identity())))?;
     let calc = transformed_calculation(graph, semantic, q, field, &t, Some(agg), Some(mp))?;
     let sql = if t.bool("percent_change", false) {
+        let current_ref = if mp.proj.is_filtered() { format!("[{}]", mp.alias) } else { format!("[{}]@m", field.name) };
         format!(
-            "( ([{}]@m) - ([{}]) ) /\n\t\t({})",
-            field.name,
+            "( ({}) - ([{}]) ) /\n\t\t({})",
+            current_ref,
             calc.alias(),
             graph.dialect.null_if_zero(&format!("[{}]*1.00", calc.alias()))?
         )
@@ -148,7 +152,12 @@ fn update_transformed_projection_refs<'a>(
     let Some(pj) = graph.nodes[merge].projections.iter().find(|p| p.proj.match_alias(alias)).cloned() else { return Ok(sql.to_string()) };
     let mut out = sql.to_string();
     if !pj.is_calculation() && pj.is_measure() && pj.proj.pid != parent.pid {
-        let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, None, None)?;
+        let pj_agg = if pj.proj.is_filtered() {
+            graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_proj(pj.proj.pid)).map(|n| n.id)
+        } else {
+            None
+        };
+        let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, pj_agg, None)?;
         out = entity_gsub(&out, &pj.proj.alias(), &format!("[{}]", tf.alias()));
     } else if pj.is_calculation() && pj.proj.pid != parent.pid {
         // A referenced calculation is inlined with its own measures moved to
@@ -177,7 +186,12 @@ fn transformed_formula<'a>(
     for r in calc.def.projection_refs.clone() {
         let Some(pj) = graph.nodes[merge].projections.iter().find(|p| p.proj.match_alias(&r)).cloned() else { continue };
         if !pj.is_calculation() && pj.is_measure() {
-            let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, None, None)?;
+            let pj_agg = if pj.proj.is_filtered() {
+                graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_proj(pj.proj.pid)).map(|n| n.id)
+            } else {
+                None
+            };
+            let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, pj_agg, None)?;
             out = entity_gsub(&out, &pj.proj.alias(), &format!("[{}]", tf.alias()));
         } else if pj.is_calculation() {
             if seen.contains(&pj.proj.pid) {
@@ -236,12 +250,24 @@ fn transformed_calculation<'a>(
         Some(a) => a,
         None => graph
             .live()
-            .find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_field(measure.id))
+            .find(|n| {
+                n.purpose.is_none()
+                    && n.kind == NodeKind::Aggregation
+                    && n.has_field(measure.id)
+                    && crate::visitors::segmentation::node_slice_signature(n).is_empty()
+            })
+            .or_else(|| graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_field(measure.id)))
             .map(|n| n.id)
             .ok_or_else(|| Error::Resolution(format!("No aggregation node holds {}", measure.name)))?,
     };
+    let slice_sig = crate::visitors::segmentation::node_slice_signature(&graph.nodes[agg]);
     let transformed = find_or_create_transformed_node(graph, semantic, q, measure, t, agg)?;
-    let alias = digest(&measure.name, t);
+    let digest_key = if slice_sig.filter_key.is_empty() {
+        measure.name.clone()
+    } else {
+        format!("{}|{}", measure.name, slice_sig.filter_key)
+    };
+    let alias = digest(&digest_key, t);
     let calc = match graph.nodes[transformed].projections.iter().find(|p| p.is_calculation() && p.proj.match_alias(&alias)) {
         Some(p) => p.proj.clone(),
         None => {
@@ -308,7 +334,7 @@ fn find_or_create_transformed_node<'a>(
 ) -> Result<NodeId> {
     let transform = t.str("transform").unwrap_or("").to_string();
     let agg_dims: HashSet<String> = graph.nodes[agg].projections.iter().filter(|p| p.is_dimension()).map(grain_key).collect();
-    let signature = crate::visitors::segmentation::node_signature(&graph.nodes[agg]);
+    let slice_sig = crate::visitors::segmentation::node_slice_signature(&graph.nodes[agg]);
     let found = graph
         .live()
         .find(|n| {
@@ -317,7 +343,7 @@ fn find_or_create_transformed_node<'a>(
                 && n.kind == NodeKind::Aggregation
                 && n.universe.as_ref().map(|u| u.has_measure(measure.id)).unwrap_or(false)
                 && n.projections.iter().filter(|p| p.is_dimension()).map(grain_key).collect::<HashSet<_>>() == agg_dims
-                && crate::visitors::segmentation::node_signature(n) == signature
+                && crate::visitors::segmentation::node_slice_signature(n) == slice_sig
                 && n.transform.as_deref() == Some(transform.as_str())
         })
         .map(|n| n.id);
@@ -329,10 +355,14 @@ fn find_or_create_transformed_node<'a>(
     let mut filters: Vec<Filtered<'a>> = graph.nodes[agg].filters.iter().filter(|f| !f.is_date()).cloned().collect();
     // Date filters will be shifted, so they get uncoupled copies.
     filters.extend(graph.nodes[agg].filters.iter().filter(|f| f.is_date()).map(|f| Filtered::new(f.filter.clone())));
+    let agg_filter_tree = graph.nodes[agg].filter_tree.clone();
+    let agg_extra_where = graph.nodes[agg].extra_where.clone();
     let base = graph.nodes[agg].universe.clone().expect("agg universe");
     let root = graph.root();
     let id = create_agg_node(graph, semantic, q, base, projections, vec![])?;
     graph.nodes[id].filters = filters;
+    graph.nodes[id].filter_tree = agg_filter_tree;
+    graph.nodes[id].extra_where = agg_extra_where;
     // Subtrees were set without the filters; rebuild with them.
     crate::resolver::set_subtrees(graph, id, semantic, q)?;
     graph.add_edge(id, root);
@@ -372,9 +402,13 @@ fn shifted_snapshot<'a>(
     let projections: Vec<Rc<ResolvedProjection<'a>>> = graph.nodes[snap].projections.iter().map(|p| p.proj.clone()).collect();
     let mut filters: Vec<Filtered<'a>> = graph.nodes[snap].filters.iter().filter(|f| !f.is_date()).cloned().collect();
     filters.extend(graph.nodes[snap].filters.iter().filter(|f| f.is_date()).map(|f| Filtered::new(f.filter.clone())));
+    let snap_filter_tree = graph.nodes[snap].filter_tree.clone();
+    let snap_extra_where = graph.nodes[snap].extra_where.clone();
     let base = graph.nodes[snap].universe.clone().expect("snapshot universe");
     let id = create_agg_node(graph, semantic, q, base, projections, vec![])?;
     graph.nodes[id].filters = filters;
+    graph.nodes[id].filter_tree = snap_filter_tree;
+    graph.nodes[id].extra_where = snap_extra_where;
     crate::resolver::set_subtrees(graph, id, semantic, q)?;
     graph.nodes[id].purpose = Some("snapshot");
     transform_date_filters(graph, id, t, q)?;

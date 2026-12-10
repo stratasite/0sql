@@ -768,7 +768,7 @@ fn ref_to_sql_on_node<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>) 
 fn entity_alias(entity: &Entity) -> String {
     match entity {
         Entity::Proj(p) => {
-            if p.alias().starts_with(crate::visitors::alias::SKIP_ALIAS_PREFIX) {
+            if p.alias().starts_with("__") || p.is_filtered() {
                 p.alias()
             } else {
                 p.field.map(|f| f.name.clone()).unwrap_or_else(|| p.alias())
@@ -933,8 +933,13 @@ fn filter_indices(tree: &PTree, out: &mut Vec<usize>) {
 fn translate_node_filters_to_sql<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, node: &Node<'a>) -> Result<()> {
     let where_filters = node.where_filters();
     let having_filters = node.having_filters();
-    // An imported segment node prunes against its own tree.
-    let tree = node.owner.as_ref().map(|o| &o.tree).unwrap_or(&cx.q.tree);
+    // A filtered-slice node carries its own combined filter tree; an imported
+    // segment node prunes against its own tree; otherwise use the query's tree.
+    let tree = node
+        .filter_tree
+        .as_ref()
+        .or_else(|| node.owner.as_ref().map(|o| &o.tree))
+        .unwrap_or(&cx.q.tree);
     let mut subtree = prune(tree, &where_filters);
     let measure_tree = if node.group_by() { Some(prune(tree, &having_filters)) } else { None };
 

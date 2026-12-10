@@ -37,6 +37,12 @@ pub struct ResolvedProjection<'a> {
     pub persisted: bool,
     /// Measure-level segment links on this projection: (segment sid, mode).
     pub links: Vec<(usize, LinkMode)>,
+    /// Projection-scoped dimension filters (`ProjectionSpec.filters`).
+    pub filters: Vec<Rc<ResolvedFilter<'a>>>,
+    pub filter_tree: Option<FilledTree>,
+    /// Extra raw SQL WHERE clauses attached to this projection's slice (e.g.
+    /// Rule 4a filtered-slice lowering of non-unwrappable measures).
+    pub extra_where: Vec<crate::dag::ExtraWhereClause<'a>>,
     /// For a carried expansion column: the definition projection's pid and its segment.
     pub carried_from: Option<(usize, usize)>,
 }
@@ -64,6 +70,9 @@ impl<'a> ResolvedProjection<'a> {
             decorators: vec![],
             parent: None,
             is_static: false,
+            filters: vec![],
+            filter_tree: None,
+            override_filters: false,
             source_ref: None,
         };
         ResolvedProjection {
@@ -75,6 +84,9 @@ impl<'a> ResolvedProjection<'a> {
             source: RefCell::new(None),
             persisted: false,
             links: vec![],
+            filters: vec![],
+            filter_tree: None,
+            extra_where: vec![],
             carried_from: None,
         }
     }
@@ -124,6 +136,9 @@ impl<'a> ResolvedProjection<'a> {
             decorators: vec![],
             parent: None,
             is_static,
+            filters: vec![],
+            filter_tree: None,
+            override_filters: false,
             source_ref: None,
         };
         def.projection_refs = vec![];
@@ -138,6 +153,9 @@ impl<'a> ResolvedProjection<'a> {
             source: RefCell::new(None),
             persisted: false,
             links: vec![],
+            filters: vec![],
+            filter_tree: None,
+            extra_where: vec![],
             carried_from: None,
         }
     }
@@ -162,8 +180,15 @@ impl<'a> ResolvedProjection<'a> {
             source: RefCell::new(self.source()),
             persisted: self.persisted,
             links: self.links.clone(),
+            filters: self.filters.clone(),
+            filter_tree: self.filter_tree.clone(),
+            extra_where: self.extra_where.clone(),
             carried_from: self.carried_from,
         }
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        !self.filters.is_empty() || self.def.override_filters || !self.extra_where.is_empty()
     }
 
     /// Rails `Calculation#has_aggregate_functions?` over the raw formula.
@@ -218,10 +243,15 @@ impl<'a> ResolvedProjection<'a> {
 
     /// Rails `Projection#to_s` / `Calculation#to_s`; part of node identity.
     pub fn identity(&self) -> String {
-        if self.is_calculation() {
+        let base = if self.is_calculation() {
             format!("<calc:{}:{}>", self.alias(), self.def.sql.clone().unwrap_or_default())
         } else {
             format!("<proj:{}>", self.field.map(field_identity).unwrap_or_default())
+        };
+        if !self.is_filtered() {
+            base
+        } else {
+            format!("{base}[flt:{}]", self.alias())
         }
     }
 
@@ -232,7 +262,11 @@ impl<'a> ResolvedProjection<'a> {
             return serde_json::json!(["calc", self.def.sql, decs]).to_string();
         }
         let decs: Vec<_> = sorted_decorators(&self.def.decorators).iter().map(|d| d.column_key()).collect();
-        serde_json::json!([self.def.field_uid, decs]).to_string()
+        if !self.is_filtered() {
+            serde_json::json!([self.def.field_uid, decs]).to_string()
+        } else {
+            serde_json::json!([self.def.field_uid, decs, self.alias(), self.def.override_filters]).to_string()
+        }
     }
 
     pub fn match_alias(&self, other: &str) -> bool {
@@ -525,6 +559,9 @@ impl<'a> ResolvedQuery<'a> {
                 source: RefCell::new(None),
                 persisted: !is_static,
                 links: vec![],
+                filters: vec![],
+                filter_tree: None,
+                extra_where: vec![],
                 carried_from: None,
             });
         }
@@ -574,6 +611,9 @@ impl<'a> ResolvedQuery<'a> {
                     source: RefCell::new(None),
                     persisted: true,
                     links: vec![],
+                    filters: vec![],
+                    filter_tree: None,
+                    extra_where: vec![],
                     carried_from: None,
                 }));
             }
@@ -641,6 +681,27 @@ impl<'a> ResolvedQuery<'a> {
                         p.carried_from = Some((def_p.pid, s.sid));
                     }
                 }
+            }
+            if !p.def.filters.is_empty() {
+                let mut pfilters: Vec<Rc<ResolvedFilter<'a>>> = Vec::new();
+                let mut pby_ref = std::collections::HashMap::new();
+                for f in &p.def.filters {
+                    let field = semantic.field_by_uid(&f.field_uid, f.field_kind).ok_or_else(|| {
+                        Error::Resolution(format!(
+                            "Query is not valid: [\"Projection filter field {} is no longer available in this branch\"]",
+                            f.field_uid
+                        ))
+                    })?;
+                    pby_ref.insert(f.reference.as_str(), fid);
+                    pfilters.push(Rc::new(ResolvedFilter::resolve(semantic, fid, f.clone(), field)?));
+                    fid += 1;
+                }
+                let ptree = match &p.def.filter_tree {
+                    Some(t) => FilledTree::from_tree(t, &pby_ref).unwrap_or(FilledTree::Group("and".into(), vec![])),
+                    None => FilledTree::Group("and".into(), pfilters.iter().map(|f| FilledTree::Leaf(f.fid)).collect()),
+                };
+                p.filters = pfilters;
+                p.filter_tree = Some(ptree);
             }
         }
         let projections: Vec<Rc<ResolvedProjection<'a>>> = projections.into_iter().map(Rc::new).collect();

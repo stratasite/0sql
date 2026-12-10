@@ -167,6 +167,12 @@ fn projection(p: &Projection) -> Result<(Value, bool), String> {
     if !decorators.is_empty() {
         m.insert("decorators".into(), Value::Array(decorators));
     }
+    if let Some(f) = &p.filters {
+        m.insert("filters".into(), filters_value(vec![filter_node(f)]));
+    }
+    if p.override_filters {
+        m.insert("override_filters".into(), Value::Bool(true));
+    }
     Ok((Value::Object(m), is_calc))
 }
 
@@ -430,6 +436,10 @@ pub fn describe(items: &[Item]) -> Vec<String> {
                 ItemKind::Projection(p) => {
                     let kind = if matches!(root(&p.expr), Expr::Calc { .. }) { "calculation" } else { "projection" };
                     let mut s = expr(&p.expr);
+                    if let Some(f) = &p.filters {
+                        let bang = if p.override_filters { "!" } else { "" };
+                        s.push_str(&format!(" where{bang} ({})", filter(f, false)));
+                    }
                     if let Some(a) = &p.alias {
                         s.push_str(&format!(" as {}", name(a)));
                     }
