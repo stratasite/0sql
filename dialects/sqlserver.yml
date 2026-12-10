@@ -50,6 +50,11 @@ upper_case: "UPPER(@exp)"
 if_null: "COALESCE(@exp, @when_null)"
 null_if: "NULLIF(@exp, @target)"
 null_if_zero: "NULLIF(@exp, 0)"
+is_null_flag: "CASE WHEN @exp IS NULL THEN 1 ELSE 0 END"
+text_type: "NVARCHAR(MAX)"
+bool_false: "CAST(0 AS BIT)"
+order_by_nulls_first: "CASE WHEN @exp IS NULL THEN 0 ELSE 1 END, @exp @dir"
+order_by_nulls_last: "CASE WHEN @exp IS NULL THEN 1 ELSE 0 END, @exp @dir"
 
 # Relevant db capabilities for query gen
 supports_array_functions: false 

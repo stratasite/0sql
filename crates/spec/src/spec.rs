@@ -437,12 +437,42 @@ impl<'u> Cx<'u> {
     }
 }
 
+/// Dialect reserved keywords and aggregate functions for a project: starts
+/// from the supplied base `dialect` and extends with the extra lists of
+/// every datasource adapter configured in `semantic`.
+fn project_dialect_lists(semantic: &SemanticModel, dialect: &Dialect) -> (Vec<String>, Vec<String>) {
+    static BUILTIN: LazyLock<zsql_dialect::Dialects> = LazyLock::new(zsql_dialect::Dialects::builtin);
+    let mut reserved = dialect.reserved_keywords();
+    let mut aggregates = dialect.aggregate_functions();
+    let mut seen_adapters: Vec<&str> = Vec::new();
+    for ds in &semantic.snapshot().datasources {
+        let adapter = ds.adapter.as_str();
+        if seen_adapters.contains(&adapter) {
+            continue;
+        }
+        seen_adapters.push(adapter);
+        if let Ok(d) = BUILTIN.get(adapter) {
+            for kw in d.reserved_keywords() {
+                if !reserved.contains(&kw) {
+                    reserved.push(kw);
+                }
+            }
+            for agg in d.aggregate_functions() {
+                if !aggregates.contains(&agg) {
+                    aggregates.push(agg);
+                }
+            }
+        }
+    }
+    (reserved, aggregates)
+}
+
 /// Lowers a spec into the typed query the planner consumes. `dialect` is
-/// the base dialect (`Dialects::base`): its reserved keywords and aggregate
-/// functions parse each calculation's formula, as Rails' defaults do.
+/// the base dialect (`Dialects::base`), extended with the reserved keywords
+/// and aggregate functions of the project's datasource adapter(s).
 pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result<Query> {
-    let cx =
-        Cx { semantic, reserved: dialect.reserved_keywords(), aggregates: dialect.aggregate_functions(), corrections: Default::default() };
+    let (reserved, aggregates) = project_dialect_lists(semantic, dialect);
+    let cx = Cx { semantic, reserved, aggregates, corrections: Default::default() };
 
     // Projections in listed order, calculations in place, then the
     // separate calculations list; formulas resolve against every field

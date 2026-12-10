@@ -192,7 +192,7 @@ fn nodes_to_from_clause<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>) -> Result<Vec<Str
         if processed.is_empty() {
             from.push(format!("\n\t{name} {alias}"));
         } else {
-            let conditions = node_to_join_condition(cx, &processed, input, node);
+            let conditions = node_to_join_condition(cx, &processed, input, node)?;
             if conditions.trim().is_empty() {
                 from.push(format!("\n\t{}", cx.graph.dialect.cross_join(&format!("{name} {alias}"))?));
             } else {
@@ -205,7 +205,7 @@ fn nodes_to_from_clause<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>) -> Result<Vec<Str
     Ok(from)
 }
 
-fn node_to_join_condition<'a>(cx: &Ctx<'_, 'a>, processed: &[NodeId], input: NodeId, node: &Node<'a>) -> String {
+fn node_to_join_condition<'a>(cx: &Ctx<'_, 'a>, processed: &[NodeId], input: NodeId, node: &Node<'a>) -> Result<String> {
     let in_node = &cx.graph.nodes[input];
     let shared: Vec<String> = processed
         .iter()
@@ -217,21 +217,54 @@ fn node_to_join_condition<'a>(cx: &Ctx<'_, 'a>, processed: &[NodeId], input: Nod
             keys.push(p);
         }
     }
-    let conditions: Vec<String> = keys
-        .iter()
-        .map(|key| {
-            let left = node_dimension_column(cx, node, input, key);
-            let joinable: Vec<NodeId> = processed
-                .iter()
-                .copied()
-                .filter(|n| cx.graph.nodes[*n].projections.iter().any(|p| p.is_dimension() && p.proj.column_key() == key.proj.column_key()))
-                .collect();
-            let rs: Vec<String> = joinable.iter().map(|n| node_dimension_column(cx, node, *n, key)).collect();
-            let right = if rs.len() == 1 { rs[0].clone() } else { format!("COALESCE({})", rs.join(", ")) };
-            format!("{left} = {right}")
-        })
-        .collect();
-    conditions.join("\n\t\tAND ")
+    let mut conditions: Vec<String> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let left = node_dimension_column(cx, node, input, key);
+        let joinable: Vec<NodeId> = processed
+            .iter()
+            .copied()
+            .filter(|n| cx.graph.nodes[*n].projections.iter().any(|p| p.is_dimension() && p.proj.column_key() == key.proj.column_key()))
+            .collect();
+        let rs: Vec<String> = joinable.iter().map(|n| node_dimension_column(cx, node, *n, key)).collect();
+        conditions.push(cx.graph.dialect.null_safe_equals(&left, &rs, effective_key_type(key))?);
+    }
+    Ok(conditions.join("\n\t\tAND "))
+}
+
+/// Effective SQL type of a dimension key for choosing a NULL-safe join sentinel.
+/// Calculations and `customize` decorators fall back to `None` (cast-to-text)
+/// because their output type is not guaranteed by the underlying field.
+fn effective_key_type(p: &Projected<'_>) -> Option<&'static str> {
+    if p.is_calculation() {
+        return None;
+    }
+    let decs = p.decorators();
+    if decs.iter().any(|d| d.kind == DecoratorKind::Customize) {
+        return None;
+    }
+    if let Some(ex) = decs.iter().find(|d| d.kind == DecoratorKind::Extract) {
+        return Some(match ex.str("extract").unwrap_or("") {
+            "day_name" | "month_name" => "string",
+            _ => "integer",
+        });
+    }
+    if let Some(tr) = decs.iter().find(|d| d.kind == DecoratorKind::Truncate) {
+        match tr.grain() {
+            Some("millisecond" | "second" | "minute" | "hour") => return Some("date_time"),
+            Some("day" | "week" | "month" | "quarter" | "year") => return Some("date"),
+            _ => {}
+        }
+    }
+    match p.field().and_then(|f| f.data_type) {
+        Some(DataType::String) => Some("string"),
+        Some(DataType::Integer) => Some("integer"),
+        Some(DataType::Bigint) => Some("bigint"),
+        Some(DataType::Decimal) => Some("decimal"),
+        Some(DataType::Boolean) => Some("boolean"),
+        Some(DataType::Date) => Some("date"),
+        Some(DataType::DateTime) => Some("date_time"),
+        Some(DataType::Binary) | None => None,
+    }
 }
 
 fn node_dimension_column<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, input: NodeId, key: &Projected<'a>) -> String {
@@ -325,13 +358,14 @@ fn apply_strategy<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, parent: &Node<'a>, st
             sql.from(entry);
         }
         crate::dag::StrategyKind::SegmentByJoinKeys { limit } => {
+            let is_top_n = limit.is_some();
             if let Some(n) = limit {
                 *child.limit.borrow_mut() = Some(n.clone());
             }
-            join_keys_strategy(cx, sql, parent, strategy.node, "INNER JOIN", &[])?;
+            join_keys_strategy(cx, sql, parent, strategy.node, "INNER JOIN", &[], is_top_n)?;
         }
         crate::dag::StrategyKind::ExcludeByJoinKeys => {
-            let node_alias = join_keys_strategy(cx, sql, parent, strategy.node, "LEFT JOIN", &[])?;
+            let node_alias = join_keys_strategy(cx, sql, parent, strategy.node, "LEFT JOIN", &[], false)?;
             let first_key = child
                 .projections
                 .iter()
@@ -362,7 +396,7 @@ fn apply_strategy<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, parent: &Node<'a>, st
                     extra.push((field, op, node_alias.clone(), proj.alias.clone()));
                 }
             }
-            join_keys_strategy(cx, sql, parent, strategy.node, keyword, &extra)?;
+            join_keys_strategy(cx, sql, parent, strategy.node, keyword, &extra, false)?;
         }
     }
     Ok(())
@@ -377,6 +411,7 @@ fn join_keys_strategy<'a>(
     child_id: NodeId,
     keyword: &str,
     extra: &[(&Field, &str, String, String)],
+    null_safe: bool,
 ) -> Result<String> {
     let child = &cx.graph.nodes[child_id];
     let node_alias = parent.table_alias(AliasKey::Node(child_id), child.kind.alias_letter());
@@ -385,7 +420,12 @@ fn join_keys_strategy<'a>(
         let field = key.field().ok_or_else(|| Error::Resolution("join key without field".into()))?;
         let expression = resolve_expression(cx, sql, parent, field, None)?;
         let left = aliased_expression_sql(cx, parent, expression);
-        conds.push(format!("{left} = {node_alias}.{}", key.alias));
+        if null_safe {
+            let right = vec![format!("{node_alias}.{}", key.alias)];
+            conds.push(cx.graph.dialect.null_safe_equals(&left, &right, effective_key_type(key))?);
+        } else {
+            conds.push(format!("{left} = {node_alias}.{}", key.alias));
+        }
     }
     for (field, op, alias, proj_alias) in extra {
         let expression = resolve_expression(cx, sql, parent, field, None)?;

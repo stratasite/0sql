@@ -181,6 +181,119 @@ impl Fixtures {
 
 // ------------------------------------------------------------- comparison
 
+/// Reversible normalization for the approved Phase 0 NULL-safe join ON clause:
+/// rewrites the exact two-equality form
+/// `COALESCE(L_wrap, c) = COALESCE(R_wrap, c) AND (L IS NULL) = (R IS NULL)`
+/// back to `L = R` on `ON` / `AND` join lines before comparing against Rails
+/// goldens, leaving every other byte strictly checked.
+pub fn normalize_null_safe_on(sql: &str) -> String {
+    sql.lines().map(normalize_null_safe_line).collect::<Vec<_>>().join("\n")
+}
+
+fn normalize_null_safe_line(line: &str) -> String {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    let (prefix, body) = if let Some(rest) = trimmed.strip_prefix("ON ") {
+        ("ON ", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("AND ") {
+        ("AND ", rest)
+    } else {
+        return line.to_string();
+    };
+    let (body_no_trailing, trailing) = match body.strip_suffix(" AND") {
+        Some(b) => (b, " AND"),
+        None => (body, ""),
+    };
+    if let Some(plain) = strip_two_equality(body_no_trailing) {
+        format!("{indent}{prefix}{plain}{trailing}")
+    } else {
+        line.to_string()
+    }
+}
+
+fn strip_two_equality(expr: &str) -> Option<String> {
+    let (first, second) = expr.split_once(" AND ")?;
+    let (l_flag, r_flag) = second.split_once(" = ")?;
+    let l = unwrap_is_null_flag(l_flag.trim())?;
+    let r = unwrap_is_null_flag(r_flag.trim())?;
+    let (l_coal, r_coal) = first.split_once(" = ")?;
+    let (l_inner, c1) = split_coalesce_last(l_coal.trim())?;
+    let (r_inner, c2) = split_coalesce_last(r_coal.trim())?;
+    if c1 != c2 {
+        return None;
+    }
+    if !matches_wrapped(l_inner, l) || !matches_wrapped_right(r_inner, r) {
+        return None;
+    }
+    Some(format!("{l} = {r}"))
+}
+
+fn unwrap_is_null_flag(s: &str) -> Option<&str> {
+    if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(" IS NULL)")) {
+        return Some(inner.trim());
+    }
+    if let Some(inner) = s.strip_prefix("CASE WHEN ").and_then(|x| x.strip_suffix(" IS NULL THEN 1 ELSE 0 END")) {
+        return Some(inner.trim());
+    }
+    None
+}
+
+/// Splits `COALESCE(args..., last)` at the top-level last comma.
+fn split_coalesce_last(s: &str) -> Option<(&str, &str)> {
+    let inner = s.strip_prefix("COALESCE(")?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut last_comma = None;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if in_str && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = !in_str;
+            }
+            b'(' if !in_str => depth += 1,
+            b')' if !in_str => depth -= 1,
+            b',' if !in_str && depth == 0 => last_comma = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    let pos = last_comma?;
+    Some((inner[..pos].trim(), inner[pos + 1..].trim()))
+}
+
+fn strip_text_cast(s: &str) -> Option<&str> {
+    if let Some(rest) = s.strip_prefix("CAST(").and_then(|x| x.strip_suffix(')')) {
+        if let Some((inner, _ty)) = rest.rsplit_once(" AS ") {
+            return Some(inner.trim());
+        }
+    }
+    if let Some((inner, ty)) = s.rsplit_once("::") {
+        if matches!(ty.to_ascii_uppercase().as_str(), "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "NVARCHAR(MAX)") {
+            return Some(inner.trim());
+        }
+    }
+    None
+}
+
+fn matches_wrapped(inner: &str, expr: &str) -> bool {
+    inner == expr || strip_text_cast(inner) == Some(expr)
+}
+
+fn matches_wrapped_right(inner: &str, expr: &str) -> bool {
+    if matches_wrapped(inner, expr) {
+        return true;
+    }
+    if let Some(args) = expr.strip_prefix("COALESCE(").and_then(|x| x.strip_suffix(')')) {
+        return inner == args.trim();
+    }
+    false
+}
+
 /// CTE names carry a hash of node identity, which this planner derives from
 /// table uids where Rails uses join row ids. Parity is checked with every
 /// such name replaced by its order of first appearance.
@@ -449,11 +562,12 @@ pub fn run_case_on(planner: &Planner<'_>, dialects: &Dialects, case: &Case) -> R
     Ok(match (&case.expected, plan_case(planner, dialects, case)) {
         (_, Err((class, msg))) if class == "Unimplemented" => Outcome::Unimplemented(msg),
         (Expected::Sql { sql }, Ok(p)) => {
-            if p.sql.trim() == sql.trim() {
+            let got = normalize_null_safe_on(&p.sql);
+            if got.trim() == sql.trim() {
                 Outcome::Pass
-            } else if normalize_cte_names(&p.sql) == normalize_cte_names(sql) {
+            } else if normalize_cte_names(&got) == normalize_cte_names(sql) {
                 Outcome::PassRenamed
-            } else if structural_form(&p.sql) == structural_form(sql) {
+            } else if structural_form(&got) == structural_form(sql) {
                 Outcome::PassReordered
             } else {
                 Outcome::SqlMismatch { got: p.sql }
@@ -682,5 +796,30 @@ mod known_tests {
         assert!(matches!(known(id, Outcome::Pass), Outcome::NoLongerDiffers), "matching the golden again fails");
         assert!(!Outcome::NoLongerDiffers.passed());
         assert!(matches!(known("not-listed", Outcome::Pass), Outcome::Pass));
+    }
+
+    #[test]
+    fn null_safe_on_normalization_rewrites_only_exact_two_equality_shape() {
+        assert_eq!(
+            normalize_null_safe_on("\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"),
+            "\t\tON A1.dim = A0.dim"
+        );
+        assert_eq!(
+            normalize_null_safe_on(
+                "\t\tAND COALESCE(A2.dim, '1970-01-01'::DATE) = COALESCE(A0.dim, A1.dim, '1970-01-01'::DATE) AND (A2.dim IS NULL) = (COALESCE(A0.dim, A1.dim) IS NULL)"
+            ),
+            "\t\tAND A2.dim = COALESCE(A0.dim, A1.dim)"
+        );
+        assert_eq!(
+            normalize_null_safe_on(
+                "\t\tON COALESCE(A1.dim::VARCHAR, '') = COALESCE(A0.dim::VARCHAR, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"
+            ),
+            "\t\tON A1.dim = A0.dim"
+        );
+        // Mismatched sentinels or mismatched sides must not normalize.
+        let bad = "\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, 'x') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(bad), bad);
+        let non_on = "\tSELECT COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(non_on), non_on);
     }
 }

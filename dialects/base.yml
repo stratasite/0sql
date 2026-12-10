@@ -58,6 +58,11 @@ string_ends_with: "STRPOS(REVERSE(@exp), REVERSE(@needle)) = 1"
 if_null: "COALESCE(@exp, @when_null)"
 null_if: "NULLIF(@exp, @target)"
 null_if_zero: "NULLIF(@exp, 0)"
+is_null_flag: "(@exp IS NULL)"
+text_type: "VARCHAR"
+bool_false: "false"
+order_by_nulls_first: "@exp @dir NULLS FIRST"
+order_by_nulls_last: "@exp @dir NULLS LAST"
 
 # Relevant db capabilities for query gen
 supports_array_functions: true 

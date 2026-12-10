@@ -238,6 +238,60 @@ impl Dialect {
         self.render("null_if_zero", &[("exp", exp)])
     }
 
+    pub fn text_type(&self) -> &str {
+        self.str("text_type").unwrap_or("VARCHAR")
+    }
+
+    pub fn is_null_flag(&self, exp: &str) -> Result<String, Error> {
+        self.render("is_null_flag", &[("exp", exp)])
+    }
+
+    /// Dialect-aware `ORDER BY` term with explicit NULL placement (`NULLS FIRST`
+    /// or `NULLS LAST`, emulated via `CASE` on MySQL and SQL Server).
+    pub fn order_by_nulls(&self, exp: &str, dir: &str, nulls_first: bool) -> Result<String, Error> {
+        let key = if nulls_first { "order_by_nulls_first" } else { "order_by_nulls_last" };
+        self.render(key, &[("exp", exp), ("dir", dir)])
+    }
+
+    /// Plain-equality NULL-safe join predicate, hash/merge-joinable on every
+    /// dialect with `FULL OUTER JOIN` and collision-free against the sentinel:
+    /// `COALESCE(left, <c>) = COALESCE(right..., <c>) AND (left IS NULL) = (right IS NULL)`.
+    pub fn null_safe_equals(&self, left: &str, right_parts: &[String], data_type: Option<&str>) -> Result<String, Error> {
+        debug_assert!(!right_parts.is_empty(), "null_safe_equals requires at least one right-hand expression");
+        let right_expr = if right_parts.len() == 1 { right_parts[0].clone() } else { format!("COALESCE({})", right_parts.join(", ")) };
+        let sentinel: Option<String> = match data_type {
+            Some("string") => Some("''".to_string()),
+            Some("integer" | "bigint" | "decimal") => Some("0".to_string()),
+            Some("boolean") => Some(self.str("bool_false").unwrap_or("false").to_string()),
+            Some("date") => match self.get("date_sentinel").and_then(|v| v.as_str()) {
+                Some("") => None,
+                Some(s) => Some(s.to_string()),
+                None => Some(self.date_literal("1970-01-01")?),
+            },
+            Some("date_time") => match self.get("timestamp_sentinel").and_then(|v| v.as_str()) {
+                Some("") => None,
+                Some(s) => Some(s.to_string()),
+                None => Some(self.timestamp_literal("1970-01-01 00:00:00")?),
+            },
+            _ => None,
+        };
+        let (l_coal, r_coal) = match sentinel {
+            Some(c) => {
+                let r_args = if right_parts.len() == 1 { right_parts[0].as_str().to_string() } else { right_parts.join(", ") };
+                (format!("COALESCE({left}, {c})"), format!("COALESCE({r_args}, {c})"))
+            }
+            None => {
+                let ty = self.text_type();
+                let l_cast = self.cast(left, ty)?;
+                let r_cast = self.cast(&right_expr, ty)?;
+                (format!("COALESCE({l_cast}, '')"), format!("COALESCE({r_cast}, '')"))
+            }
+        };
+        let l_null = self.is_null_flag(left)?;
+        let r_null = self.is_null_flag(&right_expr)?;
+        Ok(format!("{l_coal} = {r_coal} AND {l_null} = {r_null}"))
+    }
+
     /// Rails `date_add`; Postgres spells a quarter as three months.
     pub fn date_add(&self, unit: &str, val: i64, exp: &str) -> Result<String, Error> {
         let (unit, val) = if self.name == "postgres" && unit.trim().to_lowercase() == "quarter" {

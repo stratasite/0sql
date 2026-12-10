@@ -51,6 +51,9 @@ monday_week_start_day:  "DATE_TRUNC(@exp, WEEK(MONDAY))"
 
 # Null handling
 if_null: "IFNULL(@exp, @when_null)"
+text_type: "STRING"
+date_sentinel: "DATE '1970-01-01'"
+timestamp_sentinel: ""
 
 # Array operations via UNNEST
 array_in_list:      "EXISTS(SELECT 1 FROM UNNEST(@exp) AS x WHERE x IN (@list))"
