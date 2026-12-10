@@ -598,6 +598,14 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
         snapped the start to its Monday (docs/time-resolution.md 7.2, 7.4)";
     const LIKE_FOR_LIKE: &str = "the prior range is the query's own moved back a year, so a month the query cuts short \
         is cut short a year earlier too; Rails widened the end to the whole month (docs/time-resolution.md 7.2)";
+    const ROW_PUSHDOWN: &str = "Phase 1: max([Net Paid]@m) pushes down to row-grain max(ss_net_paid) instead of \
+        running max() over a 1-row-per-group sum on a grouping Merge (docs/calculations-redesign.md §5)";
+    const ISOLATED_4C: &str = "Phase 1: Rule 4c plans Actives in an isolated 2-stage sub-CTE, removing GROUP BY and \
+        max() wrappers from sibling measures on the root Merge (docs/calculations-redesign.md §5)";
+    const SINGLE_PASS: &str = "Phase 1: single-universe PostAgg calculation without OVER or post-agg decorators inlines \
+        directly into a single SELECT instead of a redundant CTE + Merge (docs/calculations-redesign.md §6)";
+    const NO_GROUPING_MERGE: &str = "Phase 1: identity sum([M]@m) collapses directly to [M]@m and pure-dimension \
+        aggregates lift into child aggregations, removing root Merge GROUP BY and max() hacks (docs/calculations-redesign.md §3.2, §5)";
     &[
         ("TemporalizerTest#test_yoy_calc_local_ref#1", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
         ("TemporalizerTest#test_yoy_calc_local_ref#1@dev", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
@@ -607,6 +615,42 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
         ("TemporalizerTest#test_projection_and_date_filter_compound_measure#1@dev", "\"d_date\" >= '2001-12-01'::DATE", SHIFTED),
         ("TemporalizerTest#test_projection_and_date_filter_lower_unit#1", "\"d_date\" >= '2002-04-06'::DATE", SHIFTED),
         ("TemporalizerTest#test_projection_and_date_filter_lower_unit#1@dev", "\"d_date\" >= '2002-04-06'::DATE", SHIFTED),
+        // Phase 1 — Category A: Semantic row-grain pushdown (2 base cases)
+        ("CalculatedQueriesTest#test_aggregation_functions_wrapping_projection_refs#1", "max(T0.\"ss_net_paid\")", ROW_PUSHDOWN),
+        ("CalculatedQueriesTest#test_aggregation_functions_wrapping_projection_refs#1@dev", "max(T0.\"ss_net_paid\")", ROW_PUSHDOWN),
+        ("DecoratedQueriesTest#test_a_windowed_measure_re-aggregates_inside_the_window_when_a_measure_calc_groups_the_merge#1", "max(T0.\"ss_net_paid\")", ROW_PUSHDOWN),
+        ("DecoratedQueriesTest#test_a_windowed_measure_re-aggregates_inside_the_window_when_a_measure_calc_groups_the_merge#1@dev", "max(T0.\"ss_net_paid\")", ROW_PUSHDOWN),
+        // Phase 1 — Category B: Isolated Rule 4c sub-CTE (1 base case)
+        ("CalculatedQueriesTest#test_a_shared_dimension_in_a_final-pass_calculation_coalesces_across_the_blend#1", ".msr8a51bb0 AS \"Net Paid\"", ISOLATED_4C),
+        ("CalculatedQueriesTest#test_a_shared_dimension_in_a_final-pass_calculation_coalesces_across_the_blend#1@dev", ".msr8a51bb0 AS \"Net Paid\"", ISOLATED_4C),
+        // Phase 1 — Category C: Single-pass inlined PostAgg (3 base cases)
+        ("CalculatedQueriesTest#test_test_single_query_calculation#1", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_test_single_query_calculation#1@dev", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_measure_calc_only#1", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_measure_calc_only#1@dev", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_case_insensitive_projection_reference#1", "sum(T0.\"ws_net_paid\") AS \"Lower Case Ref\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_case_insensitive_projection_reference#1@dev", "sum(T0.\"ws_net_paid\") AS \"Lower Case Ref\"", SINGLE_PASS),
+        // Phase 1 — Category D: Grouping merge & max() hacks removed (10 base cases)
+        ("CalculatedQueriesTest#test_a_window_calculation_over_a_measure_alias_stays_out_of_GROUP_BY#1", "count(distinct T0.\"i_category\")", NO_GROUPING_MERGE),
+        ("CalculatedQueriesTest#test_a_window_calculation_over_a_measure_alias_stays_out_of_GROUP_BY#1@dev", "count(distinct T0.\"i_category\")", NO_GROUPING_MERGE),
+        ("CalculatedQueriesTest#test_measure_filter_on_a_grouping_merge_is_aggregated_in_having#1", ".msr501e4a8 AS \"Total WNP\"", NO_GROUPING_MERGE),
+        ("CalculatedQueriesTest#test_measure_filter_on_a_grouping_merge_is_aggregated_in_having#1@dev", ".msr501e4a8 AS \"Total WNP\"", NO_GROUPING_MERGE),
+        ("CalculatedQueriesTest#test_ordering_by_a_measure_on_a_grouping_merge_aggregates_it#1", ".msr49085d0 AS \"Total NP\"", NO_GROUPING_MERGE),
+        ("CalculatedQueriesTest#test_ordering_by_a_measure_on_a_grouping_merge_aggregates_it#1@dev", ".msr49085d0 AS \"Total NP\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_calculation_with_local_alias_refs#1", ".msr94f25b8 AS \"Local WNP\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_calculation_with_local_alias_refs#1@dev", ".msr94f25b8 AS \"Local WNP\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_contribution_on_calculation#1", ".msr501e4a8 AS \"Web Net Paid\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_contribution_on_calculation#1@dev", ".msr501e4a8 AS \"Web Net Paid\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_contribution_total_*_statics_are_not_max-wrapped_under_re-agg#1", ".msrfca1eca*2 AS \"2x WNP\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_contribution_total_*_statics_are_not_max-wrapped_under_re-agg#1@dev", ".msrfca1eca*2 AS \"2x WNP\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_exclusion_measure_with_contribution_and_measure_calc_under_re-agg#1", ".msre6c39c4 AS \"Grand Total Sales\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_exclusion_measure_with_contribution_and_measure_calc_under_re-agg#1@dev", ".msre6c39c4 AS \"Grand Total Sales\"", NO_GROUPING_MERGE),
+        ("DecoratedQueriesTest#test_windowing_a_measure_calculation_on_a_grouped_merge_does_not_re-aggregate_its_argument#1", "sum(A0.msr8a51bb0 * 2) OVER", NO_GROUPING_MERGE),
+        ("DecoratedQueriesTest#test_windowing_a_measure_calculation_on_a_grouped_merge_does_not_re-aggregate_its_argument#1@dev", "sum(A0.msr8a51bb0 * 2) OVER", NO_GROUPING_MERGE),
+        ("SegmentTest#test_expressions_read_the_unsegmented_copy_when_a_twin_is_segmented#1", ".msr0df3d28 * 2 AS \"DoubleNP\"", NO_GROUPING_MERGE),
+        ("SegmentTest#test_expressions_read_the_unsegmented_copy_when_a_twin_is_segmented#1@dev", ".msr0df3d28 * 2 AS \"DoubleNP\"", NO_GROUPING_MERGE),
+        ("TemporalizerTest#test_yoy_measure_is_max-wrapped_when_peer_measure_calc_forces_re-agg#1", ".msref303c1*2 AS \"2x WNP\"", NO_GROUPING_MERGE),
+        ("TemporalizerTest#test_yoy_measure_is_max-wrapped_when_peer_measure_calc_forces_re-agg#1@dev", ".msref303c1*2 AS \"2x WNP\"", NO_GROUPING_MERGE),
     ]
 };
 

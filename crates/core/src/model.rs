@@ -460,7 +460,7 @@ impl Model {
         let dialect = self.dialects.get(&p.plan.adapter)?;
         let sql = p.plan.sql_with_limit(p.limit, &dialect)?;
         let totals = limited(std::mem::take(&mut p.plan.totals), p.limit, self.dialects)?;
-        let x = p.plan.explain.unwrap_or_else(|| zsql_planner::Explain { phases: vec![], nodes: vec![] });
+        let x = p.plan.explain.unwrap_or_else(|| zsql_planner::Explain { phases: vec![], nodes: vec![], inferred_lods: vec![] });
         Ok(ExplainResponse {
             sql,
             datasource: p.plan.datasource,

@@ -12,7 +12,7 @@
 use crate::{Error, Result};
 use serde_json::{json, Map, Value};
 use zsql_semantic::{Field, FieldKind, SemanticModel};
-use zsql_spec::{DecoratorKind, Filter, Level, LinkTarget, Projection, ProjectionKind, Query, Tree};
+use zsql_spec::{CalcKind, DecoratorKind, Filter, Level, LinkTarget, Projection, ProjectionKind, Query, Tree};
 
 /// A level made into a query of its own.
 #[derive(Debug, Clone)]
@@ -177,7 +177,8 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
                 });
                 let calc = p.is_calculation()
                     && (p.projection_refs.iter().any(|r| removed_names.contains(&r.trim().to_lowercase()))
-                        || (p.dimension_refs.iter().any(|u| dropped_uids.contains(&u.as_str())) && !lifts(p, &names)));
+                        || (p.dimension_refs.iter().any(|u| dropped_uids.contains(&u.as_str()))
+                            && !all_dropped_dims_aggregated(semantic, p, &dropped_uids, &names)));
                 decorated || calc
             })
             .collect();
@@ -224,13 +225,34 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
     Ok(LevelQuery { query, absent, dropped_filters })
 }
 
-/// Whether the planner lifts the calculation into a synthetic measure at
-/// a level, where its dimensions are no longer projected.
-fn lifts(p: &Projection, aggregates: &[&str]) -> bool {
-    p.calculation_field_type.as_deref() == Some("measure")
-        && p.measure_refs.is_empty()
-        && p.projection_refs.is_empty()
-        && p.sql.as_deref().map(|sql| zsql_spec::expr::aggregates_every_reference(sql, aggregates)).unwrap_or(false)
+/// Whether every dropped dimension referenced by `p` sits inside a grouping
+/// aggregate call (so `decompose.rs` lifts or auto-includes it at the coarser
+/// total level).
+fn all_dropped_dims_aggregated(semantic: &SemanticModel, p: &Projection, dropped_uids: &[&str], aggregates: &[&str]) -> bool {
+    if p.calc_kind != Some(CalcKind::Aggregate) {
+        return false;
+    }
+    let Some(sql) = p.sql.as_deref() else { return false };
+    let tokens = zsql_spec::expr::tokenize(sql, "\"@exp\"");
+    let (spans, _) = zsql_spec::expr::analyze_aggregates(sql, aggregates, "\"@exp\"");
+    if spans.is_empty() {
+        return false;
+    }
+    let dropped_names: Vec<String> = dropped_uids
+        .iter()
+        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension)))
+        .map(|f| f.name.trim().to_lowercase())
+        .collect();
+    for tok in &tokens {
+        if let zsql_spec::expr::TokenKind::BracketRef { name, tag } = &tok.kind {
+            if *tag != zsql_spec::expr::RefTag::Measure && dropped_names.contains(&name.trim().to_lowercase()) {
+                if !spans.iter().any(|s| tok.start >= s.start && tok.end <= s.end) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn column_of(semantic: &SemanticModel, p: &Projection) -> String {

@@ -168,7 +168,7 @@ fn create_snapshot_query<'a>(graph: &mut Graph<'a>, snap: NodeId, semantic: &'a 
         Some(q.next_ordinal()),
         vec![],
         vec![snap_date_dim],
-        Some("measure"),
+        Some(zsql_spec::CalcKind::Aggregate),
         true,
     ));
     // The snapshot node's own column: no output of the query.

@@ -3,7 +3,7 @@
 use crate::dag::{AliasKey, Entity, Filtered, Graph, Node, NodeId, Projected, RefKey, Reference};
 use crate::resolved::{FilledTree, ResolvedQuery};
 use crate::sql::dates;
-use crate::sql::expr::{as_comparand, qualify, substitute_refs, ungroupable};
+use crate::sql::expr::{as_comparand, qualify, substitute_refs};
 use crate::sql::Builder;
 use crate::{Error, Result};
 use zsql_semantic::{DataType, Expression, Field, Predicate, SemanticModel};
@@ -51,6 +51,16 @@ fn node_to_sql<'a>(graph: &Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
     {
         let _t = crate::profile::span("sql.where");
         translate_node_filters_to_sql(&cx, &mut sql, node)?;
+        for ew in &node.extra_where {
+            let mut pairs: Vec<(String, String)> = Vec::with_capacity(ew.fields.len());
+            for f in &ew.fields {
+                if let Some(r) = node.field_refs.get(&RefKey::Field(f.id)) {
+                    let ref_sql = ref_to_sql_any(&cx, r, node)?;
+                    pairs.push((f.name.clone(), ref_sql));
+                }
+            }
+            sql.r#where(substitute_refs(&ew.sql, &pairs));
+        }
     }
 
     if node.group_by() || q.db_setting_bool("force_group_by") {
@@ -723,19 +733,7 @@ fn can_apply_decorator(cx: &Ctx, kind: DecoratorKind, node: &Node) -> bool {
 }
 
 fn group_by_sqls<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for p in node.projections.iter().filter(|p| p.is_dimension()) {
-        let sql = projection_to_sql(cx, p, node)?;
-        if p.is_calculation() {
-            let aggs = cx.graph.dialect.aggregate_functions();
-            let refs: Vec<&str> = aggs.iter().map(String::as_str).collect();
-            if ungroupable(&sql, &refs) {
-                continue;
-            }
-        }
-        out.push(sql);
-    }
-    Ok(out)
+    node.projections.iter().filter(|p| p.is_dimension()).map(|p| projection_to_sql(cx, p, node)).collect()
 }
 
 // ------------------------------------------------------------------ references
@@ -797,7 +795,7 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
                     s
                 }
                 Reference::Node { .. } => ref_to_sql_on_node(cx, rr, node)?,
-                Reference::Proj { proj } => {
+                Reference::Proj { proj, .. } => {
                     let p = node.projected(proj.pid).ok_or_else(|| Error::Resolution("projection ref missing".into()))?;
                     projection_to_sql(cx, p, node)?
                 }
@@ -805,8 +803,15 @@ fn ref_to_sql_on_multi<'a>(cx: &Ctx<'_, 'a>, r: &Reference<'a>, node: &Node<'a>,
             };
             let name = match rr {
                 Reference::Table { entity, .. } | Reference::Node { entity, .. } | Reference::Multi { entity, .. } => entity_alias(entity),
-                // A projection reference uses the projection's true alias.
-                Reference::Proj { proj } => proj.alias(),
+                // A projection reference uses the projection's true alias, unless
+                // bound by field name for an inlined PostAgg over a decorated dim.
+                Reference::Proj { proj, by_field } => {
+                    if *by_field {
+                        proj.field.map(|f| f.name.clone()).unwrap_or_else(|| proj.alias())
+                    } else {
+                        proj.alias()
+                    }
+                }
             };
             pairs.push((name, ref_sql));
         }

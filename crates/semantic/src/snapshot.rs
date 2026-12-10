@@ -434,6 +434,19 @@ impl Expression {
     /// A formula on a table that reads dimensions by name and no column
     /// of its own, as `count(distinct [Customer ID])` does.
     pub fn over_dimensions(id: Id, table_id: Id, field_id: Id, sql: String, dimension_ref_ids: Vec<Id>) -> Expression {
+        Self::synthetic(id, table_id, field_id, sql, vec![], dimension_ref_ids)
+    }
+
+    /// A synthetic expression on a table carrying both local column refs (from
+    /// unwrapped measures) and dimension refs (from inline predicates/args).
+    pub fn synthetic(
+        id: Id,
+        table_id: Id,
+        field_id: Id,
+        sql: String,
+        column_refs: Vec<String>,
+        dimension_ref_ids: Vec<Id>,
+    ) -> Expression {
         Expression {
             id,
             table_id,
@@ -442,7 +455,7 @@ impl Expression {
             lookup: false,
             primary_key: false,
             array: false,
-            column_refs: vec![],
+            column_refs,
             dimension_ref_ids,
             measure_ref_ids: vec![],
         }

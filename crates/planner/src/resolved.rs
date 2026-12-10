@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 use zsql_semantic::{Field, FieldKind, Id, SemanticModel, Table};
-use zsql_spec::{Decorator, DecoratorKind, Filter, LinkMode, LinkTarget, Projection, Query, SecurityContext, Tree};
+use zsql_spec::{CalcKind, Decorator, DecoratorKind, Filter, LinkMode, LinkTarget, Projection, Query, SecurityContext, Tree};
 
 thread_local! {
     static NEXT_PID: Cell<usize> = const { Cell::new(0) };
@@ -54,7 +54,7 @@ impl<'a> ResolvedProjection<'a> {
             hidden: false,
             order_by: None,
             sql: None,
-            calculation_field_type: None,
+            calc_kind: None,
             calculation_data_type: None,
             dimension_refs: vec![],
             measure_refs: vec![],
@@ -100,7 +100,7 @@ impl<'a> ResolvedProjection<'a> {
         ordinal: Option<i64>,
         measure_refs: Vec<&'a Field>,
         dimension_refs: Vec<&'a Field>,
-        field_type: Option<&str>,
+        calc_kind: Option<CalcKind>,
         is_static: bool,
     ) -> Self {
         let mut def = Projection {
@@ -114,7 +114,7 @@ impl<'a> ResolvedProjection<'a> {
             hidden: true,
             order_by: None,
             sql: Some(sql),
-            calculation_field_type: field_type.map(str::to_string),
+            calc_kind,
             calculation_data_type: Some("decimal".into()),
             dimension_refs: dimension_refs.iter().map(|f| f.uid.clone()).collect(),
             measure_refs: measure_refs.iter().map(|f| f.uid.clone()).collect(),
@@ -183,7 +183,7 @@ impl<'a> ResolvedProjection<'a> {
 
     pub fn is_measure(&self) -> bool {
         if self.is_calculation() {
-            self.def.calculation_field_type.as_deref() == Some("measure")
+            matches!(self.def.calc_kind, Some(CalcKind::Aggregate | CalcKind::PostAgg))
         } else {
             self.field.map(|f| f.is_measure()).unwrap_or(false)
         }
@@ -191,7 +191,7 @@ impl<'a> ResolvedProjection<'a> {
 
     pub fn is_dimension(&self) -> bool {
         if self.is_calculation() {
-            self.def.calculation_field_type.as_deref() == Some("dimension")
+            self.def.calc_kind == Some(CalcKind::Dimension)
         } else {
             self.field.map(|f| f.is_dimension()).unwrap_or(false)
         }
@@ -237,14 +237,6 @@ impl<'a> ResolvedProjection<'a> {
 
     pub fn match_alias(&self, other: &str) -> bool {
         self.alias().trim().to_lowercase() == other.trim().to_lowercase()
-    }
-
-    /// Rails `Calculation#measure_dependent?`: stands on a measure by
-    /// classification, by @m reference, or through a projected measure's alias.
-    pub fn measure_dependent(&self, projections: &[Rc<ResolvedProjection<'a>>]) -> bool {
-        self.is_measure()
-            || !self.def.measure_refs.is_empty()
-            || self.def.projection_refs.iter().any(|a| projections.iter().any(|p| p.match_alias(a) && p.is_measure()))
     }
 }
 
@@ -743,7 +735,7 @@ impl<'a> ResolvedQuery<'a> {
             Some(self.next_ordinal()),
             measure_refs,
             dimension_refs,
-            Some("measure"),
+            Some(CalcKind::PostAgg),
             true,
         );
         rp.def.projection_refs = projs;

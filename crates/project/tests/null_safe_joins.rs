@@ -179,6 +179,6 @@ fields:
     }))
     .unwrap();
     let q = zsql_spec::lower(&spec, &model, &base).unwrap();
-    assert_eq!(q.projections[0].calculation_field_type.as_deref(), Some("measure"));
-    assert_eq!(q.projections[1].calculation_field_type.as_deref(), Some("measure"));
+    assert_eq!(q.projections[0].calc_kind, Some(zsql_spec::CalcKind::Aggregate));
+    assert_eq!(q.projections[1].calc_kind, Some(zsql_spec::CalcKind::Aggregate));
 }

@@ -8,7 +8,7 @@
 
 pub mod columns;
 pub mod dag;
-pub mod lift;
+pub mod decompose;
 pub mod profile;
 pub mod pruner;
 pub mod resolved;
@@ -83,6 +83,16 @@ pub struct Explain {
     pub phases: Vec<Phase>,
     /// Live nodes in build (post) order; the last one is the root.
     pub nodes: Vec<ExplainNode>,
+    /// Inferred default grain for decomposed aggregate calculations (e.g.
+    /// `"row"` or `{"include": ["Customer ID"]}`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inferred_lods: Vec<InferredLod>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct InferredLod {
+    pub calculation: String,
+    pub inferred_lod: serde_json::Value,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -256,22 +266,21 @@ impl<'a> Planner<'a> {
     /// planner plans it: lifted, so it counts as a measure and what it
     /// aggregates is not a dimension every other measure must reach.
     pub fn explore(&self, query: zsql_spec::Query) -> Result<Exploration<'a>> {
-        if let Some(lifted) = self.lift(&query)? {
-            let semantic = self.semantic.layered(lifted.fields, lifted.expressions);
-            let universes = self.universes.layered(&semantic, &lifted.paths);
-            return self.explore_over(&semantic, &universes, lifted.query);
+        if let Some(dec) = self.decompose(&query)? {
+            let semantic = self.semantic.layered(dec.fields, dec.expressions);
+            let universes = self.universes.layered(&semantic, &dec.paths);
+            return self.explore_over(&semantic, &universes, dec.query);
         }
         self.explore_over(self.semantic, &self.universes, query)
     }
 
-    /// The synthetic measures the query's calculations become, if any. A
-    /// query with no calculation has none, and pays nothing to learn it.
-    fn lift(&self, query: &zsql_spec::Query) -> Result<Option<lift::Lifted>> {
+    /// Decomposes `CalcKind::Aggregate` calculations and validates `PostAgg`
+    /// projected-dimension guards. Returns `None` when no rewrite was needed.
+    fn decompose(&self, query: &zsql_spec::Query) -> Result<Option<decompose::Decomposed>> {
         if !query.projections.iter().any(|p| p.is_calculation()) {
             return Ok(None);
         }
-        let aggregates = self.dialects.base().map_err(|e| Error::Resolution(e.to_string()))?.aggregate_functions();
-        lift::lift(self.semantic, &self.universes, &aggregates, query)
+        decompose::decompose(self.semantic, &self.universes, self.dialects, query)
     }
 
     /// The walk, over the model and universes the query resolves in. What
@@ -339,7 +348,7 @@ impl<'a> Planner<'a> {
         if levels.is_empty() {
             return self.plan_one(query, principal, explain);
         }
-        let aggregates = self.dialects.base().map_err(|e| Error::Resolution(e.to_string()))?.aggregate_functions();
+        let aggregates = decompose::project_aggregates(self.semantic, self.dialects)?;
         let derived = levels.iter().map(|l| totals::level_query(self.semantic, &aggregates, &query, l)).collect::<Result<Vec<_>>>()?;
         let mut plan = self.plan_one(query, principal, explain)?;
         for (level, d) in levels.into_iter().zip(derived) {
@@ -361,25 +370,30 @@ impl<'a> Planner<'a> {
 
     /// One statement: the detail, or a level made into a query.
     fn plan_one(&self, query: zsql_spec::Query, principal: Option<&SecurityContext>, explain: bool) -> Result<Plan> {
-        // A calculation that is a measure on dimensions is planned as one:
-        // a synthetic field laid over the model for this query alone.
-        if let Some(lifted) = self.lift(&query)? {
-            let semantic = self.semantic.layered(lifted.fields, lifted.expressions);
-            let universes = self.universes.layered(&semantic, &lifted.paths);
+        if let Some(dec) = self.decompose(&query)? {
+            let semantic = self.semantic.layered(dec.fields, dec.expressions);
+            let universes = self.universes.layered(&semantic, &dec.paths);
             let planner = Planner { semantic: &semantic, dialects: self.dialects, universes };
-            return planner.plan_resolved(lifted.query, principal, explain);
+            return planner.plan_resolved(dec.query, principal, explain, &dec.auto_includes, &dec.inferred_lods);
         }
-        self.plan_resolved(query, principal, explain)
+        self.plan_resolved(query, principal, explain, &[], &[])
     }
 
-    fn plan_resolved(&self, query: zsql_spec::Query, principal: Option<&SecurityContext>, explain: bool) -> Result<Plan> {
+    fn plan_resolved(
+        &self,
+        query: zsql_spec::Query,
+        principal: Option<&SecurityContext>,
+        explain: bool,
+        auto_includes: &[decompose::AutoIncludeSpec],
+        inferred_lods: &[InferredLod],
+    ) -> Result<Plan> {
         let rquery = resolved::ResolvedQuery::resolve(self.semantic, query)?;
         resolved::check_supported(&rquery, self.semantic, principal)?;
-        match run_plan(self.semantic, &self.universes, self.dialects, &rquery, principal, vec![], explain) {
+        match run_plan(self.semantic, &self.universes, self.dialects, &rquery, principal, vec![], explain, auto_includes, inferred_lods) {
             // A segment keyed in another datasource: resolve again with every key required.
             Err(Error::SegmentDatasource(_)) => {
                 let required = visitors::segmentation::all_key_dimensions(&rquery);
-                run_plan(self.semantic, &self.universes, self.dialects, &rquery, principal, required, explain)
+                run_plan(self.semantic, &self.universes, self.dialects, &rquery, principal, required, explain, auto_includes, inferred_lods)
             }
             other => other,
         }
@@ -387,6 +401,7 @@ impl<'a> Planner<'a> {
 }
 
 /// Rails `Planner.run_plan`: resolve, then the visitors in order.
+#[allow(clippy::too_many_arguments)]
 fn run_plan<'a>(
     semantic: &'a SemanticModel,
     universes: &universe::Universes<'a>,
@@ -395,8 +410,10 @@ fn run_plan<'a>(
     principal: Option<&SecurityContext>,
     required_dims: Vec<&'a zsql_semantic::Field>,
     explain: bool,
+    auto_includes: &[decompose::AutoIncludeSpec],
+    inferred_lods: &[InferredLod],
 ) -> Result<Plan> {
-    let opts = resolver::Options { required_dims, ..Default::default() };
+    let opts = resolver::Options { required_dims, has_auto_includes: !auto_includes.is_empty(), ..Default::default() };
     let mut phases: Vec<Phase> = Vec::new();
     macro_rules! phase {
         ($name:literal, $e:expr) => {{
@@ -425,6 +442,7 @@ fn run_plan<'a>(
     phase!("exclusion", visitors::exclusion::run(&mut graph, semantic, rquery)?);
     phase!("inclusion", visitors::inclusion::run(&mut graph, semantic, rquery)?);
     phase!("snapshot", visitors::snapshot::run(&mut graph, semantic, rquery)?);
+    phase!("auto_include", visitors::auto_include::run(&mut graph, semantic, universes, dialects, rquery, auto_includes)?);
     phase!("contribution", visitors::contribution::run(&mut graph, semantic, rquery)?);
     phase!("temporal", visitors::temporal::run(&mut graph, semantic, rquery)?);
     phase!("top_n", visitors::top_n::run(&mut graph, semantic, universes, dialects, rquery)?);
@@ -443,7 +461,7 @@ fn run_plan<'a>(
              not in the query or the model: report it with the query"
         )));
     }
-    let explain = explain.then(|| Explain { nodes: explain_nodes(&graph), phases });
+    let explain = explain.then(|| Explain { nodes: explain_nodes(&graph), phases, inferred_lods: inferred_lods.to_vec() });
     let columns = columns::of(&graph);
 
     Ok(Plan {

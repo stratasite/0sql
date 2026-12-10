@@ -203,7 +203,11 @@ impl<'a> MultiExpr<'a> {
 pub enum Reference<'a> {
     Table { entity: Entity<'a>, expression: &'a Expression, table: &'a Table, greedy: Vec<&'a Expression> },
     Node { entity: Entity<'a>, node: NodeId },
-    Proj { proj: Rc<ResolvedProjection<'a>> },
+    /// Reference to another projection of the same node. When `by_field` is
+    /// true, the formula named the underlying field (`[Date]@d`) while the
+    /// node projects it decorated (`Month(Date)`), so substitution matches
+    /// the field's name rather than the projection's alias.
+    Proj { proj: Rc<ResolvedProjection<'a>>, by_field: bool },
     Multi { entity: Entity<'a>, expression: Option<MultiExpr<'a>>, sources: Vec<Reference<'a>> },
 }
 
@@ -283,6 +287,14 @@ pub struct Strategy<'a> {
     pub kind: StrategyKind<'a>,
 }
 
+/// A raw SQL WHERE predicate pushed into a node (e.g. a top-level pure-dimension
+/// `AND` conjunct extracted from a Rule 4c `CASE WHEN` / `FILTER`).
+#[derive(Debug, Clone)]
+pub struct ExtraWhereClause<'a> {
+    pub sql: String,
+    pub fields: Vec<&'a Field>,
+}
+
 #[derive(Debug)]
 pub struct Node<'a> {
     pub id: NodeId,
@@ -304,6 +316,8 @@ pub struct Node<'a> {
     pub strategies: Vec<Strategy<'a>>,
     pub projections: Vec<Projected<'a>>,
     pub filters: Vec<Filtered<'a>>,
+    /// Extra SQL WHERE clauses pushed into this node (e.g. from Rule 4c predicates).
+    pub extra_where: Vec<ExtraWhereClause<'a>>,
     pub inputs: Vec<NodeId>,
     pub outputs: Vec<NodeId>,
     pub should_group_by: Option<bool>,
@@ -352,6 +366,7 @@ impl<'a> Node<'a> {
             strategies: vec![],
             projections: projections.into_iter().map(Projected::new).collect(),
             filters: filters.into_iter().map(Filtered::new).collect(),
+            extra_where: vec![],
             inputs: vec![],
             outputs: vec![],
             should_group_by: None,
@@ -489,6 +504,13 @@ impl<'a> Node<'a> {
         for f in &self.filters {
             out.extend(f.fields().filter(|x| x.is_dimension()));
         }
+        for w in &self.extra_where {
+            for f in &w.fields {
+                if f.is_dimension() && !out.iter().any(|x| x.id == f.id) {
+                    out.push(f);
+                }
+            }
+        }
         out
     }
 
@@ -548,6 +570,12 @@ impl<'a> Node<'a> {
         filters.sort();
         let mut s =
             format!("{} \nprojections: \n\t{} \nfilters: \n\t{}", self.kind.class_name(), projections.join("\n\t"), filters.join("\n\t"));
+        if !self.extra_where.is_empty() {
+            let mut ew: Vec<String> = self.extra_where.iter().map(|w| w.sql.clone()).collect();
+            ew.sort();
+            s.push_str("\nextra_where: \n\t");
+            s.push_str(&ew.join("\n\t"));
+        }
         if let Some(o) = &self.owner {
             s.push_str(&o.identity);
         }

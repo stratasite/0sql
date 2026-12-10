@@ -2,6 +2,7 @@
 //! (`crate::spec::lower`), and it serializes back to a spec.
 
 use crate::Attrs;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zsql_semantic::{FieldKind, Predicate};
 
@@ -10,6 +11,20 @@ pub enum ProjectionKind {
     Field,
     Calculation,
     Expansion,
+}
+
+/// How a calculation is classified and compiled:
+/// - `Dimension`: row/pre-aggregation dimension expression; joins `GROUP BY`.
+/// - `Aggregate`: contains at least one grouping aggregate call outside `OVER`;
+///   decomposed per call by `decompose.rs`.
+/// - `PostAgg`: non-aggregating expression reading a measure (directly, by alias,
+///   or transitively) or containing `OVER (...)`; never enters `GROUP BY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalcKind {
+    Dimension,
+    Aggregate,
+    PostAgg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +196,7 @@ pub struct Projection {
     pub hidden: bool,
     pub order_by: Option<OrderBy>,
     pub sql: Option<String>,
-    pub calculation_field_type: Option<String>,
+    pub calc_kind: Option<CalcKind>,
     pub calculation_data_type: Option<String>,
     pub dimension_refs: Vec<String>,
     pub measure_refs: Vec<String>,
@@ -204,6 +219,19 @@ pub struct Projection {
 impl Projection {
     pub fn is_calculation(&self) -> bool {
         self.kind == ProjectionKind::Calculation
+    }
+    pub fn calc_kind(&self) -> Option<CalcKind> {
+        self.calc_kind
+    }
+    pub fn is_dimension_calc(&self) -> bool {
+        self.is_calculation() && self.calc_kind == Some(CalcKind::Dimension)
+    }
+    pub fn is_measure_like(&self) -> bool {
+        if self.is_calculation() {
+            matches!(self.calc_kind, Some(CalcKind::Aggregate | CalcKind::PostAgg))
+        } else {
+            self.field_kind == Some(FieldKind::Measure) && !self.is_expansion()
+        }
     }
     pub fn is_expansion(&self) -> bool {
         self.kind == ProjectionKind::Expansion

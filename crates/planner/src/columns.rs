@@ -9,7 +9,7 @@ use zsql_semantic::FieldKind;
 use zsql_spec::DecoratorKind;
 
 use crate::dag::Graph;
-use crate::lift::SYNTHETIC_MEASURE;
+use crate::decompose::SYNTHETIC_MEASURE;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Column {
@@ -117,8 +117,10 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
             // still the calculation the caller wrote.
             let field = origin.field.filter(|f| !f.uid.starts_with(SYNTHETIC_MEASURE));
             let calculation = field.is_none();
-            let kind = match (field.map(|f| f.kind), def.field_kind, def.calculation_field_type.as_deref()) {
-                (Some(FieldKind::Dimension), _, _) | (None, Some(FieldKind::Dimension), _) | (None, None, Some("dimension")) => "dimension",
+            let kind = match (field.map(|f| f.kind), def.field_kind, def.calc_kind) {
+                (Some(FieldKind::Dimension), _, _)
+                | (None, Some(FieldKind::Dimension), _)
+                | (None, None, Some(zsql_spec::CalcKind::Dimension)) => "dimension",
                 _ => "measure",
             };
             let mut data_type = def

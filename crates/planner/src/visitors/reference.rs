@@ -8,6 +8,7 @@ use crate::universe::Subtree;
 use crate::{Error, Result};
 use std::rc::Rc;
 use zsql_semantic::{Expression, Field, SemanticModel};
+use zsql_spec::CalcKind;
 
 pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, _q: &ResolvedQuery<'a>) -> Result<()> {
     for id in graph.post_order() {
@@ -42,8 +43,20 @@ fn visit_query_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
         if graph.nodes[id].field_refs.contains_key(&RefKey::Proj(calc.pid)) {
             continue;
         }
+        let is_postagg = calc.def.calc_kind == Some(CalcKind::PostAgg);
         let mut sources = Vec::new();
         for rf in calc.field_refs.clone() {
+            // In an inlined `PostAgg` calculation, a dimension projected with a
+            // decorator (e.g. `month(Date)`) resolves to the decorated
+            // projection SQL rather than the raw column so SELECT matches GROUP BY.
+            if is_postagg && rf.is_dimension() {
+                if let Some(dp) = graph.nodes[id].projections.iter().find(|p| {
+                    !p.is_calculation() && p.field().map(|f| f.id == rf.id).unwrap_or(false) && !p.decorators().is_empty()
+                }) {
+                    sources.push(Reference::Proj { proj: dp.proj.clone(), by_field: true });
+                    continue;
+                }
+            }
             sources.push(create_reference(graph, id, semantic, rf)?);
         }
         append_projection_references(graph, id, &calc, &mut sources)?;
@@ -146,15 +159,23 @@ fn append_projection_references<'a>(
     sources: &mut Vec<Reference<'a>>,
 ) -> Result<()> {
     for alias in calc.def.projection_refs.clone() {
-        let local = graph.nodes[id].projections.iter().find(|p| p.proj.match_alias(&alias)).map(|p| p.proj.clone());
-        let local = local.filter(|p| p.pid != calc.pid);
+        let local = graph.nodes[id]
+            .projections
+            .iter()
+            .find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias))
+            .map(|p| p.proj.clone());
         if let Some(pj) = local {
-            sources.push(Reference::Proj { proj: pj });
+            sources.push(Reference::Proj { proj: pj, by_field: false });
             continue;
         }
         let mut found = None;
         for input in graph.nodes[id].inputs.clone() {
-            if let Some(pj) = graph.nodes[input].projections.iter().find(|p| p.proj.match_alias(&alias)).map(|p| p.proj.clone()) {
+            if let Some(pj) = graph.nodes[input]
+                .projections
+                .iter()
+                .find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias))
+                .map(|p| p.proj.clone())
+            {
                 found = Some((pj, input));
                 break;
             }
@@ -192,7 +213,12 @@ fn build_out_multi_source_reference<'a>(graph: &mut Graph<'a>, id: NodeId, seman
                     .map(|p| Reference::Node { entity: Entity::Proj(p.proj.clone()), node: *i })
             })
             .collect();
-        let Some(first) = source_refs.first().cloned() else { continue };
+        let Some(first) = source_refs.first().cloned() else {
+            if let Some(prebound) = graph.nodes[id].field_refs.get(&RefKey::Field(field.id)).cloned() {
+                sources.push(prebound);
+            }
+            continue;
+        };
         if field.is_dimension() && source_refs.len() > 1 && full {
             let first_entity = first.entity().cloned().expect("node ref entity");
             sources.push(Reference::Multi { entity: first_entity, expression: None, sources: source_refs });

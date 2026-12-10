@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zsql_dialect::Dialects;
 use zsql_semantic::{Field, FieldKind, Id, SemanticModel};
+use zsql_spec::{CalcKind, DecoratorKind};
 
 fn uniq_fields(fields: Vec<&Field>) -> Vec<&Field> {
     let mut out: Vec<&Field> = Vec::new();
@@ -66,11 +67,14 @@ pub struct Options<'a> {
     pub required_dims: Vec<&'a Field>,
     /// Fold the query-level segments' key dimensions into universe selection.
     pub segment_keys: bool,
+    /// True when the query carries Rule 4c auto-include sub-plans that will
+    /// attach to a root `Merge`.
+    pub has_auto_includes: bool,
 }
 
 impl<'a> Default for Options<'a> {
     fn default() -> Self {
-        Options { auto_level_dims: false, datasource: None, required_dims: vec![], segment_keys: true }
+        Options { auto_level_dims: false, datasource: None, required_dims: vec![], segment_keys: true, has_auto_includes: false }
     }
 }
 
@@ -201,7 +205,7 @@ fn resolve_inner<'a>(
         .with_overrides(week_start.iter().map(|w| ("week_start_day", w)).chain(q.def.db_settings.iter().map(|(k, v)| (k.as_str(), v))));
     let mut graph = Graph::new(datasource, dialect);
 
-    if chosen.len() == 1 && !calculations_depend_on_measures(q) {
+    if chosen.len() == 1 && can_inline_single_universe(q, semantic, &chosen[0], &measures, opts.has_auto_includes) {
         let kind = if q.has_measures() || q.calculations_with_measures() { NodeKind::Aggregation } else { NodeKind::Query };
         let u = &chosen[0];
         let (projections, filters) = if opts.auto_level_dims {
@@ -218,13 +222,10 @@ fn resolve_inner<'a>(
         set_subtrees(&mut graph, id, semantic, q)?;
     } else {
         let merge_filters = q.filters.iter().filter(|f| f.is_measure() && graph.dialect.final_measure_filter()).cloned().collect();
-        let mut merge = Node::merge(q.projections.clone(), merge_filters, graph.dialect.final_pass_measure_join_type().to_string());
-        if q.projections.iter().any(|p| p.is_calculation() && p.is_measure()) {
-            merge.should_group_by = Some(true);
-        }
+        let merge = Node::merge(q.projections.clone(), merge_filters, graph.dialect.final_pass_measure_join_type().to_string());
         let to = graph.add_node(merge);
 
-        let pushdown: Vec<Rc<ResolvedProjection<'a>>> = q.projections.iter().filter(|c| pushable(c, q)).cloned().collect();
+        let pushdown: Vec<Rc<ResolvedProjection<'a>>> = q.projections.iter().filter(|c| pushable(c)).cloned().collect();
         let mut pushed: Vec<usize> = Vec::new();
 
         // A synthetic measure, one the planner laid over the model for this
@@ -352,33 +353,89 @@ fn calculation_fields<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>, ki
     uniq_fields(uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(kind))).collect())
 }
 
-/// Rails `pushable?`: a calculation standing only on dimensions.
-fn pushable<'a>(c: &Rc<ResolvedProjection<'a>>, q: &ResolvedQuery<'a>) -> bool {
-    if !c.is_calculation() || !c.is_dimension() || c.measure_dependent(&q.projections) {
-        return false;
-    }
-    c.def
-        .projection_refs
-        .iter()
-        .all(|r| q.projections.iter().find(|p| p.match_alias(r)).map(|t| !t.is_calculation() && t.is_dimension()).unwrap_or(false))
+/// A `CalcKind::Dimension` calculation pushes into child query/aggregation nodes.
+fn pushable(c: &Rc<ResolvedProjection<'_>>) -> bool {
+    c.is_calculation() && c.is_dimension()
 }
 
-/// Rails `resolvable_in?`: the universe reaches every field the calculation reads.
+/// The universe reaches every field the calculation reads (transitively through
+/// peer `CalcKind::Dimension` calculations).
 fn resolvable_in<'a>(u: &Arc<Base<'a>>, c: &Rc<ResolvedProjection<'a>>, q: &ResolvedQuery<'a>) -> bool {
-    let mut fields: Vec<&Field> = c.field_refs.clone();
-    for r in &c.def.projection_refs {
-        if let Some(f) = q.projections.iter().find(|p| p.match_alias(r)).and_then(|p| p.field) {
-            fields.push(f);
+    fn collect<'a>(c: &ResolvedProjection<'a>, q: &ResolvedQuery<'a>, out: &mut Vec<&'a Field>, seen: &mut Vec<usize>) {
+        if seen.contains(&c.pid) {
+            return;
+        }
+        seen.push(c.pid);
+        out.extend(c.field_refs.iter().copied());
+        for r in &c.def.projection_refs {
+            if let Some(peer) = q.projections.iter().find(|p| p.pid != c.pid && p.match_alias(r)) {
+                if let Some(f) = peer.field {
+                    out.push(f);
+                } else if peer.is_calculation() {
+                    collect(peer, q, out, seen);
+                }
+            }
         }
     }
+    let mut fields = Vec::new();
+    let mut seen = Vec::new();
+    collect(c, q, &mut fields, &mut seen);
     fields.iter().all(|f| u.has_field(f.id))
 }
 
-fn calculations_depend_on_measures(q: &ResolvedQuery) -> bool {
-    q.projections.iter().filter(|p| p.is_calculation()).any(|c| {
-        !c.def.measure_refs.is_empty()
-            || c.def.projection_refs.iter().any(|a| q.projections.iter().any(|p| p.match_alias(a) && p.is_measure()))
-    })
+/// Whether a single-universe query can inline its `PostAgg` calculations directly
+/// into the single `SELECT` (avoiding a redundant `Merge` CTE).
+///
+/// Queries without `PostAgg` calculations always take the single-node path (and
+/// grain/decorator visitors introduce a `Merge` on demand). Queries with a
+/// `PostAgg` calculation inline when no visitor or window requires a `Merge`.
+fn can_inline_single_universe<'a>(
+    q: &ResolvedQuery<'a>,
+    semantic: &'a SemanticModel,
+    u: &Arc<Base<'a>>,
+    measures: &[&'a Field],
+    has_auto_includes: bool,
+) -> bool {
+    let has_postagg = q.projections.iter().any(|p| p.is_calculation() && p.def.calc_kind == Some(CalcKind::PostAgg));
+    if !has_postagg {
+        return true;
+    }
+    if has_auto_includes {
+        return false;
+    }
+    // Any OVER (...) window inside a calculation requires a Merge.
+    for p in q.projections.iter().filter(|p| p.is_calculation()) {
+        if let Some(sql) = p.def.sql.as_deref() {
+            if zsql_spec::expr::analyze_aggregates(sql, &[], "\"@exp\"").1 {
+                return false;
+            }
+        }
+    }
+    // Any post-aggregation decorator or measure-level segment link requires a Merge.
+    for p in &q.projections {
+        if !p.links.is_empty() {
+            return false;
+        }
+        if p.def
+            .decorators
+            .iter()
+            .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
+        {
+            return false;
+        }
+    }
+    // Any measure with semantic grain rules or compound measure references requires a Merge.
+    for m in measures {
+        if m.exclusion_type.is_some() || !m.exclusions.is_empty() || m.inclusions.is_some() || m.snapshot.is_some() {
+            return false;
+        }
+        if let Some(exp) = semantic.expression_for(u.root.id, m.id) {
+            if !exp.measure_ref_ids.is_empty() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Rails `Dag.set_subtrees_and_tables`.

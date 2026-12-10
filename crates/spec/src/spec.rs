@@ -475,8 +475,10 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     let cx = Cx { semantic, reserved, aggregates, corrections: Default::default() };
 
     // Projections in listed order, calculations in place, then the
-    // separate calculations list; formulas resolve against every field
-    // projection, so those come first.
+    // separate calculations list. Lower field projections first, then
+    // pre-validate calculations so every calculation sees all peer aliases
+    // (order-independent, excluding self) before classifying `CalcKind`
+    // in topological order.
     let entries: Vec<(&ProjectionSpec, bool)> =
         spec.projections.iter().map(|p| (p, p.calculation)).chain(spec.calculations.iter().map(|p| (p, true))).collect();
     let mut projections: Vec<Projection> = Vec::with_capacity(entries.len());
@@ -486,12 +488,164 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
         }
         projections.push(lower_field_projection(&cx, p, format!("p{i}"), i as i64)?);
     }
+
+    // Pre-parse calculations to obtain their aliases before resolving untyped
+    // `[Name]` references against peers.
+    struct PendingCalc<'p> {
+        spec: &'p ProjectionSpec,
+        reference: String,
+        ordinal: i64,
+        alias: String,
+        sql: String,
+        data_type: String,
+        axis: String,
+        parsed: ParsedExpression,
+    }
+    let mut pending: Vec<PendingCalc<'_>> = Vec::new();
     for (i, (p, is_calc)) in entries.iter().enumerate() {
         if !*is_calc {
             continue;
         }
-        let calc = lower_calculation(&cx, p, format!("p{i}"), i as i64, &projections)?;
-        let at = projections.iter().position(|q| q.ordinal > Some(i as i64)).unwrap_or(projections.len());
+        let alias = p.alias.as_deref().map(str::trim).filter(|a| !a.is_empty()).ok_or_else(|| record_invalid("Alias can't be blank"))?;
+        let raw_sql = p
+            .sql
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| record_invalid(format!("Sql can't be blank (calculation '{alias}')")))?;
+        // Rails normalizes the brackets: `[ Name ]` is `[Name]`.
+        static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\s+").unwrap());
+        static CLOSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+\]").unwrap());
+        let sql = OPEN.replace_all(raw_sql, "[");
+        let sql = CLOSE.replace_all(&sql, "]").into_owned();
+        let data_type = p.data_type.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| "decimal".into());
+        if !CALC_DATA_TYPES.contains(&data_type.as_str()) {
+            return Err(record_invalid(format!("Calculation data type is not included in the list ('{data_type}')")));
+        }
+        let axis = p.axis.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| "row".into());
+        if !AXES.contains(&axis.as_str()) {
+            return Err(invalid(format!("'{axis}' is not a projection axis (row, x, y, series, tip, pivot)")));
+        }
+        let parsed = ParsedExpression::parse(&sql, &cx.reserved, &cx.aggregates, "\"@exp\"");
+        if !parsed.columns.is_empty() {
+            return Err(record_invalid(format!("Sql columns like {} are not permitted in calculations.", parsed.columns.join(","))));
+        }
+        pending.push(PendingCalc {
+            spec: p,
+            reference: format!("p{i}"),
+            ordinal: i as i64,
+            alias: alias.to_string(),
+            sql,
+            data_type,
+            axis,
+            parsed,
+        });
+    }
+
+    // Complete peer alias table: (reference, lower-cased display alias).
+    let mut peer_aliases: Vec<(String, String)> = projections
+        .iter()
+        .map(|p| (p.reference.clone(), display_alias(&cx, p).trim().to_lowercase()))
+        .collect();
+    for c in &pending {
+        peer_aliases.push((c.reference.clone(), c.alias.trim().to_lowercase()));
+    }
+
+    // Lower each calculation, resolving `[Name]` against all peers EXCEPT itself.
+    let mut lowered_calcs: Vec<(Projection, bool, bool)> = Vec::with_capacity(pending.len());
+    for c in &pending {
+        let proj = lower_calculation(&cx, c.spec, c.reference.clone(), c.ordinal, &c.alias, c.sql.clone(), c.data_type.clone(), c.axis.clone(), &c.parsed, &peer_aliases)?;
+        let has_agg = c.parsed.has_aggregate_functions();
+        let has_win = c.parsed.has_window_functions()
+            || proj.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize));
+        lowered_calcs.push((proj, has_agg, has_win));
+    }
+
+    // Topological sort over calculation-to-calculation `projection_refs`,
+    // refusing cycles `A -> B -> A`, then assign `CalcKind` transitively.
+    let n_calcs = lowered_calcs.len();
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n_calcs];
+    for i in 0..n_calcs {
+        let my_ref = lowered_calcs[i].0.reference.as_str();
+        for r in &lowered_calcs[i].0.projection_refs {
+            let want = r.trim().to_lowercase();
+            // Only treat as a calc dependency if the matching peer (excluding self) is a calculation.
+            let matching_field = projections.iter().any(|p| display_alias(&cx, p).trim().to_lowercase() == want);
+            if matching_field {
+                continue;
+            }
+            if let Some(j) = lowered_calcs.iter().position(|(p, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone())) {
+                if !deps[i].contains(&j) {
+                    deps[i].push(j);
+                }
+            }
+        }
+    }
+    let mut state = vec![0u8; n_calcs]; // 0 = unvisited, 1 = visiting, 2 = done
+    let mut stack: Vec<usize> = Vec::new();
+    let mut topo: Vec<usize> = Vec::with_capacity(n_calcs);
+    fn dfs_calc(
+        u: usize,
+        deps: &[Vec<usize>],
+        calcs: &[(Projection, bool, bool)],
+        state: &mut [u8],
+        stack: &mut Vec<usize>,
+        topo: &mut Vec<usize>,
+    ) -> Result<()> {
+        state[u] = 1;
+        stack.push(u);
+        for &v in &deps[u] {
+            if state[v] == 1 {
+                let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+                let mut cycle: Vec<String> = stack[pos..].iter().map(|&idx| calcs[idx].0.alias.clone().unwrap_or_default()).collect();
+                cycle.push(calcs[v].0.alias.clone().unwrap_or_default());
+                return Err(record_invalid(format!("Circular calculation reference: {}", cycle.join(" -> "))));
+            }
+            if state[v] == 0 {
+                dfs_calc(v, deps, calcs, state, stack, topo)?;
+            }
+        }
+        stack.pop();
+        state[u] = 2;
+        topo.push(u);
+        Ok(())
+    }
+    for i in 0..n_calcs {
+        if state[i] == 0 {
+            dfs_calc(i, &deps, &lowered_calcs, &mut state, &mut stack, &mut topo)?;
+        }
+    }
+    for i in topo {
+        let (_, has_agg, has_win) = lowered_calcs[i];
+        let kind = if has_agg {
+            CalcKind::Aggregate
+        } else {
+            let reads_measure_field = !lowered_calcs[i].0.measure_refs.is_empty();
+            let my_ref = lowered_calcs[i].0.reference.as_str();
+            let reads_measure_peer = lowered_calcs[i].0.projection_refs.iter().any(|r| {
+                let want = r.trim().to_lowercase();
+                if let Some(fp) = projections.iter().find(|p| display_alias(&cx, p).trim().to_lowercase() == want) {
+                    fp.is_measure_like()
+                } else {
+                    lowered_calcs
+                        .iter()
+                        .find(|(p, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone()))
+                        .map(|(p, _, _)| p.is_measure_like())
+                        .unwrap_or(false)
+                }
+            });
+            if has_win || reads_measure_field || reads_measure_peer {
+                CalcKind::PostAgg
+            } else {
+                CalcKind::Dimension
+            }
+        };
+        lowered_calcs[i].0.calc_kind = Some(kind);
+    }
+
+    for (calc, _, _) in lowered_calcs {
+        let ord = calc.ordinal;
+        let at = projections.iter().position(|q| q.ordinal > ord).unwrap_or(projections.len());
         projections.insert(at, calc);
     }
 
@@ -511,7 +665,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
         .collect();
     let measures: Vec<(String, String, String)> = projections
         .iter()
-        .filter(|p| p.field_kind == Some(FieldKind::Measure) || p.is_calculation())
+        .filter(|p| p.is_measure_like())
         .map(|p| {
             let uid = p.field_uid.clone().unwrap_or_default().to_lowercase();
             let name = p
@@ -603,13 +757,13 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
 pub const MAX_TOTAL_LEVELS: usize = 8;
 
 /// A projection a total level can keep or drop: a dimension field, or a
-/// calculation that depends on no measure (a calculated dimension).
-fn is_level_dimension(cx: &Cx, p: &Projection, peers: &[Projection]) -> bool {
+/// `CalcKind::Dimension` calculation.
+fn is_level_dimension(p: &Projection) -> bool {
     if p.is_expansion() || p.is_static {
         return false;
     }
     if p.is_calculation() {
-        !segment_targetable(cx, p, peers)
+        p.calc_kind == Some(CalcKind::Dimension)
     } else {
         p.field_kind == Some(FieldKind::Dimension)
     }
@@ -621,7 +775,7 @@ fn lower_totals(cx: &Cx, spec: Option<&Value>, projections: &[Projection], segme
     if segments.iter().any(|s| s.expanding) {
         return Err(invalid("totals: a query with an expanding segment has no totals yet; its carried columns cannot be named by a level"));
     }
-    let dims: Vec<&Projection> = projections.iter().filter(|p| is_level_dimension(cx, p, projections)).collect();
+    let dims: Vec<&Projection> = projections.iter().filter(|p| is_level_dimension(p)).collect();
     if dims.is_empty() {
         return Err(invalid("totals: the query projects no dimensions, so it is its own grand total"));
     }
@@ -766,7 +920,7 @@ fn lower_field_projection(cx: &Cx, p: &ProjectionSpec, reference: String, ordina
         hidden: p.hidden.unwrap_or(false),
         order_by,
         sql: None,
-        calculation_field_type: None,
+        calc_kind: None,
         calculation_data_type: None,
         dimension_refs: vec![],
         measure_refs: vec![],
@@ -783,39 +937,22 @@ fn lower_field_projection(cx: &Cx, p: &ProjectionSpec, reference: String, ordina
 
 const CALC_DATA_TYPES: [&str; 8] = ["string", "integer", "decimal", "date", "date_time", "boolean", "bigint", "binary"];
 
-fn lower_calculation(cx: &Cx, p: &ProjectionSpec, reference: String, ordinal: i64, peers: &[Projection]) -> Result<Projection> {
-    let alias = p.alias.as_deref().map(str::trim).filter(|a| !a.is_empty()).ok_or_else(|| record_invalid("Alias can't be blank"))?;
-    let sql = p
-        .sql
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| record_invalid(format!("Sql can't be blank (calculation '{alias}')")))?;
-    // Rails normalizes the brackets: `[ Name ]` is `[Name]`.
-    static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\s+").unwrap());
-    static CLOSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+\]").unwrap());
-    let sql = OPEN.replace_all(sql, "[");
-    let sql = CLOSE.replace_all(&sql, "]").into_owned();
-    let data_type = p.data_type.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| "decimal".into());
-    if !CALC_DATA_TYPES.contains(&data_type.as_str()) {
-        return Err(record_invalid(format!("Calculation data type is not included in the list ('{data_type}')")));
-    }
-    let axis = p.axis.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| "row".into());
-    if !AXES.contains(&axis.as_str()) {
-        return Err(invalid(format!("'{axis}' is not a projection axis (row, x, y, series, tip, pivot)")));
-    }
-    // Rails parses a calculation with its default (base) keyword and
-    // aggregate lists and ANSI quoting.
-    let parsed = ParsedExpression::parse(&sql, &cx.reserved, &cx.aggregates, "\"@exp\"");
-    if !parsed.columns.is_empty() {
-        return Err(record_invalid(format!("Sql columns like {} are not permitted in calculations.", parsed.columns.join(","))));
-    }
-    let field_type = if parsed.has_aggregate_functions() { "measure" } else { "dimension" };
-
+#[allow(clippy::too_many_arguments)]
+fn lower_calculation(
+    cx: &Cx,
+    p: &ProjectionSpec,
+    reference: String,
+    ordinal: i64,
+    alias: &str,
+    mut sql: String,
+    data_type: String,
+    axis: String,
+    parsed: &ParsedExpression,
+    peer_aliases: &[(String, String)],
+) -> Result<Projection> {
     // `[Name]@m` and `[Name]@d` name fields; one that misses resolves by
     // near match, and the formula is rewritten to the field's name since
     // the planner substitutes references by name.
-    let mut sql = sql;
     let mut measure_refs = Vec::new();
     for name in &parsed.measure_refs {
         let f = match cx.semantic.field_by_name(name, FieldKind::Measure) {
@@ -844,13 +981,14 @@ fn lower_calculation(cx: &Cx, p: &ProjectionSpec, reference: String, ordinal: i6
         };
         dimension_refs.push(f.uid.clone());
     }
-    // `[Name]` with no suffix: another projection of this query first,
-    // then a field. An alias wins because it is the nearer thing and the
-    // one the author just wrote; `@d`/`@m` is how to insist on the field
-    // when a projection happens to share its name.
+    // `[Name]` with no suffix: any OTHER projection of this query first
+    // (never self — so `alias: "Net Paid", sql: "[Net Paid] * 1.1"` binds to
+    // a peer or the model field), then a semantic field. `@d`/`@m` reaches
+    // past any projection alias to the model field.
     let mut projection_refs = Vec::new();
     for name in &parsed.field_refs {
-        if peers.iter().any(|q| alias_matches(cx, q, name)) {
+        let want = name.trim().to_lowercase();
+        if peer_aliases.iter().any(|(pref, palias)| pref != &reference && *palias == want) {
             // The parser lower-cases the formula, so the reference is lower-case.
             projection_refs.push(name.clone());
             continue;
@@ -900,7 +1038,7 @@ fn lower_calculation(cx: &Cx, p: &ProjectionSpec, reference: String, ordinal: i6
         hidden: p.hidden.unwrap_or(false),
         order_by: lower_order_by(p.order_by.as_deref())?,
         sql: Some(sql),
-        calculation_field_type: Some(field_type.into()),
+        calc_kind: None,
         calculation_data_type: Some(data_type),
         dimension_refs,
         measure_refs,
@@ -1640,7 +1778,7 @@ fn segment_projection(reference: String, f: &Field, ordinal: i64, kind: Projecti
         hidden: false,
         order_by: None,
         sql: None,
-        calculation_field_type: None,
+        calc_kind: None,
         calculation_data_type: None,
         dimension_refs: vec![],
         measure_refs: vec![],
@@ -1674,7 +1812,7 @@ fn measure_projection_for<'p>(cx: &Cx, projections: &'p [Projection], reference:
     if reference.trim().is_empty() {
         return Err(invalid("apply_to: references must be non-empty strings"));
     }
-    let candidates: Vec<&Projection> = projections.iter().filter(|p| segment_targetable(cx, p, projections)).collect();
+    let candidates: Vec<&Projection> = projections.iter().filter(|p| segment_targetable(p)).collect();
     let mut matches: Vec<&Projection> = candidates.iter().copied().filter(|p| alias_matches(cx, p, reference)).collect();
     if matches.is_empty() {
         // Rails `resolve_target_ref`: a measure's name or uid becomes its uid
@@ -1708,25 +1846,9 @@ fn measure_projection_for<'p>(cx: &Cx, projections: &'p [Projection], reference:
     }
 }
 
-/// Rails `Projection#measure?`: a measure field, or a measure calculation.
-fn is_measure(p: &Projection) -> bool {
-    if p.is_calculation() {
-        p.calculation_field_type.as_deref() == Some("measure")
-    } else {
-        p.field_kind == Some(FieldKind::Measure)
-    }
-}
-
-/// Rails `Projection#segment_targetable?`: a plain measure, or a
-/// calculation that depends on measures.
-fn segment_targetable(cx: &Cx, p: &Projection, peers: &[Projection]) -> bool {
-    if p.is_calculation() {
-        p.calculation_field_type.as_deref() == Some("measure")
-            || !p.measure_refs.is_empty()
-            || p.projection_refs.iter().any(|a| peers.iter().any(|q| alias_matches(cx, q, a) && is_measure(q)))
-    } else {
-        p.field_kind == Some(FieldKind::Measure) && !p.is_expansion()
-    }
+/// A plain measure, or an `Aggregate`/`PostAgg` calculation.
+fn segment_targetable(p: &Projection) -> bool {
+    p.is_measure_like()
 }
 
 // --------------------------------------------------------------- to_spec
