@@ -211,7 +211,15 @@ fn resolve_inner<'a>(
         let (projections, filters) = if opts.auto_level_dims {
             // Level the node to the universe: what it cannot reach drops out.
             (
-                q.projections.iter().filter(|p| p.field.map(|f| u.has_field(f.id)).unwrap_or(false) || p.is_carried()).cloned().collect(),
+                q.projections
+                    .iter()
+                    .filter(|p| {
+                        p.field.map(|f| u.has_field(f.id)).unwrap_or(false)
+                            || p.is_carried()
+                            || (p.is_calculation() && p.field_refs.iter().all(|f| u.has_field(f.id)))
+                    })
+                    .cloned()
+                    .collect(),
                 leveled_filters(u, q)?,
             )
         } else {
@@ -401,6 +409,9 @@ fn can_inline_single_universe<'a>(
     measures: &[&'a Field],
     has_auto_includes: bool,
 ) -> bool {
+    if !q.stage2_filters.is_empty() || !q.stage3_filters.is_empty() {
+        return false;
+    }
     let has_postagg = q.projections.iter().any(|p| p.is_calculation() && p.def.calc_kind == Some(CalcKind::PostAgg));
     if !has_postagg {
         return true;

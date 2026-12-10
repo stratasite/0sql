@@ -515,7 +515,7 @@ fn run_plan<'a>(
     phase!("reference", visitors::reference::run(&mut graph, semantic, rquery)?);
     phase!("alias", visitors::alias::run(&mut graph)?);
     phase!("sql", visitors::sql::run(&graph, semantic, rquery)?);
-    let (sql, root_at) = phase!("final_query", visitors::final_query::to_sql(&graph)?);
+    let (sql, root_at) = phase!("final_query", visitors::final_query::to_sql(&graph, rquery)?);
     if let Some(reference) = sql::expr::untranslated_reference(&sql) {
         return Err(Error::Untranslated(format!(
             "the planner left the model reference {reference} untranslated in its SQL. This is a bug in the planner, \

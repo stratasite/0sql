@@ -606,6 +606,8 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
         directly into a single SELECT instead of a redundant CTE + Merge (docs/calculations-redesign.md §6)";
     const NO_GROUPING_MERGE: &str = "Phase 1: identity sum([M]@m) collapses directly to [M]@m and pure-dimension \
         aggregates lift into child aggregations, removing root Merge GROUP BY and max() hacks (docs/calculations-redesign.md §3.2, §5)";
+    const TOP_N_NULLS_LAST: &str = "Phase 4: global top_n ranking by a nullable aggregate emits explicit NULLS LAST \
+        so NULL-valued dimension groups never steal slot #1 on Postgres/DuckDB/Snowflake (docs/calculations-redesign.md §8.2, §8.3)";
     &[
         ("TemporalizerTest#test_yoy_calc_local_ref#1", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
         ("TemporalizerTest#test_yoy_calc_local_ref#1@dev", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
@@ -651,6 +653,18 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
         ("SegmentTest#test_expressions_read_the_unsegmented_copy_when_a_twin_is_segmented#1@dev", ".msr0df3d28 * 2 AS \"DoubleNP\"", NO_GROUPING_MERGE),
         ("TemporalizerTest#test_yoy_measure_is_max-wrapped_when_peer_measure_calc_forces_re-agg#1", ".msref303c1*2 AS \"2x WNP\"", NO_GROUPING_MERGE),
         ("TemporalizerTest#test_yoy_measure_is_max-wrapped_when_peer_measure_calc_forces_re-agg#1@dev", ".msref303c1*2 AS \"2x WNP\"", NO_GROUPING_MERGE),
+        // Phase 4 — Global top_n NULLS LAST on nullable aggregates (6 base cases / 11 with @dev)
+        ("TopNTest#test_top_n_with_measure_specified#1", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("TopNTest#test_top_n_with_measure_specified#1@dev", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("TopNTest#test_top_n_on_product_name_by_store_net_profit_across_multiple_fact_tables#1", "sum(T0.\"ss_net_profit\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("TopNTest#test_top_n_on_product_name_by_store_net_profit_across_multiple_fact_tables#1@dev", "sum(T0.\"ss_net_profit\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("SegmentTest#test_a_segment_and_a_foreign-dimension_ranking_intersect_independently#1", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("SegmentTest#test_a_segment_and_a_foreign-dimension_ranking_intersect_independently#1@dev", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("SegmentTest#test_top_n_criteria_inside_a_segment_rank_its_population#1", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("SegmentTest#test_top_n_criteria_inside_a_segment_rank_its_population#1@dev", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("SegmentTest#test_top_n_ranks_globally_and_intersects_the_segment#1", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("SegmentTest#test_top_n_ranks_globally_and_intersects_the_segment#1@dev", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("ZsqlRegressionsTest#test_snapshot_top_n_ranks_at_the_snapshot#1", "sum(T0.\"inv_quantity_on_hand\") desc NULLS LAST", TOP_N_NULLS_LAST),
     ]
 };
 

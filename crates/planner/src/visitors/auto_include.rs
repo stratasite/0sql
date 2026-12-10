@@ -170,6 +170,9 @@ fn apply_one<'a>(
         extras: Default::default(),
         internal: Default::default(),
         segments: vec![],
+        stage1_alias_filters: vec![],
+        stage2_filters: vec![],
+        stage3_filters: vec![],
     };
 
     let opts = Options {

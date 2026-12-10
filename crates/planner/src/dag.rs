@@ -299,6 +299,18 @@ pub struct ExtraWhereClause<'a> {
     pub fields: Vec<&'a Field>,
 }
 
+/// Partitioned / Bottom-N / tie-aware `top_n` ranking filter wrapping an inner
+/// aggregation at exact grain `partition_by ∪ {ranked_dim}` (§8.2).
+#[derive(Debug, Clone)]
+pub struct RankFilter {
+    pub partition_pids: Vec<usize>,
+    pub ranked_dim_pid: usize,
+    pub metric_pid: usize,
+    pub direction: zsql_spec::OrderBy,
+    pub with_ties: bool,
+    pub limit: String,
+}
+
 #[derive(Debug)]
 pub struct Node<'a> {
     pub id: NodeId,
@@ -325,6 +337,9 @@ pub struct Node<'a> {
     pub filter_tree: Option<crate::resolved::FilledTree>,
     /// Extra SQL WHERE clauses pushed into this node (e.g. from Rule 4c predicates).
     pub extra_where: Vec<ExtraWhereClause<'a>>,
+    /// When set on a strategy `Merge` node, renders a windowed `ROW_NUMBER()`/`RANK()`
+    /// filter CTE for partitioned / Bottom-N / tie-aware `top_n` (§8.2).
+    pub rank_filter: Option<RankFilter>,
     pub inputs: Vec<NodeId>,
     pub outputs: Vec<NodeId>,
     pub should_group_by: Option<bool>,
@@ -375,6 +390,7 @@ impl<'a> Node<'a> {
             filters: filters.into_iter().map(Filtered::new).collect(),
             filter_tree: None,
             extra_where: vec![],
+            rank_filter: None,
             inputs: vec![],
             outputs: vec![],
             should_group_by: None,
@@ -593,6 +609,25 @@ impl<'a> Node<'a> {
             if matches!(self.purpose, Some("lod_entity" | "lod_shifted")) {
                 s.push_str(&format!("\ntransform: {t}"));
             }
+        }
+        if let Some(rf) = &self.rank_filter {
+            let pid_id = |pid: usize| -> String {
+                self.plain_inputs()
+                    .first()
+                    .and_then(|&inp| graph.nodes[inp].projected(pid))
+                    .map(|p| p.identity())
+                    .unwrap_or_default()
+            };
+            let parts: Vec<String> = rf.partition_pids.iter().map(|&pid| pid_id(pid)).collect();
+            s.push_str(&format!(
+                "\nrank_filter: [{}]:{}:{}:{}:{}:{}",
+                parts.join(","),
+                pid_id(rf.ranked_dim_pid),
+                pid_id(rf.metric_pid),
+                rf.direction.sql(),
+                rf.with_ties,
+                rf.limit
+            ));
         }
         if let Some(o) = &self.owner {
             s.push_str(&o.identity);

@@ -43,7 +43,8 @@ pub mod fuzzy;
 pub mod query;
 pub mod spec;
 pub use query::{
-    CalcKind, Decorator, DecoratorKind, Filter, Level, Link, LinkMode, LinkTarget, Lod, LodDim, LodKind, LodQueryFilters, Operand,
-    OrderBy, PairDedupe, Projection, ProjectionKind, Query, Segment, Tree,
+    filter_stage, projection_filter_stage, CalcKind, Decorator, DecoratorKind, Filter, FilterStage, Level, Link, LinkMode, LinkTarget,
+    Lod, LodDim, LodKind, LodQueryFilters, NullsOrder, Operand, OrderBy, PairDedupe, Projection, ProjectionKind, Query, QueryOrderBy,
+    Segment, Tree,
 };
 pub use spec::{lower, resolve_field, Error, Spec};

@@ -115,12 +115,26 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
         }
     }
 
-    // 2. Drop the filters that involve a measure.
-    let involves_measure = |f: &Filter| {
+    // 2. Drop filters that run post-aggregation or post-window (Stage 2 / Stage 3,
+    //    including semantic measure filters and PostAgg / temporalize / contribute /
+    //    window alias filters), plus Stage-1 alias filters targeting a dropped dim.
+    //    Global and partitioned `top_n` filters are Stage 1 and survive all total levels!
+    let names: Vec<&str> = aggregates.iter().map(String::as_str).collect();
+    let is_dropped_at_level = |f: &Filter| -> bool {
+        if f.predicate == zsql_semantic::Predicate::TopN {
+            return false;
+        }
+        let st = zsql_spec::filter_stage(f, &query.projections, &names);
+        if st > zsql_spec::FilterStage::PreAgg {
+            return true;
+        }
+        if let Some(pref) = &f.target_projection {
+            return level.drop.contains(pref);
+        }
         f.field_kind == Some(FieldKind::Measure)
             || [&f.value_field, &f.value_end_field].iter().any(|o| o.as_ref().map(|o| o.field_kind == FieldKind::Measure).unwrap_or(false))
     };
-    let mut dropped_refs: Vec<String> = query.filters.iter().filter(|f| involves_measure(f)).map(|f| f.reference.clone()).collect();
+    let mut dropped_refs: Vec<String> = query.filters.iter().filter(|f| is_dropped_at_level(f)).map(|f| f.reference.clone()).collect();
     if let Some(tree) = query.filter_tree.take() {
         query.filter_tree = match prune(tree, &|r| dropped_refs.iter().any(|d| d == r)) {
             Pruned::Keep(t) => Some(t),
@@ -153,7 +167,6 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
     let has_date_filter =
         query.filters.iter().any(|f| semantic.field_by_uid(&f.field_uid, f.field_kind).map(Field::is_date).unwrap_or(false));
     let keeps_date = field_dims.iter().any(|x| is_date(x) && level.keep.contains(&x.reference));
-    let names: Vec<&str> = aggregates.iter().map(String::as_str).collect();
 
     // Simplify `lod: exclude` when excluded dimensions are already dropped by
     // this level (§7: exclude simplifies at coarser levels).
@@ -180,7 +193,20 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
                     DecoratorKind::Window => {
                         let mut uids = d.strs("partition_refs");
                         uids.extend(d.map("order_by").into_iter().map(|(k, _)| k));
-                        reads_dropped(uids)
+                        if let Some(Value::Array(items)) = d.attrs.get("order_by") {
+                            for item in items {
+                                if let Some(f) = item.get("field").and_then(Value::as_str) {
+                                    uids.push(f.to_string());
+                                }
+                            }
+                        }
+                        uids.iter().any(|u| {
+                            if let Some(pref) = u.strip_prefix("proj:") {
+                                removed.iter().any(|r| r == pref)
+                            } else {
+                                dropped_uids.contains(&u.as_str())
+                            }
+                        })
                     }
                     DecoratorKind::Contribute => reads_dropped(d.strs("partition_refs")),
                     DecoratorKind::Temporalize => {
@@ -211,6 +237,7 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
     let removed_names: Vec<String> =
         detail.projections.iter().filter(|p| removed.contains(&p.reference)).map(|p| column(p).trim().to_lowercase()).collect();
     query.projections.retain(|p| !removed.contains(&p.reference));
+    query.order_by.retain(|ob| !removed.contains(&ob.projection_ref));
     if !query.projections.iter().any(|p| !p.hidden) {
         return Err(Error::Resolution(format!(
             "totals: the level [{}] leaves nothing to compute: {} cannot be computed without the dimensions it drops",

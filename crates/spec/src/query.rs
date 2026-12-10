@@ -43,6 +43,40 @@ impl OrderBy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
+impl NullsOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NullsOrder::First => "first",
+            NullsOrder::Last => "last",
+        }
+    }
+}
+
+/// Deterministic 3-stage filter placement (§8.1):
+/// - `PreAgg` (Stage 1): WHERE + global/partitioned `top_n` + Dimension / `lod: "row"` / `lod: fixed` dim filters
+/// - `PostAgg` (Stage 2): HAVING / post-merge WHERE (semantic measures, non-window PostAgg, temporalize, contribute, LOD measures)
+/// - `PostWindow` (Stage 3): outer wrapper WHERE (window decorators or calculations with `OVER (...)`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FilterStage {
+    PreAgg = 1,
+    PostAgg = 2,
+    PostWindow = 3,
+}
+
+/// Top-level `order_by` entry decoupling sort priority from projection display order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryOrderBy {
+    pub projection_ref: String,
+    pub dir: OrderBy,
+    pub nulls: Option<NullsOrder>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoratorKind {
     Truncate,
     Extract,
@@ -301,6 +335,17 @@ pub struct Filter {
     pub value_field: Option<Operand>,
     /// `between`'s upper bound, as a field; set exactly when `value_field` is.
     pub value_end_field: Option<Operand>,
+    /// When set, this filter targets the named projection alias (`Projection.reference`)
+    /// rather than a semantic model field directly (§8.1).
+    pub target_projection: Option<String>,
+    /// Partition dimensions for partitioned `top_n` (`partition_by`, §8.2).
+    pub partition_by: Vec<String>,
+    /// Sort direction for `top_n` (`None` / `Desc` = Top-N; `Asc` = Bottom-N).
+    pub top_n_direction: Option<OrderBy>,
+    /// When true, `top_n` uses `RANK()` instead of `ROW_NUMBER()` with deterministic tiebreak.
+    pub top_n_with_ties: bool,
+    /// When `top_n_measure` names a calculation projection alias instead of a semantic measure.
+    pub top_n_measure_proj: Option<String>,
     /// Position among the query's filters, so the WHERE clause order is
     /// the order the spec listed them in.
     pub ordinal: i64,
@@ -313,6 +358,67 @@ impl Filter {
     pub fn is_comparison(&self) -> bool {
         self.value_field.is_some()
     }
+    /// Whether either side of this filter targets a projection alias.
+    pub fn is_alias_filter(&self) -> bool {
+        self.target_projection.is_some()
+            || self.value_field.as_ref().is_some_and(|o| o.target_projection.is_some())
+            || self.value_end_field.as_ref().is_some_and(|o| o.target_projection.is_some())
+    }
+    /// Whether this `top_n` filter uses partitioned / bottom-N / ties / calc-measure mode.
+    pub fn is_extended_top_n(&self) -> bool {
+        self.predicate == Predicate::TopN
+            && (!self.partition_by.is_empty()
+                || self.top_n_direction == Some(OrderBy::Asc)
+                || self.top_n_with_ties
+                || self.top_n_measure_proj.is_some())
+    }
+}
+
+/// Deterministic stage of a projection when targeted by an alias filter.
+pub fn projection_filter_stage(p: &Projection, aggregates: &[&str]) -> FilterStage {
+    if p.decorators.iter().any(|d| d.kind == DecoratorKind::Window)
+        || (p.is_calculation() && p.sql.as_deref().is_some_and(|s| crate::expr::analyze_aggregates(s, aggregates, "\"@exp\"").1))
+    {
+        return FilterStage::PostWindow;
+    }
+    if p.is_measure_like() {
+        FilterStage::PostAgg
+    } else {
+        FilterStage::PreAgg
+    }
+}
+
+/// Deterministic stage of a single filter leaf.
+pub fn filter_stage(f: &Filter, projections: &[Projection], aggregates: &[&str]) -> FilterStage {
+    let lhs = if f.predicate == Predicate::TopN {
+        FilterStage::PreAgg
+    } else if let Some(pref) = &f.target_projection {
+        projections
+            .iter()
+            .find(|p| p.reference == *pref)
+            .map(|p| projection_filter_stage(p, aggregates))
+            .unwrap_or(FilterStage::PostAgg)
+    } else if f.field_kind == Some(FieldKind::Measure) {
+        FilterStage::PostAgg
+    } else {
+        FilterStage::PreAgg
+    };
+    let op_stage = |o: &Operand| -> FilterStage {
+        if let Some(pref) = &o.target_projection {
+            projections
+                .iter()
+                .find(|p| p.reference == *pref)
+                .map(|p| projection_filter_stage(p, aggregates))
+                .unwrap_or(FilterStage::PostAgg)
+        } else if o.field_kind == FieldKind::Measure {
+            FilterStage::PostAgg
+        } else {
+            FilterStage::PreAgg
+        }
+    };
+    let rhs1 = f.value_field.as_ref().map(op_stage).unwrap_or(FilterStage::PreAgg);
+    let rhs2 = f.value_end_field.as_ref().map(op_stage).unwrap_or(FilterStage::PreAgg);
+    lhs.max(rhs1).max(rhs2)
 }
 
 /// A field on the value side of a filter.
@@ -320,6 +426,8 @@ impl Filter {
 pub struct Operand {
     pub field_uid: String,
     pub field_kind: FieldKind,
+    /// When set, this operand targets the named projection alias (`Projection.reference`).
+    pub target_projection: Option<String>,
 }
 
 /// A filter logic tree: `and`/`or` groups over filter refs.
@@ -408,6 +516,8 @@ pub struct Query {
     /// Total levels: the same question with some dimensions dropped. See
     /// docs/totals.md.
     pub totals: Vec<Level>,
+    /// Top-level `order_by` list decoupling sort priority from projection display order.
+    pub order_by: Vec<QueryOrderBy>,
 }
 
 /// One total level: the dimension projections it keeps; the rest of the
@@ -438,6 +548,7 @@ impl Query {
             segments: vec![],
             corrections: vec![],
             totals: vec![],
+            order_by: vec![],
         }
     }
 }

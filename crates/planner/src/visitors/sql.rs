@@ -26,6 +26,9 @@ struct Ctx<'g, 'a> {
 fn node_to_sql<'a>(graph: &Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>, id: NodeId) -> Result<String> {
     let cx = Ctx { graph, semantic, q };
     let node = &graph.nodes[id];
+    if let Some(rf) = &node.rank_filter {
+        return render_rank_filter(&cx, node, rf);
+    }
     let mut sql = Builder::new();
 
     {
@@ -61,6 +64,24 @@ fn node_to_sql<'a>(graph: &Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
             }
             sql.r#where(substitute_refs(&ew.sql, &pairs));
         }
+        // Stage-1 alias filters on main Aggregation / Query nodes (never on helper CTEs).
+        if !node.is_merge() && node.purpose.is_none() && node.owner.is_none() {
+            for tree in &q.stage1_alias_filters {
+                if node_covers_stage_tree(node, tree) {
+                    if let Some(cond) = render_stage_tree_on_node(&cx, node, tree)? {
+                        sql.r#where(cond);
+                    }
+                }
+            }
+        }
+        // Stage-2 alias & mixed-stage OR filters on root Merge (post-agg, pre-window!).
+        if node.is_merge() && node.is_root() {
+            for tree in &q.stage2_filters {
+                if let Some(cond) = render_stage_tree_on_node(&cx, node, tree)? {
+                    sql.r#where(cond);
+                }
+            }
+        }
     }
 
     if node.group_by() || q.db_setting_bool("force_group_by") {
@@ -94,13 +115,36 @@ fn node_to_sql<'a>(graph: &Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
         }
     }
 
-    if node.order_by() {
-        for p in node.projections.iter().filter(|p| p.proj.def.order_by.is_some()) {
-            let mut order_sql = projection_to_sql(&cx, p, node)?;
-            if reaggregate_wrap(&cx, p, node) {
-                order_sql = format!("max({order_sql})");
+    // Suppress ORDER BY on root when Stage-3 outer wrapper will own ORDER BY.
+    let defer_order_to_stage3 = node.is_root() && !q.stage3_filters.is_empty();
+    if !defer_order_to_stage3 {
+        if node.is_root() && !q.def.order_by.is_empty() {
+            for ob in &q.def.order_by {
+                if let Some(p) = find_node_projection_by_ref(node, &ob.projection_ref) {
+                    let mut order_sql = projection_to_sql(&cx, p, node)?;
+                    if reaggregate_wrap(&cx, p, node) {
+                        order_sql = format!("max({order_sql})");
+                    }
+                    if let Some(nulls) = ob.nulls {
+                        sql.order_raw(graph.dialect.order_by_nulls(&order_sql, ob.dir.sql(), nulls == zsql_spec::NullsOrder::First)?);
+                    } else {
+                        sql.order(order_sql, ob.dir.sql());
+                    }
+                }
             }
-            sql.order(order_sql, p.proj.def.order_by.unwrap().sql());
+        } else if node.order_by() {
+            for p in node.projections.iter().filter(|p| p.proj.def.order_by.is_some()) {
+                let mut order_sql = projection_to_sql(&cx, p, node)?;
+                if reaggregate_wrap(&cx, p, node) {
+                    order_sql = format!("max({order_sql})");
+                }
+                let dir = p.proj.def.order_by.unwrap().sql();
+                if let Some(nulls) = p.proj.order_by_nulls {
+                    sql.order_raw(graph.dialect.order_by_nulls(&order_sql, dir, nulls == zsql_spec::NullsOrder::First)?);
+                } else {
+                    sql.order(order_sql, dir);
+                }
+            }
         }
     }
 
@@ -368,7 +412,7 @@ fn apply_strategy<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, parent: &Node<'a>, st
             sql.from(entry);
         }
         crate::dag::StrategyKind::SegmentByJoinKeys { limit } => {
-            let is_top_n = limit.is_some();
+            let is_top_n = limit.is_some() || child.rank_filter.is_some();
             if let Some(n) = limit {
                 *child.limit.borrow_mut() = Some(n.clone());
             }
@@ -683,7 +727,7 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
     let aggregate_terms = node.group_by() && cx.graph.dialect.get("window_terms_need_aggregate").and_then(|v| v.as_bool()).unwrap_or(false);
     let term = |x: &Projected<'a>| -> Result<String> {
         let sql = projection_to_sql(cx, x, node)?;
-        Ok(if aggregate_terms { format!("max({sql})") } else { sql })
+        Ok(if aggregate_terms && x.is_dimension() { format!("max({sql})") } else { sql })
     };
     let partition_refs = d.strs("partition_refs");
     let auto_partition = partition_refs.iter().any(|r| r == "-1");
@@ -697,22 +741,62 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
             partitions.push(term(x)?);
         }
     } else if !partition_refs.is_empty() {
-        for x in node.projections.iter().filter(|x| x.proj.def.field_uid.as_ref().map(|u| partition_refs.contains(u)).unwrap_or(false)) {
-            partitions.push(term(x)?);
+        for r in &partition_refs {
+            if let Some(pref) = r.strip_prefix("proj:") {
+                if let Some(x) = find_node_projection_by_ref(node, pref) {
+                    partitions.push(term(x)?);
+                }
+            } else if let Some(x) = node.projections.iter().find(|x| x.proj.def.field_uid.as_deref() == Some(r.as_str())) {
+                partitions.push(term(x)?);
+            }
         }
     }
-    let order_by = d.map("order_by");
-    let mut orders = Vec::new();
-    if let Some((_, dir)) = order_by.iter().find(|(k, _)| k == "-1") {
-        let dates: Vec<&Projected<'a>> = node.projections.iter().filter(|x| x.field().map(|f| f.is_date()).unwrap_or(false)).collect();
-        if let Some(dt) = dates.iter().find(|x| x.proj.def.axis == "x").or(dates.first()) {
-            let direction = if dir == "desc" { " desc" } else { "" };
-            orders.push(format!("{}{}", term(dt)?, direction));
+    let resolve_order_proj = |key: &str| -> Option<&Projected<'a>> {
+        if let Some(pref) = key.strip_prefix("proj:") {
+            find_node_projection_by_ref(node, pref)
+        } else {
+            node.projections.iter().find(|x| x.proj.def.field_uid.as_deref() == Some(key))
         }
-    } else if !order_by.is_empty() {
-        for x in node.projections.iter() {
-            if let Some((_, dir)) = x.proj.def.field_uid.as_ref().and_then(|u| order_by.iter().find(|(k, _)| k == u)) {
-                orders.push(format!("{} {}", term(x)?, dir));
+    };
+    let mut orders = Vec::new();
+    if let Some(serde_json::Value::Array(items)) = d.attrs.get("order_by") {
+        for item in items {
+            let Some(obj) = item.as_object() else { continue };
+            let key = obj.get("field").and_then(serde_json::Value::as_str).unwrap_or("");
+            let dir = obj.get("dir").and_then(serde_json::Value::as_str).unwrap_or("asc");
+            let nulls = obj.get("nulls").and_then(serde_json::Value::as_str);
+            let expr_sql = if key == "-1" {
+                let dates: Vec<&Projected<'a>> = node.projections.iter().filter(|x| x.field().map(|f| f.is_date()).unwrap_or(false)).collect();
+                match dates.iter().find(|x| x.proj.def.axis == "x").or(dates.first()) {
+                    Some(dt) => term(dt)?,
+                    None => continue,
+                }
+            } else if let Some(x) = resolve_order_proj(key) {
+                term(x)?
+            } else {
+                continue;
+            };
+            if let Some(n) = nulls {
+                orders.push(cx.graph.dialect.order_by_nulls(&expr_sql, dir, n == "first")?);
+            } else {
+                orders.push(format!("{expr_sql} {dir}"));
+            }
+        }
+    } else {
+        let order_by = d.map("order_by");
+        if let Some((_, dir)) = order_by.iter().find(|(k, _)| k == "-1") {
+            let dates: Vec<&Projected<'a>> = node.projections.iter().filter(|x| x.field().map(|f| f.is_date()).unwrap_or(false)).collect();
+            if let Some(dt) = dates.iter().find(|x| x.proj.def.axis == "x").or(dates.first()) {
+                let direction = if dir == "desc" { " desc" } else { "" };
+                orders.push(format!("{}{}", term(dt)?, direction));
+            }
+        } else if !order_by.is_empty() {
+            // Preserve projection-order matching for legacy map form when keys are field uids,
+            // and also handle `proj:` keys for measure/calc targets.
+            for (k, dir) in &order_by {
+                if let Some(x) = resolve_order_proj(k) {
+                    orders.push(format!("{} {}", term(x)?, dir));
+                }
             }
         }
     }
@@ -737,11 +821,12 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
             supplied_order = true;
         }
     }
-    // An ORDER BY with no frame means "from the start of the partition to
-    // this row", so LAST_VALUE over it answers with the row it is on. Where
-    // the order above is ours rather than the author's, say the frame we
-    // meant: the whole partition, in that order.
-    let whole_partition = supplied_order && matches!(function, "first_value" | "last_value");
+    // `last_value` with ORDER BY always defaults to RANGE BETWEEN UNBOUNDED PRECEDING
+    // AND CURRENT ROW in SQL (returning the current row!), so emit the full partition
+    // frame whenever `last_value` has an ORDER BY unless an explicit `frame` or `moving`
+    // mode overrides it (§8.3).
+    let whole_partition =
+        (supplied_order && function == "first_value") || (function == "last_value" && !orders.is_empty());
     let mut win = format!("{call} OVER (");
     if !partitions.is_empty() {
         win.push_str(&format!("PARTITION BY {}", partitions.join(", ")));
@@ -749,13 +834,43 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
     if !orders.is_empty() {
         win.push_str(&format!(" ORDER BY {}", orders.join(", ")));
     }
-    if d.str("mode") == Some("moving") {
+    if let Some(frame_obj) = d.attrs.get("frame").and_then(serde_json::Value::as_object) {
+        let unit = frame_obj.get("unit").and_then(serde_json::Value::as_str).unwrap_or("rows").to_uppercase();
+        let start = format_frame_bound(frame_obj.get("start"));
+        let end = format_frame_bound(frame_obj.get("end"));
+        win.push_str(&format!(" {unit} BETWEEN {start} AND {end}"));
+    } else if d.str("mode") == Some("moving") {
         win.push_str(&format!(" ROWS BETWEEN {} PRECEDING AND CURRENT ROW", d.int("size").unwrap_or(0)));
     } else if whole_partition {
         win.push_str(" ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING");
     }
     win.push(')');
     Ok(win)
+}
+
+fn format_frame_bound(v: Option<&serde_json::Value>) -> String {
+    let Some(v) = v else { return "CURRENT ROW".into() };
+    if let Some(n) = v.as_i64() {
+        return match n.cmp(&0) {
+            std::cmp::Ordering::Less => format!("{} PRECEDING", -n),
+            std::cmp::Ordering::Equal => "CURRENT ROW".into(),
+            std::cmp::Ordering::Greater => format!("{n} FOLLOWING"),
+        };
+    }
+    let s = v.as_str().unwrap_or("current_row").trim().to_ascii_lowercase();
+    if let Ok(n) = s.parse::<i64>() {
+        return match n.cmp(&0) {
+            std::cmp::Ordering::Less => format!("{} PRECEDING", -n),
+            std::cmp::Ordering::Equal => "CURRENT ROW".into(),
+            std::cmp::Ordering::Greater => format!("{n} FOLLOWING"),
+        };
+    }
+    match s.as_str() {
+        "unbounded_preceding" | "unbounded preceding" => "UNBOUNDED PRECEDING".into(),
+        "current_row" | "current row" => "CURRENT ROW".into(),
+        "unbounded_following" | "unbounded following" => "UNBOUNDED FOLLOWING".into(),
+        other => other.to_uppercase(),
+    }
 }
 
 /// Truncate and extract are intermediate-pass decorators.
@@ -1290,4 +1405,329 @@ fn lower_sql(cx: &Ctx, sql: &str, field: &Field) -> Result<String> {
         return Ok(cx.graph.dialect.lower_case(sql)?);
     }
     Ok(sql.to_string())
+}
+
+// ------------------------------------------------------------------ Phase 4: RankFilter & Stage 1/2/3 alias filters
+
+fn render_rank_filter<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, rf: &crate::dag::RankFilter) -> Result<String> {
+    let input = node
+        .plain_inputs()
+        .first()
+        .copied()
+        .ok_or_else(|| Error::Resolution("rank_filter node has no input".into()))?;
+    let in_node = &cx.graph.nodes[input];
+    let in_cte = in_node.alias(cx.graph);
+    let in_alias = node.table_alias(AliasKey::Node(input), in_node.kind.alias_letter());
+
+    let col_on_in = |pid: usize| -> Result<String> {
+        in_node
+            .projected(pid)
+            .map(|p| p.alias.clone())
+            .ok_or_else(|| Error::Resolution(format!("rank_filter missing column pid {pid} on input")))
+    };
+
+    let mut key_cols: Vec<String> = Vec::new();
+    let mut part_exprs: Vec<String> = Vec::new();
+    for &pid in &rf.partition_pids {
+        let col = col_on_in(pid)?;
+        part_exprs.push(format!("{in_alias}.{col}"));
+        key_cols.push(col);
+    }
+    let ranked_col = col_on_in(rf.ranked_dim_pid)?;
+    key_cols.push(ranked_col.clone());
+    let metric_col = col_on_in(rf.metric_pid)?;
+
+    let rn_fn = if rf.with_ties { "RANK()" } else { "ROW_NUMBER()" };
+    let part_clause = if part_exprs.is_empty() {
+        String::new()
+    } else {
+        format!("PARTITION BY {} ", part_exprs.join(", "))
+    };
+    let dir_sql = rf.direction.sql().to_uppercase();
+    let metric_order = cx.graph.dialect.order_by_nulls(&format!("{in_alias}.{metric_col}"), &dir_sql, false)?;
+    let tiebreak = if rf.with_ties { String::new() } else { format!(", {in_alias}.{ranked_col} ASC") };
+
+    let outer_select: Vec<String> = node
+        .projections
+        .iter()
+        .map(|p| {
+            let src = col_on_in(p.proj.pid).unwrap_or_else(|_| p.alias.clone());
+            format!("__ranked.{src} AS \"{}\"", p.alias)
+        })
+        .collect();
+    let inner_select: Vec<String> = key_cols.iter().map(|c| format!("{in_alias}.{c} AS \"{c}\"")).collect();
+
+    Ok(format!(
+        "SELECT\n\t{}\nFROM (\n\tSELECT\n\t\t{},\n\t\t{rn_fn} OVER ({part_clause}ORDER BY {metric_order}{tiebreak}) AS __rn\n\tFROM {in_cte} {in_alias}\n) __ranked\nWHERE __ranked.__rn <= {}",
+        outer_select.join(",\n\t"),
+        inner_select.join(",\n\t\t"),
+        rf.limit
+    ))
+}
+
+fn find_node_projection_by_ref<'n, 'a>(node: &'n Node<'a>, pref: &str) -> Option<&'n Projected<'a>> {
+    node.projections.iter().find(|p| {
+        p.proj.def.reference == pref
+            || p.proj.source().is_some_and(|s| s.def.reference == pref)
+    })
+}
+
+fn find_node_projection_by_pid<'n, 'a>(node: &'n Node<'a>, pid: usize) -> Option<&'n Projected<'a>> {
+    node.projections
+        .iter()
+        .find(|p| p.proj.pid == pid || p.proj.source().is_some_and(|s| s.pid == pid))
+}
+
+fn node_covers_stage_tree(node: &Node, tree: &crate::resolved::StageTree) -> bool {
+    match tree {
+        crate::resolved::StageTree::Group(_, kids) => kids.iter().all(|k| node_covers_stage_tree(node, k)),
+        crate::resolved::StageTree::Leaf(sf) => {
+            let has_leaf = |leaf: &crate::resolved::StageLeaf| match leaf {
+                crate::resolved::StageLeaf::Proj(p) => find_node_projection_by_pid(node, p.pid).is_some(),
+                crate::resolved::StageLeaf::Field(f) => {
+                    node.field_refs.contains_key(&RefKey::Field(f.id))
+                        || node.projections.iter().any(|p| p.field().map(|x| x.id == f.id).unwrap_or(false))
+                }
+            };
+            has_leaf(&sf.target) && sf.others.iter().all(has_leaf)
+        }
+    }
+}
+
+fn stage_leaf_data_type(leaf: &crate::resolved::StageLeaf) -> Option<DataType> {
+    match leaf {
+        crate::resolved::StageLeaf::Field(f) => f.data_type,
+        crate::resolved::StageLeaf::Proj(p) => {
+            if p.is_calculation() {
+                p.def.calculation_data_type.as_deref().and_then(DataType::from_name).or(Some(DataType::Decimal))
+            } else if p.def.decorators.iter().any(|d| d.kind == DecoratorKind::Window) {
+                Some(DataType::Decimal)
+            } else if p.def.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Contribute | DecoratorKind::Temporalize)) {
+                Some(DataType::Decimal)
+            } else if let Some(ex) = p.def.decorators.iter().find(|d| d.kind == DecoratorKind::Extract) {
+                match ex.str("extract").unwrap_or("") {
+                    "day_name" | "month_name" => Some(DataType::String),
+                    _ => Some(DataType::Integer),
+                }
+            } else {
+                p.field.and_then(|f| f.data_type)
+            }
+        }
+    }
+}
+
+fn stage_leaf_sql_on_node<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, leaf: &crate::resolved::StageLeaf<'a>) -> Result<String> {
+    match leaf {
+        crate::resolved::StageLeaf::Proj(p) => {
+            let projected = find_node_projection_by_pid(node, p.pid).ok_or_else(|| {
+                Error::Resolution(format!("Filter target projection '{}' is not materialized on this node", p.alias()))
+            })?;
+            projection_to_sql(cx, projected, node)
+        }
+        crate::resolved::StageLeaf::Field(f) => {
+            if let Some(p) = node.projections.iter().find(|p| !p.is_calculation() && p.field().map(|x| x.id == f.id).unwrap_or(false)) {
+                projection_to_sql(cx, p, node)
+            } else if let Some(r) = node.field_refs.get(&RefKey::Field(f.id)) {
+                ref_to_sql_any(cx, r, node)
+            } else {
+                Err(Error::Resolution(format!("Filter field '{}' is not available on this node", f.name)))
+            }
+        }
+    }
+}
+
+fn render_stage_tree_on_node<'a>(
+    cx: &Ctx<'_, 'a>,
+    node: &Node<'a>,
+    tree: &crate::resolved::StageTree<'a>,
+) -> Result<Option<String>> {
+    match tree {
+        crate::resolved::StageTree::Group(op, kids) => {
+            let mut parts = Vec::new();
+            for k in kids {
+                if let Some(s) = render_stage_tree_on_node(cx, node, k)? {
+                    parts.push(s);
+                }
+            }
+            if parts.is_empty() {
+                Ok(None)
+            } else if parts.len() == 1 {
+                Ok(Some(parts.remove(0)))
+            } else {
+                Ok(Some(format!("({})", parts.join(&format!(" {} ", op.to_uppercase())))))
+            }
+        }
+        crate::resolved::StageTree::Leaf(sf) => {
+            let lhs_sql = stage_leaf_sql_on_node(cx, node, &sf.target)?;
+            let dt = stage_leaf_data_type(&sf.target);
+            let other_sqls: Vec<String> = sf
+                .others
+                .iter()
+                .map(|o| stage_leaf_sql_on_node(cx, node, o))
+                .collect::<Result<_>>()?;
+            render_stage_predicate(&cx.graph.dialect, &lhs_sql, dt, &sf.def, &other_sqls).map(Some)
+        }
+    }
+}
+
+/// Renders Stage-3 post-window filters against the quoted output column aliases of `root`.
+pub fn render_stage3_where(graph: &Graph, q: &ResolvedQuery) -> Result<Vec<String>> {
+    let root = &graph.nodes[graph.root()];
+    let mut out = Vec::new();
+    for tree in &q.stage3_filters {
+        if let Some(s) = render_stage3_tree(graph, root, tree)? {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+fn stage3_leaf_col(graph: &Graph, root: &Node, leaf: &crate::resolved::StageLeaf) -> Result<String> {
+    let alias = match leaf {
+        crate::resolved::StageLeaf::Proj(p) => find_node_projection_by_pid(root, p.pid)
+            .map(|x| x.alias.clone())
+            .unwrap_or_else(|| p.alias()),
+        crate::resolved::StageLeaf::Field(f) => root
+            .projections
+            .iter()
+            .find(|x| !x.is_calculation() && x.field().map(|xf| xf.id == f.id).unwrap_or(false))
+            .map(|x| x.alias.clone())
+            .ok_or_else(|| Error::Resolution(format!("Stage-3 filter field '{}' is not projected by the query", f.name)))?,
+    };
+    Ok(graph.dialect.quote(&alias)?)
+}
+
+fn render_stage3_tree(graph: &Graph, root: &Node, tree: &crate::resolved::StageTree) -> Result<Option<String>> {
+    match tree {
+        crate::resolved::StageTree::Group(op, kids) => {
+            let mut parts = Vec::new();
+            for k in kids {
+                if let Some(s) = render_stage3_tree(graph, root, k)? {
+                    parts.push(s);
+                }
+            }
+            if parts.is_empty() {
+                Ok(None)
+            } else if parts.len() == 1 {
+                Ok(Some(parts.remove(0)))
+            } else {
+                Ok(Some(format!("({})", parts.join(&format!(" {} ", op.to_uppercase())))))
+            }
+        }
+        crate::resolved::StageTree::Leaf(sf) => {
+            let lhs = stage3_leaf_col(graph, root, &sf.target)?;
+            let dt = stage_leaf_data_type(&sf.target);
+            let others: Vec<String> = sf.others.iter().map(|o| stage3_leaf_col(graph, root, o)).collect::<Result<_>>()?;
+            render_stage_predicate(&graph.dialect, &lhs, dt, &sf.def, &others).map(Some)
+        }
+    }
+}
+
+/// Renders Stage-3 outer ORDER BY clauses referencing quoted output column aliases of `root`.
+pub fn render_stage3_order_by(graph: &Graph, q: &ResolvedQuery) -> Result<Vec<String>> {
+    let root = &graph.nodes[graph.root()];
+    let mut out = Vec::new();
+    if !q.def.order_by.is_empty() {
+        for ob in &q.def.order_by {
+            if let Some(p) = find_node_projection_by_ref(root, &ob.projection_ref) {
+                let col = graph.dialect.quote(&p.alias)?;
+                if let Some(nulls) = ob.nulls {
+                    out.push(graph.dialect.order_by_nulls(&col, ob.dir.sql(), nulls == zsql_spec::NullsOrder::First)?);
+                } else {
+                    out.push(format!("{col} {}", ob.dir.sql()));
+                }
+            }
+        }
+    } else {
+        for p in root.projections.iter().filter(|p| p.proj.def.order_by.is_some()) {
+            let col = graph.dialect.quote(&p.alias)?;
+            let dir = p.proj.def.order_by.unwrap().sql();
+            if let Some(nulls) = p.proj.order_by_nulls {
+                out.push(graph.dialect.order_by_nulls(&col, dir, nulls == zsql_spec::NullsOrder::First)?);
+            } else {
+                out.push(format!("{col} {dir}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn render_stage_predicate(
+    d: &zsql_dialect::Dialect,
+    lhs_sql: &str,
+    dt: Option<DataType>,
+    f: &zsql_spec::Filter,
+    other_sqls: &[String],
+) -> Result<String> {
+    use Predicate::*;
+    let is_string = dt == Some(DataType::String);
+    let is_date = matches!(dt, Some(DataType::Date | DataType::DateTime));
+    let lower_if_str = |expr: &str| -> Result<String> {
+        if is_string {
+            Ok(d.lower_case(expr)?)
+        } else {
+            Ok(expr.to_string())
+        }
+    };
+    if !other_sqls.is_empty() {
+        let lhs = as_comparand(&lower_if_str(lhs_sql)?);
+        let rhs = as_comparand(&lower_if_str(&other_sqls[0])?);
+        if f.predicate == Between {
+            let end = as_comparand(&lower_if_str(other_sqls.get(1).map(String::as_str).unwrap_or(""))?);
+            return Ok(format!("{lhs} BETWEEN {rhs} AND {end}"));
+        }
+        let op = predicate_op(f.predicate).ok_or_else(|| Error::Resolution(format!("Unsupported comparison predicate {}", f.predicate.name())))?;
+        return Ok(format!("{lhs} {op} {rhs}"));
+    }
+
+    let val = f.filter_value.as_deref().unwrap_or("");
+    let val_end = f.filter_value_end.as_deref().unwrap_or("");
+    let lit_scalar = |v: &str| -> Result<String> {
+        if is_date {
+            Ok(d.string_lit(v.trim().trim_matches(|c| c == '\'' || c == '"'))?)
+        } else if is_string {
+            Ok(d.string_lit(&v.trim().to_lowercase())?)
+        } else {
+            bare_lit(d, v)
+        }
+    };
+    Ok(match f.predicate {
+        Equals | DoesNotEqual | GreaterThan | GreaterThanOrEqualTo | LessThan | LessThanOrEqualTo => {
+            let lhs = as_comparand(&lower_if_str(lhs_sql)?);
+            let op = predicate_op(f.predicate).unwrap();
+            format!("{lhs} {op} {}", lit_scalar(val)?)
+        }
+        Between => {
+            let lhs = as_comparand(lhs_sql);
+            format!("{lhs} BETWEEN {} AND {}", lit_scalar(val)?, lit_scalar(val_end)?)
+        }
+        InList | ExcludeList => {
+            let lhs = as_comparand(&lower_if_str(lhs_sql)?);
+            let op = if f.predicate == InList { "IN" } else { "NOT IN" };
+            let items: Vec<String> = split_list(val).into_iter().map(|i| lit_scalar(&i)).collect::<Result<_>>()?;
+            format!("{lhs} {op} ({})", items.join(", "))
+        }
+        IsNull => format!("{} IS NULL", as_comparand(lhs_sql)),
+        IsNotNull => format!("{} IS NOT NULL", as_comparand(lhs_sql)),
+        Keyword => {
+            let lhs = as_comparand(&lower_if_str(lhs_sql)?);
+            let parts: Vec<String> = val
+                .split(',')
+                .map(|v| Ok(format!("{lhs} LIKE {}", d.string_lit(&format!("%{}%", v.trim().to_lowercase()))?)))
+                .collect::<Result<_>>()?;
+            format!("({})", parts.join(" OR "))
+        }
+        StartsWith | Contains | EndsWith | DoesNotStartWith | DoesNotContain | DoesNotEndWith => {
+            let lhs = as_comparand(&lower_if_str(lhs_sql)?);
+            let v = val.trim().to_lowercase();
+            let pat = match f.predicate {
+                StartsWith | DoesNotStartWith => format!("{v}%"),
+                EndsWith | DoesNotEndWith => format!("%{v}"),
+                _ => format!("%{v}%"),
+            };
+            let op = if matches!(f.predicate, StartsWith | Contains | EndsWith) { "LIKE" } else { "NOT LIKE" };
+            format!("{lhs} {op} {}", d.string_lit(&pat)?)
+        }
+        other => return Err(Error::Resolution(format!("Unsupported filter predicate: {}", other.name()))),
+    })
 }

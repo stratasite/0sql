@@ -45,6 +45,9 @@ pub struct ResolvedProjection<'a> {
     pub extra_where: Vec<crate::dag::ExtraWhereClause<'a>>,
     /// For a carried expansion column: the definition projection's pid and its segment.
     pub carried_from: Option<(usize, usize)>,
+    /// Optional NULLS FIRST/LAST override on this projection's `ORDER BY` (used by
+    /// global `top_n` on nullable measures).
+    pub order_by_nulls: Option<zsql_spec::NullsOrder>,
 }
 
 impl<'a> ResolvedProjection<'a> {
@@ -89,6 +92,7 @@ impl<'a> ResolvedProjection<'a> {
             filter_tree: None,
             extra_where: vec![],
             carried_from: None,
+            order_by_nulls: None,
         }
     }
 
@@ -159,6 +163,7 @@ impl<'a> ResolvedProjection<'a> {
             filter_tree: None,
             extra_where: vec![],
             carried_from: None,
+            order_by_nulls: None,
         }
     }
 
@@ -186,6 +191,7 @@ impl<'a> ResolvedProjection<'a> {
             filter_tree: self.filter_tree.clone(),
             extra_where: self.extra_where.clone(),
             carried_from: self.carried_from,
+            order_by_nulls: self.order_by_nulls,
         }
     }
 
@@ -425,6 +431,33 @@ pub struct ResolvedQuery<'a> {
     pub internal: std::cell::RefCell<Vec<usize>>,
     /// Segments the queryable can see, in creation order (sid = index).
     pub segments: Vec<Rc<ResolvedSegment<'a>>>,
+    /// Stage-1 alias filters (applied on main Aggregation/Query WHERE).
+    pub stage1_alias_filters: Vec<StageTree<'a>>,
+    /// Stage-2 alias / mixed-stage OR filters (applied on root Merge WHERE, pre-window).
+    pub stage2_filters: Vec<StageTree<'a>>,
+    /// Stage-3 post-window filters (applied on outer wrapper SELECT over root CTE).
+    pub stage3_filters: Vec<StageTree<'a>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum StageLeaf<'a> {
+    Field(&'a Field),
+    Proj(Rc<ResolvedProjection<'a>>),
+}
+
+#[derive(Debug, Clone)]
+pub struct StageFilter<'a> {
+    pub fid: usize,
+    pub def: Filter,
+    pub target: StageLeaf<'a>,
+    pub others: Vec<StageLeaf<'a>>,
+    pub stage: zsql_spec::FilterStage,
+}
+
+#[derive(Debug, Clone)]
+pub enum StageTree<'a> {
+    Leaf(Rc<StageFilter<'a>>),
+    Group(String, Vec<StageTree<'a>>),
 }
 
 /// A segment bound to the universe: its own projections, filters and tree,
@@ -473,6 +506,7 @@ impl<'a> ResolvedSegment<'a> {
                 segments: vec![],
                 corrections: vec![],
                 totals: vec![],
+                order_by: vec![],
             },
             projections: self.projections.clone(),
             filters: self.filters.clone(),
@@ -481,6 +515,9 @@ impl<'a> ResolvedSegment<'a> {
             extras: Default::default(),
             internal: Default::default(),
             segments: vec![],
+            stage1_alias_filters: vec![],
+            stage2_filters: vec![],
+            stage3_filters: vec![],
         }
     }
 }
@@ -569,20 +606,80 @@ impl<'a> ResolvedQuery<'a> {
                 filter_tree: None,
                 extra_where: vec![],
                 carried_from: None,
+                order_by_nulls: None,
             });
         }
+        // Partition top-level filter conjuncts: pure single-stage semantic conjuncts
+        // stay in `filters` + `tree` untouched; alias filters and mixed-stage / post-window
+        // conjuncts route cleanly to Stage 1 / Stage 2 / Stage 3 (§8.1).
+        let raw_top_conjuncts: Vec<Tree> = match &def.filter_tree {
+            Some(Tree::Group(op, kids)) if op.eq_ignore_ascii_case("and") => kids.clone(),
+            Some(t) => vec![t.clone()],
+            None => def.filters.iter().map(|f| Tree::Leaf(f.reference.clone())).collect(),
+        };
+        let mut sem_conjuncts: Vec<Tree> = Vec::new();
+        let mut staged_conjuncts: Vec<(zsql_spec::FilterStage, Tree)> = Vec::new();
+        let mut sem_refs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        fn collect_tree_refs(t: &Tree, out: &mut Vec<String>) {
+            match t {
+                Tree::Leaf(r) => out.push(r.clone()),
+                Tree::Group(_, kids) => kids.iter().for_each(|k| collect_tree_refs(k, out)),
+            }
+        }
+        for c in raw_top_conjuncts {
+            let mut refs = Vec::new();
+            collect_tree_refs(&c, &mut refs);
+            let mut has_alias = false;
+            let mut min_s = zsql_spec::FilterStage::PostWindow;
+            let mut max_s = zsql_spec::FilterStage::PreAgg;
+            for r in &refs {
+                if let Some(f) = def.filters.iter().find(|f| f.reference == *r) {
+                    if f.is_alias_filter() {
+                        has_alias = true;
+                    }
+                    let st = zsql_spec::filter_stage(f, &def.projections, &[]);
+                    if st < min_s {
+                        min_s = st;
+                    }
+                    if st > max_s {
+                        max_s = st;
+                    }
+                }
+            }
+            if has_alias || max_s != min_s || max_s == zsql_spec::FilterStage::PostWindow {
+                staged_conjuncts.push((max_s, c));
+            } else {
+                for r in refs {
+                    sem_refs.insert(r);
+                }
+                sem_conjuncts.push(c);
+            }
+        }
+
         let mut filters = Vec::new();
         let mut by_ref = std::collections::HashMap::new();
-        for (i, f) in def.filters.iter().enumerate() {
+        for f in def.filters.iter().filter(|f| sem_refs.contains(&f.reference)) {
             let field = semantic.field_by_uid(&f.field_uid, f.field_kind).ok_or_else(|| {
                 Error::Resolution(format!("Query is not valid: [\"Filters Field {} is no longer available in this branch\"]", f.field_uid))
             })?;
-            by_ref.insert(f.reference.as_str(), i);
-            filters.push(Rc::new(ResolvedFilter::resolve(semantic, i, f.clone(), field)?));
+            let id = filters.len();
+            by_ref.insert(f.reference.as_str(), id);
+            filters.push(Rc::new(ResolvedFilter::resolve(semantic, id, f.clone(), field)?));
         }
-        let tree = match &def.filter_tree {
-            Some(t) => FilledTree::from_tree(t, &by_ref).unwrap_or(FilledTree::Group("and".into(), vec![])),
-            None => FilledTree::Group("and".into(), (0..filters.len()).map(FilledTree::Leaf).collect()),
+        let tree = if sem_conjuncts.is_empty() {
+            FilledTree::Group("and".into(), vec![])
+        } else if def.filter_tree.is_none() {
+            FilledTree::Group("and".into(), (0..filters.len()).map(FilledTree::Leaf).collect())
+        } else {
+            let kept_tree = if sem_conjuncts.len() == 1
+                && !matches!(&def.filter_tree, Some(Tree::Group(op, _)) if op.eq_ignore_ascii_case("and"))
+            {
+                sem_conjuncts[0].clone()
+            } else {
+                Tree::Group("and".into(), sem_conjuncts)
+            };
+            FilledTree::from_tree(&kept_tree, &by_ref).unwrap_or(FilledTree::Group("and".into(), vec![]))
         };
         let hints = resolve_hints(semantic, &def.hints, &|| "the query's".to_string())?;
 
@@ -621,6 +718,7 @@ impl<'a> ResolvedQuery<'a> {
                     filter_tree: None,
                     extra_where: vec![],
                     carried_from: None,
+                    order_by_nulls: None,
                 }));
             }
             let mut sfilters: Vec<Rc<ResolvedFilter<'a>>> = Vec::new();
@@ -712,7 +810,33 @@ impl<'a> ResolvedQuery<'a> {
         }
         let projections: Vec<Rc<ResolvedProjection<'a>>> = projections.into_iter().map(Rc::new).collect();
         let segments = segments.into_iter().map(Rc::new).collect();
-        Ok(ResolvedQuery { def, projections, filters, hints, tree, extras: Default::default(), internal: Default::default(), segments })
+
+        // Resolve staged filter trees (alias filters + mixed-stage OR / post-window filters).
+        let mut stage1_alias_filters = Vec::new();
+        let mut stage2_filters = Vec::new();
+        let mut stage3_filters = Vec::new();
+        for (st, c) in staged_conjuncts {
+            let resolved_tree = resolve_stage_tree(&c, &def, semantic, &projections, &mut fid)?;
+            match st {
+                zsql_spec::FilterStage::PreAgg => stage1_alias_filters.push(resolved_tree),
+                zsql_spec::FilterStage::PostAgg => stage2_filters.push(resolved_tree),
+                zsql_spec::FilterStage::PostWindow => stage3_filters.push(resolved_tree),
+            }
+        }
+
+        Ok(ResolvedQuery {
+            def,
+            projections,
+            filters,
+            hints,
+            tree,
+            extras: Default::default(),
+            internal: Default::default(),
+            segments,
+            stage1_alias_filters,
+            stage2_filters,
+            stage3_filters,
+        })
     }
 
     /// Whether this is a segment planned for its own population.
@@ -881,4 +1005,63 @@ fn comparison_grain(projections: &[Rc<ResolvedProjection>], filters: &[Rc<Resolv
         }
     }
     Ok(())
+}
+
+fn resolve_stage_tree<'a>(
+    tree: &Tree,
+    def: &Query,
+    semantic: &'a SemanticModel,
+    projections: &[Rc<ResolvedProjection<'a>>],
+    next_fid: &mut usize,
+) -> Result<StageTree<'a>> {
+    match tree {
+        Tree::Group(op, kids) => {
+            let mut out = Vec::with_capacity(kids.len());
+            for k in kids {
+                out.push(resolve_stage_tree(k, def, semantic, projections, next_fid)?);
+            }
+            Ok(StageTree::Group(op.clone(), out))
+        }
+        Tree::Leaf(r) => {
+            let f = def
+                .filters
+                .iter()
+                .find(|x| x.reference == *r)
+                .ok_or_else(|| Error::Resolution(format!("Filter reference '{r}' not found")))?;
+            let target = match &f.target_projection {
+                Some(pref) => {
+                    let p = projections
+                        .iter()
+                        .find(|p| p.def.reference == *pref)
+                        .ok_or_else(|| Error::Resolution(format!("Alias filter target '{pref}' not found")))?;
+                    StageLeaf::Proj(p.clone())
+                }
+                None => {
+                    let fld = semantic.field_by_uid(&f.field_uid, f.field_kind).ok_or_else(|| {
+                        Error::Resolution(format!("Filter field '{}' is no longer available", f.field_uid))
+                    })?;
+                    StageLeaf::Field(fld)
+                }
+            };
+            let mut others = Vec::new();
+            for op in [&f.value_field, &f.value_end_field].into_iter().flatten() {
+                if let Some(pref) = &op.target_projection {
+                    let p = projections
+                        .iter()
+                        .find(|p| p.def.reference == *pref)
+                        .ok_or_else(|| Error::Resolution(format!("Comparison alias target '{pref}' not found")))?;
+                    others.push(StageLeaf::Proj(p.clone()));
+                } else {
+                    let fld = semantic.field_by_uid(&op.field_uid, Some(op.field_kind)).ok_or_else(|| {
+                        Error::Resolution(format!("Comparison field '{}' is no longer available", op.field_uid))
+                    })?;
+                    others.push(StageLeaf::Field(fld));
+                }
+            }
+            let fid = *next_fid;
+            *next_fid += 1;
+            let stage = zsql_spec::filter_stage(f, &def.projections, &[]);
+            Ok(StageTree::Leaf(Rc::new(StageFilter { fid, def: f.clone(), target, others, stage })))
+        }
+    }
 }

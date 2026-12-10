@@ -278,6 +278,9 @@ fn create_non_local_measure_graph<'a>(
         extras: Default::default(),
         internal: Default::default(),
         segments: vec![],
+        stage1_alias_filters: vec![],
+        stage2_filters: vec![],
+        stage3_filters: vec![],
     };
     let opts = Options { auto_level_dims: true, datasource: Some(graph.datasource), ..Default::default() };
     let mut sub_graph = resolver::resolve_with(semantic, universes, dialects, &sub, &opts)?;
@@ -327,6 +330,9 @@ fn create_segmented_component_graph<'a>(
         extras: Default::default(),
         internal: Default::default(),
         segments: vec![],
+        stage1_alias_filters: vec![],
+        stage2_filters: vec![],
+        stage3_filters: vec![],
     };
     let mut required: Vec<&Field> = q.query_level_key_dimensions();
     for (sid, _) in component_links(component) {

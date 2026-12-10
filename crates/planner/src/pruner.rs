@@ -268,6 +268,11 @@ mod tests {
                 value_end_field: None,
                 ordinal: 0,
                 source_ref: None,
+                target_projection: None,
+                partition_by: Vec::new(),
+                top_n_direction: None,
+                top_n_with_ties: false,
+                top_n_measure_proj: None,
             },
             field,
         )
