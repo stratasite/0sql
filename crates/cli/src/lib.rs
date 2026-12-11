@@ -38,8 +38,9 @@ where
     run_cli(Cli::parse_from(itr));
 }
 
-/// Run `serve` with an `on_ready` callback executed on the server's
-/// Tokio runtime once the HTTP listener is bound.
+/// Run `serve` with a `configure` hook to customize [`zsql_server::Config`]
+/// and an `on_ready` callback executed on the server's Tokio runtime once
+/// the HTTP listener is bound.
 #[cfg(feature = "server")]
 pub fn run_serve_with(
     args: ServeArgs,
@@ -47,6 +48,7 @@ pub fn run_serve_with(
     verbose: u8,
     log: Option<String>,
     log_format: String,
+    configure: impl FnOnce(&mut zsql_server::Config),
     on_ready: impl FnOnce(std::net::SocketAddr, zsql_server::ServerHandle, zsql_server::Shutdown) + Send + 'static,
 ) {
     let installed = log_format.parse::<zsql_log::Format>().and_then(|format| {
@@ -56,7 +58,7 @@ pub fn run_serve_with(
         eprintln!("error: {e}");
         std::process::exit(2);
     }
-    if let Err(e) = commands::serve::serve_with(args, cli::Where::here(project), on_ready) {
+    if let Err(e) = commands::serve::serve_with(args, cli::Where::here(project), configure, on_ready) {
         if e.downcast_ref::<tty::Cancelled>().is_some() {
             eprintln!("{e}");
             std::process::exit(130);

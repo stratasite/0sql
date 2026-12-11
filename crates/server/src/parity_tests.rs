@@ -46,6 +46,7 @@ fn server_over(data_dir: &std::path::Path) -> Shared {
         prep: None,
         samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
         idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
+        shape: crate::reads::ShapeLimits::default(),
     })
 }
 

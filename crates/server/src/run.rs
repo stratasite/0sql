@@ -227,6 +227,8 @@ pub struct Config {
     pub samples: crate::samples::SampleSettings,
     /// Idle work: refreshing stale samples and sampling ahead.
     pub idle: crate::idle::IdleSettings,
+    /// Per-request spec shape limits (projections, calculations, filters, values).
+    pub shape: crate::reads::ShapeLimits,
 }
 
 /// What bounds the statements a server runs.
@@ -288,6 +290,7 @@ impl Config {
             datasets: Some(zsql_prep::Settings::defaults(&data_dir)),
             samples: crate::samples::SampleSettings::default(),
             idle: crate::idle::IdleSettings::default(),
+            shape: crate::reads::ShapeLimits::default(),
             data_dir,
         }
     }
@@ -351,6 +354,7 @@ pub async fn serve_with(
         prep,
         samples: crate::samples::Samples::new(config.samples.clone()),
         idle: crate::idle::Idle::new(config.idle.clone()),
+        shape: config.shape,
     });
     let (n, skipped) = reload(&app)?;
     // Jobs queued before a restart run once there is a model to open

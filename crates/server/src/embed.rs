@@ -60,6 +60,16 @@ pub struct SpecColumn {
     pub arrow_type: Option<String>,
 }
 
+/// Planned warehouse SQL returned by [`ServerHandle::plan_spec`] without
+/// executing anything against the warehouse.
+#[derive(Debug, Clone)]
+pub struct PlannedSql {
+    pub sql: String,
+    pub datasource: String,
+    pub datasource_uid: String,
+    pub adapter: String,
+}
+
 /// Executed rows and column metadata from [`ServerHandle::run_spec`].
 #[derive(Debug, Clone)]
 pub struct SpecResult {
@@ -122,6 +132,26 @@ impl ServerHandle {
                 }
             }),
         }
+    }
+
+    /// Plans a semantic spec into warehouse SQL without executing it.
+    pub async fn plan_spec(
+        &self,
+        org: String,
+        project: String,
+        branch: String,
+        spec: Value,
+        context: Option<SecurityContext>,
+    ) -> Result<PlannedSql, EmbedError> {
+        let app = self.0.clone();
+        let req = zsql_core::SqlRequest { spec: Some(spec), expr: None, context };
+        let resp = blocking(move || crate::reads::sql_of(&app, &org, &project, &branch, req)).await?;
+        Ok(PlannedSql {
+            sql: resp.sql,
+            datasource: resp.datasource,
+            datasource_uid: resp.datasource_uid,
+            adapter: resp.adapter,
+        })
     }
 
     /// Plans, runs (or reads from cache), waits up to `req.wait`, and

@@ -102,9 +102,10 @@ mod run;
 mod samples;
 
 pub use admission::AdmissionCounts;
-pub use embed::{EmbedError, ServerHandle, Shutdown, SpecColumn, SpecResult, SpecRun};
+pub use embed::{EmbedError, PlannedSql, ServerHandle, Shutdown, SpecColumn, SpecResult, SpecRun};
 pub use idle::IdleSettings;
 pub use mcp::Settings as McpSettings;
+pub use reads::ShapeLimits;
 pub use run::{run, run_blocking, run_blocking_with, serve, serve_with, Config, RunLimits};
 pub use samples::{memory_of as sample_memory, SampleSettings};
 pub use zsql_prep::Settings as PrepSettings;
@@ -162,6 +163,8 @@ pub(crate) struct App {
     samples: samples::Samples,
     /// The sampling nobody is waiting for.
     idle: idle::Idle,
+    /// Per-request spec shape limits.
+    shape: reads::ShapeLimits,
 }
 
 /// A deployment's key in the models map. None of the three names can

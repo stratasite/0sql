@@ -81,6 +81,7 @@ fn app_idle(
         prep: Some(Arc::new(zsql_prep::Prep::open(data_dir, test_prep_settings(data_dir), runs.jobs().clone()).unwrap())),
         samples: crate::samples::Samples::new(samples),
         idle: crate::idle::Idle::new(idle),
+        shape: crate::reads::ShapeLimits::default(),
     });
     // As a server does once its models are loaded.
     reload(&app).unwrap();
@@ -1603,6 +1604,7 @@ async fn a_default_limit_and_a_datasource_that_keeps_nothing() {
         prep: None,
         samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
         idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
+        shape: crate::reads::ShapeLimits::default(),
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("limits");
@@ -1729,6 +1731,7 @@ async fn the_tools_that_run_are_offered_only_when_named() {
         prep: None,
         samples: crate::samples::Samples::new(crate::samples::SampleSettings::default()),
         idle: crate::idle::Idle::new(crate::idle::IdleSettings::default()),
+        shape: crate::reads::ShapeLimits::default(),
     });
     let s = Server { router: router(app.clone()), app, data_dir };
     let file = sales("tools");

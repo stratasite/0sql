@@ -324,19 +324,21 @@ fn loopback(bind: &str) -> bool {
 /// Runs the server here until it is stopped. Inside a project, the
 /// project is deployed to it and redeployed as its files change.
 pub fn serve(args: ServeArgs, at: Where) -> Result<()> {
-    serve_with(args, at, |_, _, _| {})
+    serve_with(args, at, |_| {}, |_, _, _| {})
 }
 
-/// [`serve`], invoking `on_ready` inside the server's Tokio runtime once
-/// the HTTP listener is bound, handing it the live [`zsql_server::ServerHandle`]
-/// and a shutdown watch channel.
+/// [`serve`], allowing an embedding binary to adjust [`zsql_server::Config`]
+/// before startup and invoking `on_ready` inside the server's Tokio runtime
+/// once the HTTP listener is bound.
 pub fn serve_with(
     args: ServeArgs,
     at: Where,
+    configure: impl FnOnce(&mut zsql_server::Config),
     on_ready: impl FnOnce(SocketAddr, zsql_server::ServerHandle, zsql_server::Shutdown) + Send + 'static,
 ) -> Result<()> {
     let bind = args.bind();
-    let cfg = args.config()?;
+    let mut cfg = args.config()?;
+    configure(&mut cfg);
     // The server asks nobody who they are, so where it listens is who
     // may use it. Beyond this machine, that has to be meant.
     if !args.open && !loopback(&bind) {

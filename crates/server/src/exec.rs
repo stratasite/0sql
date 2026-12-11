@@ -18,7 +18,7 @@
 
 use crate::error::{ApiError, Input, Org, Params, Search};
 use crate::probe::connection_of;
-use crate::reads::{check_expr, shape_check};
+use crate::reads::{check_expr, shape_check_for};
 use crate::{blocking, Shared};
 use axum::body::Body;
 use axum::extract::State;
@@ -168,7 +168,7 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
     let planned = model.plan_request(
         SqlRequest { spec: req.spec.clone(), expr: req.expr.clone(), context: req.context.clone() },
         false,
-        &shape_check,
+        &shape_check_for(app.shape),
     )?;
     let dialect = app.dialects.get(&planned.plan.adapter).map_err(zsql_core::Error::from)?;
     // The caller's limit, or the server's default when it was given one.
