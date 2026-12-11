@@ -275,6 +275,9 @@ impl Dialect {
             },
             _ => None,
         };
+        let wrap = |e: &str| -> String {
+            if needs_parens(e) { format!("({e})") } else { e.to_string() }
+        };
         let (l_coal, r_coal) = match sentinel {
             Some(c) => {
                 let r_args = if right_parts.len() == 1 { right_parts[0].as_str().to_string() } else { right_parts.join(", ") };
@@ -282,13 +285,13 @@ impl Dialect {
             }
             None => {
                 let ty = self.text_type();
-                let l_cast = self.cast(left, ty)?;
-                let r_cast = self.cast(&right_expr, ty)?;
+                let l_cast = self.cast(&wrap(left), ty)?;
+                let r_cast = self.cast(&wrap(&right_expr), ty)?;
                 (format!("COALESCE({l_cast}, '')"), format!("COALESCE({r_cast}, '')"))
             }
         };
-        let l_null = self.is_null_flag(left)?;
-        let r_null = self.is_null_flag(&right_expr)?;
+        let l_null = self.is_null_flag(&wrap(left))?;
+        let r_null = self.is_null_flag(&wrap(&right_expr))?;
         Ok(format!("{l_coal} = {r_coal} AND {l_null} = {r_null}"))
     }
 
@@ -540,6 +543,48 @@ fn json_to_yaml(v: &serde_json::Value) -> Value {
         serde_json::Value::String(s) => Value::String(s.clone()),
         other => Value::String(other.to_string()),
     }
+}
+
+fn needs_parens(expr: &str) -> bool {
+    let t = expr.trim();
+    if t.starts_with('(') && t.ends_with(')') {
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        let mut in_str = false;
+        let mut in_quote = false;
+        for (idx, ch) in t.char_indices() {
+            match ch {
+                '\'' if !in_quote => in_str = !in_str,
+                '"' | '`' if !in_str => in_quote = !in_quote,
+                '(' if !in_str && !in_quote => depth += 1,
+                ')' if !in_str && !in_quote => {
+                    depth -= 1;
+                    if depth == 0 && idx + ch.len_utf8() < t.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all {
+            return false;
+        }
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut in_quote = false;
+    for ch in t.chars() {
+        match ch {
+            '\'' if !in_quote => in_str = !in_str,
+            '"' | '`' if !in_str => in_quote = !in_quote,
+            '(' if !in_str && !in_quote => depth += 1,
+            ')' if !in_str && !in_quote => depth -= 1,
+            ' ' | '+' | '-' | '*' | '/' | '=' | '<' | '>' | '|' if !in_str && !in_quote && depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Substitutes `@name` placeholders. Identifiers are `[A-Za-z0-9_]+`, read

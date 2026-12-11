@@ -315,12 +315,15 @@ pub struct ResolvedFilter<'a> {
     /// The fields a comparison filter compares `field` with: the value
     /// field, then `between`'s upper bound. Empty for a filter on a value.
     pub others: Vec<&'a Field>,
+    /// Partition dimensions of a partitioned `top_n` filter so universe
+    /// selection always reaches them even when unprojected (e.g. at grand totals).
+    pub partition_fields: Vec<&'a Field>,
 }
 
 impl<'a> ResolvedFilter<'a> {
     /// A filter on a value; a comparison resolves through `resolve`.
     pub fn new(fid: usize, def: Filter, field: &'a Field) -> Self {
-        ResolvedFilter { fid, def, field, others: vec![] }
+        ResolvedFilter { fid, def, field, others: vec![], partition_fields: vec![] }
     }
 
     /// The filter with its comparison operands looked up in the model.
@@ -332,7 +335,16 @@ impl<'a> ResolvedFilter<'a> {
             })?;
             others.push(f);
         }
-        Ok(ResolvedFilter { fid, def, field, others })
+        let mut partition_fields = Vec::new();
+        for uid in &def.partition_by {
+            let f = semantic.field_by_uid(uid, Some(FieldKind::Dimension)).ok_or_else(|| {
+                Error::Resolution(format!("top_n partition_by dimension '{uid}' not found"))
+            })?;
+            if f.id != field.id && !partition_fields.iter().any(|x: &&Field| x.id == f.id) {
+                partition_fields.push(f);
+            }
+        }
+        Ok(ResolvedFilter { fid, def, field, others, partition_fields })
     }
 
     /// Whether `field` is compared with other fields rather than a value.
@@ -340,9 +352,11 @@ impl<'a> ResolvedFilter<'a> {
     pub fn is_comparison(&self) -> bool {
         !self.others.is_empty()
     }
-    /// Every field the filter reads: its own, then the ones compared with.
+    /// Every field the filter reads: its own, then compared fields and `top_n` `partition_by` dims.
     pub fn fields(&self) -> impl Iterator<Item = &'a Field> + '_ {
-        std::iter::once(self.field).chain(self.others.iter().copied())
+        std::iter::once(self.field)
+            .chain(self.others.iter().copied())
+            .chain(self.partition_fields.iter().copied())
     }
     pub fn is_measure(&self) -> bool {
         self.field.is_measure()

@@ -2,7 +2,7 @@
 //! divides itself by the same measure aggregated over the partition the
 //! decorator names, computed in a sibling node.
 
-use crate::dag::{Filtered, Graph, MultiExpr, NodeId, NodeKind, Projected, Reference};
+use crate::dag::{Entity, Filtered, Graph, MultiExpr, NodeId, NodeKind, Projected, Reference};
 use crate::resolved::{ResolvedFilter, ResolvedProjection, ResolvedQuery};
 use crate::sql::expr::entity_gsub;
 use crate::visitors::alias::SKIP_ALIAS_PREFIX;
@@ -29,6 +29,12 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
     }
     for mp in measures {
         let r = graph.nodes[node].get_ref(mp.proj.pid, mp.proj.field_id()).cloned();
+        if let Some(Reference::Node { entity: Entity::Proj(re_calc), node: re_agg }) = r.clone() {
+            if graph.nodes[re_agg].purpose == Some("lod_include") {
+                process_lod_include(graph, semantic, q, &mp, re_agg, re_calc)?;
+                continue;
+            }
+        }
         if mp.is_calculation() {
             process_calculation(graph, semantic, q, &mp)?;
         } else if let Some(Reference::Multi { expression: Some(MultiExpr::Semantic(exp)), .. }) = r {
@@ -76,6 +82,63 @@ fn process_table<'a>(
     final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
+    Ok(())
+}
+
+/// Share-of-total (`contribute`) over a `lod: include` or Rule 4c `auto_include` projection:
+/// sums the rolled-up `lod_include` output across `denominator_dimensions` in a sibling Merge CTE.
+fn process_lod_include<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    mp: &Projected<'a>,
+    re_agg: NodeId,
+    re_calc: Rc<ResolvedProjection<'a>>,
+) -> Result<()> {
+    let c = contributor(mp);
+    let root = graph.root();
+    let denom_dims = denominator_dimensions(&c, q);
+    let denom_alias = format!("__contrib_{}", mp.proj.def.reference);
+    let denom_sql = format!("sum([{}])", re_calc.alias());
+    let mut denom_calc = (*q.static_calc(semantic, &denom_alias, &denom_sql)).clone_shallow();
+    denom_calc.def.calculation_data_type = Some("decimal".into());
+    let denom_calc = Rc::new(denom_calc);
+
+    let mut denom_projs = denom_dims.clone();
+    denom_projs.push(denom_calc.clone());
+    let mut denom_node = crate::dag::Node::merge(denom_projs, vec![], graph.dialect.final_pass_measure_join_type().to_string());
+    denom_node.should_group_by = Some(!denom_dims.is_empty());
+    denom_node.purpose = Some("lod_contrib_denom");
+    let denom_id = graph.add_node(denom_node);
+    graph.add_edge(re_agg, denom_id);
+    graph.nodes[denom_id].field_refs.insert(
+        crate::dag::RefKey::Proj(denom_calc.pid),
+        Reference::Multi {
+            entity: Entity::Proj(denom_calc.clone()),
+            expression: Some(MultiExpr::Calc(denom_calc.clone())),
+            sources: vec![Reference::Node { entity: Entity::Proj(re_calc.clone()), node: re_agg }],
+        },
+    );
+    graph.add_edge(denom_id, root);
+
+    let ratio_sql = format!("[{}] / ([{}]*1.00)", re_calc.alias(), denom_alias);
+    let mut final_calc = (*q.static_calc(semantic, &mp.alias, &ratio_sql)).clone_shallow();
+    final_calc.set_source(Some(mp.proj.clone()));
+    final_calc.def.decorators = other_decorators(mp);
+    final_calc.def.order_by = mp.proj.def.order_by;
+    let final_calc = Rc::new(final_calc);
+    graph.nodes[root].field_refs.insert(
+        crate::dag::RefKey::Proj(final_calc.pid),
+        Reference::Multi {
+            entity: Entity::Proj(final_calc.clone()),
+            expression: Some(MultiExpr::Calc(final_calc.clone())),
+            sources: vec![
+                Reference::Node { entity: Entity::Proj(re_calc), node: re_agg },
+                Reference::Node { entity: Entity::Proj(denom_calc), node: denom_id },
+            ],
+        },
+    );
+    graph.nodes[root].replace_projection(mp.proj.pid, final_calc);
     Ok(())
 }
 
@@ -295,6 +358,18 @@ fn find_or_create_total_node<'a>(
             None => graph.add_edge(input, total),
         }
     }
+    // Preserve `lod: fixed` entity-join `field_refs` (e.g. `Spend Tier`) when the
+    // denominator groups by a `LodEntityJoin` dimension.
+    let strat_nodes: Vec<NodeId> = graph.nodes[agg].strategies.iter().map(|s| s.node).collect();
+    let entity_refs: Vec<(crate::dag::RefKey, Reference<'a>)> = graph.nodes[agg]
+        .field_refs
+        .iter()
+        .filter(|(_, r)| matches!(r, Reference::Node { node, .. } if strat_nodes.contains(node)))
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    for (k, v) in entity_refs {
+        graph.nodes[total].field_refs.insert(k, v);
+    }
     Ok(total)
 }
 
@@ -304,7 +379,18 @@ fn denominator_dimensions<'a>(c: &Decorator, q: &ResolvedQuery<'a>) -> Vec<Rc<Re
     let refs = c.strs("partition_refs");
     let auto = c.is_null("partition_refs") || refs.iter().any(|r| r == "-1");
     if !auto {
-        return dims.into_iter().filter(|p| p.def.field_uid.as_ref().map(|u| refs.contains(u)).unwrap_or(false)).collect();
+        return dims
+            .into_iter()
+            .filter(|p| {
+                refs.iter().any(|r| {
+                    if let Some(pref) = r.strip_prefix("proj:") {
+                        p.def.reference == pref
+                    } else {
+                        p.def.field_uid.as_deref() == Some(r.as_str())
+                    }
+                })
+            })
+            .collect();
     }
     let date = dims.iter().find(|p| p.field.map(|f| f.is_date()).unwrap_or(false)).cloned();
     let partitioning: Vec<Rc<ResolvedProjection<'a>>> =

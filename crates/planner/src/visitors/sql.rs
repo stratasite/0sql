@@ -64,8 +64,11 @@ fn node_to_sql<'a>(graph: &Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
             }
             sql.r#where(substitute_refs(&ew.sql, &pairs));
         }
-        // Stage-1 alias filters on main Aggregation / Query nodes (never on helper CTEs).
-        if !node.is_merge() && node.purpose.is_none() && node.owner.is_none() {
+        // Stage-1 alias filters on main & temporal Aggregation / Query nodes (never on helper/entity CTEs).
+        if !node.is_merge()
+            && (node.purpose.is_none() || node.purpose == Some("temporal"))
+            && node.owner.is_none()
+        {
             for tree in &q.stage1_alias_filters {
                 if node_covers_stage_tree(node, tree) {
                     if let Some(cond) = render_stage_tree_on_node(&cx, node, tree)? {
@@ -286,16 +289,18 @@ fn node_to_join_condition<'a>(cx: &Ctx<'_, 'a>, processed: &[NodeId], input: Nod
 }
 
 /// Effective SQL type of a dimension key for choosing a NULL-safe join sentinel.
-/// Calculations and `customize` decorators fall back to `None` (cast-to-text)
-/// because their output type is not guaranteed by the underlying field.
+/// Calculations and user `customize` decorators fall back to `None` (cast-to-text)
+/// because their output type is not guaranteed by the underlying field. Planner-added
+/// temporal date-shift `local_decorators` preserve the date/datetime type so Postgres/
+/// DuckDB/SQLite never cast `DATE` vs `TIMESTAMP` to mismatched strings.
 fn effective_key_type(p: &Projected<'_>) -> Option<&'static str> {
     if p.is_calculation() {
         return None;
     }
-    let decs = p.decorators();
-    if decs.iter().any(|d| d.kind == DecoratorKind::Customize) {
+    if p.proj.def.decorators.iter().any(|d| d.kind == DecoratorKind::Customize) {
         return None;
     }
+    let decs = p.decorators();
     if let Some(ex) = decs.iter().find(|d| d.kind == DecoratorKind::Extract) {
         return Some(match ex.str("extract").unwrap_or("") {
             "day_name" | "month_name" => "string",
@@ -1450,12 +1455,19 @@ fn render_rank_filter<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, rf: &crate::dag::Ra
     let outer_select: Vec<String> = node
         .projections
         .iter()
-        .map(|p| {
+        .map(|p| -> Result<String> {
             let src = col_on_in(p.proj.pid).unwrap_or_else(|_| p.alias.clone());
-            format!("__ranked.{src} AS \"{}\"", p.alias)
+            let q_alias = cx.graph.dialect.quote(&p.alias)?;
+            Ok(format!("__ranked.{src} AS {q_alias}"))
         })
-        .collect();
-    let inner_select: Vec<String> = key_cols.iter().map(|c| format!("{in_alias}.{c} AS \"{c}\"")).collect();
+        .collect::<Result<Vec<_>>>()?;
+    let inner_select: Vec<String> = key_cols
+        .iter()
+        .map(|c| -> Result<String> {
+            let q_col = cx.graph.dialect.quote(c)?;
+            Ok(format!("{in_alias}.{c} AS {q_col}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(format!(
         "SELECT\n\t{}\nFROM (\n\tSELECT\n\t\t{},\n\t\t{rn_fn} OVER ({part_clause}ORDER BY {metric_order}{tiebreak}) AS __rn\n\tFROM {in_cte} {in_alias}\n) __ranked\nWHERE __ranked.__rn <= {}",
@@ -1465,17 +1477,40 @@ fn render_rank_filter<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, rf: &crate::dag::Ra
     ))
 }
 
+fn proj_chain_has_ref(p: &crate::resolved::ResolvedProjection, pref: &str) -> bool {
+    if p.def.reference == pref {
+        return true;
+    }
+    let mut cur = p.source();
+    while let Some(s) = cur {
+        if s.def.reference == pref {
+            return true;
+        }
+        cur = s.source();
+    }
+    false
+}
+
+fn proj_chain_has_pid(p: &crate::resolved::ResolvedProjection, pid: usize) -> bool {
+    if p.pid == pid {
+        return true;
+    }
+    let mut cur = p.source();
+    while let Some(s) = cur {
+        if s.pid == pid {
+            return true;
+        }
+        cur = s.source();
+    }
+    false
+}
+
 fn find_node_projection_by_ref<'n, 'a>(node: &'n Node<'a>, pref: &str) -> Option<&'n Projected<'a>> {
-    node.projections.iter().find(|p| {
-        p.proj.def.reference == pref
-            || p.proj.source().is_some_and(|s| s.def.reference == pref)
-    })
+    node.projections.iter().find(|p| proj_chain_has_ref(&p.proj, pref))
 }
 
 fn find_node_projection_by_pid<'n, 'a>(node: &'n Node<'a>, pid: usize) -> Option<&'n Projected<'a>> {
-    node.projections
-        .iter()
-        .find(|p| p.proj.pid == pid || p.proj.source().is_some_and(|s| s.pid == pid))
+    node.projections.iter().find(|p| proj_chain_has_pid(&p.proj, pid))
 }
 
 fn node_covers_stage_tree(node: &Node, tree: &crate::resolved::StageTree) -> bool {
@@ -1672,19 +1707,46 @@ fn render_stage_predicate(
     if !other_sqls.is_empty() {
         let lhs = as_comparand(&lower_if_str(lhs_sql)?);
         let rhs = as_comparand(&lower_if_str(&other_sqls[0])?);
-        if f.predicate == Between {
-            let end = as_comparand(&lower_if_str(other_sqls.get(1).map(String::as_str).unwrap_or(""))?);
-            return Ok(format!("{lhs} BETWEEN {rhs} AND {end}"));
-        }
-        let op = predicate_op(f.predicate).ok_or_else(|| Error::Resolution(format!("Unsupported comparison predicate {}", f.predicate.name())))?;
-        return Ok(format!("{lhs} {op} {rhs}"));
+        let not = |s: String| format!("NOT ({s})");
+        return Ok(match f.predicate {
+            Between => {
+                let end = as_comparand(&lower_if_str(other_sqls.get(1).map(String::as_str).unwrap_or(""))?);
+                format!("{lhs} BETWEEN {rhs} AND {end}")
+            }
+            Contains => d.string_contains(&lhs, &rhs)?,
+            StartsWith => d.string_starts_with(&lhs, &rhs)?,
+            EndsWith => d.string_ends_with(&lhs, &rhs)?,
+            DoesNotContain => not(d.string_contains(&lhs, &rhs)?),
+            DoesNotStartWith => not(d.string_starts_with(&lhs, &rhs)?),
+            DoesNotEndWith => not(d.string_ends_with(&lhs, &rhs)?),
+            _ => {
+                let op = predicate_op(f.predicate)
+                    .ok_or_else(|| Error::Resolution(format!("Unsupported comparison predicate {}", f.predicate.name())))?;
+                format!("{lhs} {op} {rhs}")
+            }
+        });
     }
 
     let val = f.filter_value.as_deref().unwrap_or("");
     let val_end = f.filter_value_end.as_deref().unwrap_or("");
+    if is_date && !matches!(f.predicate, InList | ExcludeList | IsNull | IsNotNull) {
+        let synth = zsql_semantic::Field::dimension(
+            0,
+            "__stage_date".into(),
+            "__stage_date".into(),
+            dt,
+        );
+        return dates::filter_sql(d, &synth, lhs_sql, f.predicate, val, f.filter_value_end.as_deref(), None)
+            .map_err(Error::Resolution);
+    }
     let lit_scalar = |v: &str| -> Result<String> {
         if is_date {
-            Ok(d.string_lit(v.trim().trim_matches(|c| c == '\'' || c == '"'))?)
+            let clean = v.trim().trim_matches(|c| c == '\'' || c == '"');
+            if dt == Some(DataType::DateTime) {
+                Ok(d.timestamp_literal(clean)?)
+            } else {
+                Ok(d.date_literal(clean)?)
+            }
         } else if is_string {
             Ok(d.string_lit(&v.trim().to_lowercase())?)
         } else {

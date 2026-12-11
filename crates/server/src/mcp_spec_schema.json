@@ -534,6 +534,11 @@
     "window_frame": {
       "type": "object",
       "additionalProperties": false,
+      "required": [
+        "unit",
+        "start",
+        "end"
+      ],
       "properties": {
         "unit": {
           "type": "string",
@@ -541,7 +546,7 @@
             "rows",
             "range"
           ],
-          "description": "Frame unit (rows when absent)."
+          "description": "Frame unit: \"rows\" or \"range\"."
         },
         "start": {
           "description": "Start bound: \"unbounded_preceding\", \"current_row\", or an integer offset (negative = preceding, positive = following).",
@@ -591,17 +596,12 @@
             "field": {
               "type": "string"
             },
-            "truncate": {
-              "type": "string",
-              "enum": [
-                "day",
-                "week",
-                "month",
-                "quarter",
-                "year",
-                "hour",
-                "minute"
-              ]
+            "decorators": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/decorator"
+              },
+              "description": "Optional dimension decorators (e.g. truncate or extract) defining the LOD grain."
             }
           }
         }
@@ -649,7 +649,7 @@
                 "ignore",
                 "ignore_excluded"
               ],
-              "description": "How query-level dimension filters apply inside the LOD subquery (defaults: apply for include, ignore_excluded for exclude, ignore for fixed)."
+              "description": "How query-level dimension filters apply inside the LOD subquery (defaults to \"apply\" for all modes: include, exclude, and fixed)."
             }
           }
         }

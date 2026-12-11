@@ -100,7 +100,13 @@ fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &Res
             if t.bool("percent_change", false) {
                 sources.push(Reference::Node { entity: crate::dag::Entity::Proj(re_calc), node: re_agg });
             } else {
+                let re_inputs = graph.nodes[re_agg].plain_inputs();
                 graph.destroy_node(re_agg);
+                for inp in re_inputs {
+                    if !graph.nodes[inp].removed && graph.nodes[inp].outputs.is_empty() {
+                        graph.destroy_node(inp);
+                    }
+                }
             }
             graph.nodes[root].field_refs.insert(
                 crate::dag::RefKey::Proj(final_calc.pid),

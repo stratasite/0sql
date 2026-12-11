@@ -204,7 +204,7 @@ pub fn tokenize(sql: &str, quote: &str) -> Vec<Token> {
             }
             _ => {}
         }
-        // Numeric literal
+        // Numeric literal (including optional decimal and scientific notation `1e6`, `1.5e-3`)
         if b.is_ascii_digit() {
             let start = i;
             while i < len && bytes[i].is_ascii_digit() {
@@ -214,6 +214,18 @@ pub fn tokenize(sql: &str, quote: &str) -> Vec<Token> {
                 i += 1;
                 while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
+                }
+            }
+            if i < len && matches!(bytes[i], b'e' | b'E') {
+                let mut j = i + 1;
+                if j < len && matches!(bytes[j], b'+' | b'-') {
+                    j += 1;
+                }
+                if j < len && bytes[j].is_ascii_digit() {
+                    i = j;
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
                 }
             }
             out.push(Token { kind: TokenKind::Number, start, end: i });
@@ -229,11 +241,11 @@ pub fn tokenize(sql: &str, quote: &str) -> Vec<Token> {
             out.push(Token { kind: TokenKind::Word(word), start, end: i });
             continue;
         }
-        // Multi-character operators
+        // Multi-character ASCII operators (compare raw bytes so multi-byte UTF-8 chars never panic)
         if i + 1 < len {
-            let two = &sql[i..i + 2];
-            if matches!(two, "::" | "||" | "!=" | "<>" | "<=" | ">=" | "->") {
-                out.push(Token { kind: TokenKind::Op(two.to_string()), start: i, end: i + 2 });
+            let two_b = &bytes[i..i + 2];
+            if matches!(two_b, b"::" | b"||" | b"!=" | b"<>" | b"<=" | b">=" | b"->") {
+                out.push(Token { kind: TokenKind::Op(sql[i..i + 2].to_string()), start: i, end: i + 2 });
                 i += 2;
                 continue;
             }
@@ -334,9 +346,11 @@ fn scan_range(
     let mut i = from;
     while i < to {
         // Detect any `OVER (` window clause, even on non-aggregate window functions like `lag(...) over (...)`.
+        // Still descend inside `OVER (...)` so grouping aggregates inside `ORDER BY` / `PARTITION BY` are discovered.
         if is_word(tokens.get(i), "over") && is_lparen(tokens.get(i + 1)) {
             *windowed = true;
             if let Some(rp) = matching_rparen(tokens, i + 1) {
+                scan_range(sql, tokens, i + 2, rp, aggregates, out, windowed);
                 i = rp + 1;
                 continue;
             }
@@ -370,22 +384,29 @@ fn scan_range(
                     }
                     // Optional `FILTER (WHERE ...)`
                     let mut filter_span: Option<(usize, usize)> = None;
+                    let mut filter_tok_range: Option<(usize, usize)> = None;
                     if cur + 2 < to && is_word(tokens.get(cur), "filter") && is_lparen(tokens.get(cur + 1)) {
                         if let Some(frp) = matching_rparen(tokens, cur + 1) {
                             if is_word(tokens.get(cur + 2), "where") && cur + 3 <= frp {
                                 let cond_start = if cur + 3 < frp { tokens[cur + 3].start } else { tokens[frp].start };
                                 let cond_end = tokens[frp].start;
                                 filter_span = Some((cond_start, cond_end));
+                                filter_tok_range = Some((cur + 3, frp));
                             }
                             cur = frp + 1;
                         }
                     }
                     // If followed by `OVER (...)`, this call is a WINDOW function, NOT a grouping aggregate!
-                    // Descend into its arguments in case it wraps an inner grouping aggregate (e.g. `sum(sum(x)) over (...)`).
+                    // Descend into its arguments, FILTER clause, and OVER (...) clause in case any of them wrap
+                    // a grouping aggregate (e.g. `sum(sum(x)) over (order by avg(y))`).
                     if cur < to && is_word(tokens.get(cur), "over") && is_lparen(tokens.get(cur + 1)) {
                         *windowed = true;
                         scan_range(sql, tokens, val_lp + 1, val_rp, aggregates, out, windowed);
+                        if let Some((f_from, f_to)) = filter_tok_range {
+                            scan_range(sql, tokens, f_from, f_to, aggregates, out, windowed);
+                        }
                         if let Some(orp) = matching_rparen(tokens, cur + 1) {
+                            scan_range(sql, tokens, cur + 2, orp, aggregates, out, windowed);
                             i = orp + 1;
                         } else {
                             i = cur + 1;
@@ -510,16 +531,17 @@ pub fn unwrap_simple_aggregate(sql: &str, quote: &str) -> Option<SimpleAggregate
         }
     }
     let distinct = is_word(arg_tokens.first(), "distinct");
-    let body_tokens = if distinct { &arg_tokens[1..] } else { arg_tokens };
+    let has_all = !distinct && is_word(arg_tokens.first(), "all");
+    let body_tokens = if distinct || has_all { &arg_tokens[1..] } else { arg_tokens };
     if body_tokens.is_empty() {
         return None;
     }
-    let wild = body_tokens.len() == 1 && matches!(body_tokens[0].kind, TokenKind::Star);
+    let raw_wild = body_tokens.len() == 1 && matches!(body_tokens[0].kind, TokenKind::Star);
     let raw_inner = sql[body_tokens[0].start..body_tokens.last().unwrap().end].trim();
-    let inner = match filter_cond {
-        Some(cond) if wild => format!("CASE WHEN {cond} THEN 1 END"),
-        Some(cond) => format!("CASE WHEN {cond} THEN {raw_inner} END"),
-        None => raw_inner.to_string(),
+    let (wild, inner) = match filter_cond {
+        Some(cond) if raw_wild => (false, format!("(CASE WHEN {cond} THEN 1 END)")),
+        Some(cond) => (false, format!("(CASE WHEN {cond} THEN {raw_inner} END)")),
+        None => (raw_wild, raw_inner.to_string()),
     };
     Some(SimpleAggregate { func: func.clone(), distinct, wild, inner })
 }
@@ -817,8 +839,21 @@ mod parser_tests {
                 func: "sum".into(),
                 distinct: false,
                 wild: false,
-                inner: "CASE WHEN status = 'paid' THEN amount END".into()
+                inner: "(CASE WHEN status = 'paid' THEN amount END)".into()
             })
+        );
+        assert_eq!(
+            unwrap_simple_aggregate("count(*) filter (where status = 'paid')", "\"@exp\""),
+            Some(SimpleAggregate {
+                func: "count".into(),
+                distinct: false,
+                wild: false,
+                inner: "(CASE WHEN status = 'paid' THEN 1 END)".into()
+            })
+        );
+        assert_eq!(
+            unwrap_simple_aggregate("sum(all amount)", "\"@exp\""),
+            Some(SimpleAggregate { func: "sum".into(), distinct: false, wild: false, inner: "amount".into() })
         );
         // Wrapped or compound expressions must NOT unwrap.
         assert_eq!(unwrap_simple_aggregate("sum(x) / 100", "\"@exp\""), None);

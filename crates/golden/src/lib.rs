@@ -184,10 +184,49 @@ impl Fixtures {
 /// Reversible normalization for the approved Phase 0 NULL-safe join ON clause:
 /// rewrites the exact two-equality form
 /// `COALESCE(L_wrap, c) = COALESCE(R_wrap, c) AND (L IS NULL) = (R IS NULL)`
-/// back to `L = R` on `ON` / `AND` join lines before comparing against Rails
-/// goldens, leaving every other byte strictly checked.
+/// back to `L = R` strictly on `JOIN ... ON` / continuation `AND` lines (never
+/// inside `WHERE`/`HAVING`), validating both sentinel literals and text-cast types.
 pub fn normalize_null_safe_on(sql: &str) -> String {
-    sql.lines().map(normalize_null_safe_line).collect::<Vec<_>>().join("\n")
+    let mut in_join_on = false;
+    let mut out = Vec::new();
+    for line in sql.lines() {
+        let trimmed = line.trim_start();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.contains("JOIN ") || upper.starts_with("ON ") {
+            in_join_on = true;
+            if upper.starts_with("ON ") {
+                out.push(normalize_null_safe_line(line));
+            } else {
+                out.push(line.to_string());
+            }
+            continue;
+        }
+        if upper.starts_with("WHERE")
+            || upper.starts_with("GROUP BY")
+            || upper.starts_with("HAVING")
+            || upper.starts_with("ORDER BY")
+            || upper.starts_with("SELECT")
+            || upper.starts_with("FROM")
+            || upper.starts_with("LIMIT")
+            || trimmed.starts_with(')')
+        {
+            in_join_on = false;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_join_on {
+            out.push(normalize_null_safe_line(line));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
+}
+
+fn is_valid_sentinel(s: &str) -> bool {
+    let u = s.trim().to_ascii_uppercase();
+    matches!(u.as_str(), "''" | "0" | "FALSE")
+        || u.contains("1970-01-01")
 }
 
 fn normalize_null_safe_line(line: &str) -> String {
@@ -219,7 +258,7 @@ fn strip_two_equality(expr: &str) -> Option<String> {
     let (l_coal, r_coal) = first.split_once(" = ")?;
     let (l_inner, c1) = split_coalesce_last(l_coal.trim())?;
     let (r_inner, c2) = split_coalesce_last(r_coal.trim())?;
-    if c1 != c2 {
+    if c1 != c2 || !is_valid_sentinel(c1) {
         return None;
     }
     if !matches_wrapped(l_inner, l) || !matches_wrapped_right(r_inner, r) {
@@ -267,13 +306,21 @@ fn split_coalesce_last(s: &str) -> Option<(&str, &str)> {
 }
 
 fn strip_text_cast(s: &str) -> Option<&str> {
+    let is_text_ty = |ty: &str| {
+        matches!(
+            ty.trim().to_ascii_uppercase().as_str(),
+            "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "NVARCHAR(MAX)" | "NULLABLE(STRING)"
+        )
+    };
     if let Some(rest) = s.strip_prefix("CAST(").and_then(|x| x.strip_suffix(')')) {
-        if let Some((inner, _ty)) = rest.rsplit_once(" AS ") {
-            return Some(inner.trim());
+        if let Some((inner, ty)) = rest.rsplit_once(" AS ") {
+            if is_text_ty(ty) {
+                return Some(inner.trim());
+            }
         }
     }
     if let Some((inner, ty)) = s.rsplit_once("::") {
-        if matches!(ty.to_ascii_uppercase().as_str(), "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "NVARCHAR(MAX)") {
+        if is_text_ty(ty) {
             return Some(inner.trim());
         }
     }
@@ -859,25 +906,34 @@ mod known_tests {
     #[test]
     fn null_safe_on_normalization_rewrites_only_exact_two_equality_shape() {
         assert_eq!(
-            normalize_null_safe_on("\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"),
-            "\t\tON A1.dim = A0.dim"
+            normalize_null_safe_on(
+                "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"
+            ),
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON A1.dim = A0.dim"
         );
         assert_eq!(
             normalize_null_safe_on(
-                "\t\tAND COALESCE(A2.dim, '1970-01-01'::DATE) = COALESCE(A0.dim, A1.dim, '1970-01-01'::DATE) AND (A2.dim IS NULL) = (COALESCE(A0.dim, A1.dim) IS NULL)"
+                "\tFULL OUTER JOIN ag2 A2\n\t\tAND COALESCE(A2.dim, '1970-01-01'::DATE) = COALESCE(A0.dim, A1.dim, '1970-01-01'::DATE) AND (A2.dim IS NULL) = (COALESCE(A0.dim, A1.dim) IS NULL)"
             ),
-            "\t\tAND A2.dim = COALESCE(A0.dim, A1.dim)"
+            "\tFULL OUTER JOIN ag2 A2\n\t\tAND A2.dim = COALESCE(A0.dim, A1.dim)"
         );
         assert_eq!(
             normalize_null_safe_on(
-                "\t\tON COALESCE(A1.dim::VARCHAR, '') = COALESCE(A0.dim::VARCHAR, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"
+                "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim::VARCHAR, '') = COALESCE(A0.dim::VARCHAR, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"
             ),
-            "\t\tON A1.dim = A0.dim"
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON A1.dim = A0.dim"
         );
-        // Mismatched sentinels or mismatched sides must not normalize.
-        let bad = "\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, 'x') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        // Mismatched sentinels, unknown sentinels, bogus casts, and WHERE lines must not normalize.
+        let bad = "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, 'x') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
         assert_eq!(normalize_null_safe_on(bad), bad);
-        let non_on = "\tSELECT COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
-        assert_eq!(normalize_null_safe_on(non_on), non_on);
+        let bad_sentinel =
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim, 'bogus') = COALESCE(A0.dim, 'bogus') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(bad_sentinel), bad_sentinel);
+        let bad_cast =
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(CAST(A1.dim AS INT), '') = COALESCE(CAST(A0.dim AS INT), '') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(bad_cast), bad_cast);
+        let in_where =
+            "WHERE\n\t1 = 1\n\tAND COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(in_where), in_where);
     }
 }

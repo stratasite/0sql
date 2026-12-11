@@ -120,7 +120,11 @@ fn resolve_lod_dim<'a>(semantic: &'a SemanticModel, ld: &LodDim, alias: &str) ->
 fn same_lod_dim(p: &ResolvedProjection, ld: &LodDim) -> bool {
     !p.is_calculation()
         && p.def.field_uid.as_deref() == Some(ld.field_uid.as_str())
-        && (ld.decorators.is_empty() || p.def.decorators == ld.decorators)
+        && p.def
+            .decorators
+            .iter()
+            .map(zsql_spec::Decorator::column_key)
+            .eq(ld.decorators.iter().map(zsql_spec::Decorator::column_key))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,7 +212,8 @@ fn ensure_root_merge<'a>(graph: &mut Graph<'a>, q: &ResolvedQuery<'a>) -> NodeId
     m
 }
 
-fn cleanup_placeholder_holders(graph: &mut Graph, pid: usize, holder_nodes: &[NodeId]) {
+fn cleanup_placeholder_holders(graph: &mut Graph, pid: usize, holder_nodes: &[NodeId], preserve_filters: bool) -> bool {
+    let mut kept_filter_spine = false;
     for &nid in holder_nodes {
         if graph.nodes[nid].removed {
             continue;
@@ -216,10 +221,20 @@ fn cleanup_placeholder_holders(graph: &mut Graph, pid: usize, holder_nodes: &[No
         graph.nodes[nid].delete_projection(pid);
         let has_measure =
             graph.nodes[nid].projections.iter().any(|p| p.is_measure()) || graph.nodes[nid].filters.iter().any(|f| f.is_measure());
-        if !has_measure && covered_elsewhere(graph, nid) {
-            graph.destroy_node(nid);
+        let holds_needed_dim_filters = preserve_filters
+            && (!graph.nodes[nid].filters.is_empty()
+                || !graph.nodes[nid].extra_where.is_empty()
+                || !graph.nodes[nid].strategies.is_empty());
+        if !has_measure {
+            if holds_needed_dim_filters {
+                graph.nodes[nid].should_group_by = Some(true);
+                kept_filter_spine = true;
+            } else if covered_elsewhere(graph, nid) {
+                graph.destroy_node(nid);
+            }
         }
     }
+    kept_filter_spine
 }
 
 // ------------------------------------------------ 1. LodSpec::Include
@@ -349,7 +364,10 @@ fn apply_include<'a>(
     );
 
     let main_root = ensure_root_merge(graph, q);
-    cleanup_placeholder_holders(graph, placeholder.pid, &holder_nodes);
+    let preserve_filters = *query_filters != LodQueryFilters::Apply && !q.filters.is_empty();
+    if cleanup_placeholder_holders(graph, placeholder.pid, &holder_nodes, preserve_filters) {
+        graph.nodes[main_root].join_type = "inner".into();
+    }
     graph.add_edge(re_agg, main_root);
     graph.nodes[main_root]
         .field_refs
@@ -464,7 +482,10 @@ fn apply_coarse<'a>(
     )?;
 
     let main_root = ensure_root_merge(graph, q);
-    cleanup_placeholder_holders(graph, target_proj.pid, &holder_nodes);
+    let preserve_filters = query_filters != LodQueryFilters::Apply && !q.filters.is_empty();
+    if cleanup_placeholder_holders(graph, target_proj.pid, &holder_nodes, preserve_filters) {
+        graph.nodes[main_root].join_type = "inner".into();
+    }
     graph.add_edge(sub_root, main_root);
     graph.nodes[main_root]
         .field_refs
@@ -566,34 +587,61 @@ fn apply_fixed_rollup<'a>(
     let part_tree = prune_filled_tree(&q.tree, &part_fids)
         .unwrap_or_else(|| FilledTree::Group("and".into(), part_fids.iter().map(|&fid| FilledTree::Leaf(fid)).collect()));
 
-    // Prefer a fact universe holding the measure(s) so participating entities reflect
-    // actual fact rows (e.g. customers with sales), not every row of a dimension table.
+    // Collect participating `(query_dims, fixed_dims)` pairs from every fact universe
+    // that holds any measure referenced by this `lod: fixed` rollup, so cross-fact
+    // formulas (e.g. Store + Catalog) include customers active in either fact.
     let part_req_dims: Vec<&'a Field> = part_projs
         .iter()
         .filter_map(|p| p.field)
         .chain(part_filters.iter().flat_map(|f| f.fields()))
         .collect();
-    let first_m = measure_uids.first().and_then(|u| semantic.field_by_uid(u, Some(FieldKind::Measure)));
-    let fact_candidates: Vec<_> = universes
-        .bases
+    let mut part_bases: Vec<std::sync::Arc<crate::universe::Base<'a>>> = Vec::new();
+    let measure_fields: Vec<&'a Field> = measure_uids
         .iter()
-        .filter(|u| {
-            u.datasource.id == graph.datasource.id
-                && first_m.is_none_or(|m| u.has_measure(m.id))
-                && part_req_dims.iter().all(|d| u.has_field(d.id))
-        })
-        .cloned()
+        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure)))
         .collect();
+    for m in &measure_fields {
+        if part_bases.iter().any(|b| b.has_measure(m.id)) {
+            continue;
+        }
+        let cands: Vec<_> = universes
+            .bases
+            .iter()
+            .filter(|u| {
+                u.datasource.id == graph.datasource.id
+                    && u.has_measure(m.id)
+                    && part_req_dims.iter().all(|d| u.has_field(d.id))
+            })
+            .cloned()
+            .collect();
+        if !cands.is_empty() {
+            let sorted = sort_for_max_hints_and_dims(cands, &[*m], &part_req_dims, &q.hints, &part_filters, semantic);
+            if !part_bases.iter().any(|b| b.identity() == sorted[0].identity()) {
+                part_bases.push(sorted[0].clone());
+            }
+        }
+    }
 
-    let part_root = if !fact_candidates.is_empty() {
-        let m_slice: Vec<&Field> = first_m.into_iter().collect();
-        let sorted = sort_for_max_hints_and_dims(fact_candidates, &m_slice, &part_req_dims, &q.hints, &part_filters, semantic);
-        let base = sorted[0].clone();
+    let part_root = if part_bases.len() == 1 {
+        let base = part_bases.remove(0);
         let pid = create_agg_node(graph, semantic, q, base, part_projs, part_filters)?;
         graph.nodes[pid].filter_tree = Some(part_tree);
         graph.nodes[pid].should_group_by = Some(true);
         graph.nodes[pid].purpose = Some("lod_participants");
         pid
+    } else if part_bases.len() > 1 {
+        let mut merge_node = Node::merge(part_projs.clone(), vec![], graph.dialect.final_pass_measure_join_type().to_string());
+        merge_node.should_group_by = Some(false);
+        merge_node.purpose = Some("lod_participants");
+        let mid = graph.add_node(merge_node);
+        for base in part_bases {
+            let pid = create_agg_node(graph, semantic, q, base, part_projs.clone(), part_filters.clone())?;
+            graph.nodes[pid].filter_tree = Some(part_tree.clone());
+            graph.nodes[pid].should_group_by = Some(true);
+            graph.nodes[pid].purpose = Some("lod_participants_branch");
+            graph.add_edge(pid, mid);
+        }
+        mid
     } else {
         let pid = build_and_import_sub_graph(
             graph,
@@ -669,7 +717,7 @@ fn apply_fixed_rollup<'a>(
     );
 
     let main_root = ensure_root_merge(graph, q);
-    cleanup_placeholder_holders(graph, placeholder.pid, &holder_nodes);
+    cleanup_placeholder_holders(graph, placeholder.pid, &holder_nodes, false);
     graph.add_edge(re_agg, main_root);
     graph.nodes[main_root]
         .field_refs

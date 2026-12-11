@@ -107,11 +107,18 @@ fn create_snap_nodes<'a>(
             }
         }
         let filters: Vec<_> = graph.nodes[id].filters.iter().map(|f| f.filter.clone()).collect();
+        let node_filter_tree = graph.nodes[id].filter_tree.clone();
+        let node_extra_where = graph.nodes[id].extra_where.clone();
         for m in &measures {
             graph.nodes[id].delete_field(m.id);
         }
         let base = graph.nodes[id].universe.clone().expect("agg universe");
         let snap = create_agg_node(graph, semantic, q, base, projections, filters)?;
+        if node_filter_tree.is_some() || !node_extra_where.is_empty() {
+            graph.nodes[snap].filter_tree = node_filter_tree;
+            graph.nodes[snap].extra_where.extend(node_extra_where);
+            crate::resolver::set_subtrees(graph, snap, semantic, q)?;
+        }
         create_snapshot_query(graph, snap, semantic, q)?;
         snap_nodes.push(snap);
     }

@@ -374,11 +374,33 @@ impl Filter {
     }
 }
 
-/// Deterministic stage of a projection when targeted by an alias filter.
-pub fn projection_filter_stage(p: &Projection, aggregates: &[&str]) -> FilterStage {
-    if p.decorators.iter().any(|d| d.kind == DecoratorKind::Window)
-        || (p.is_calculation() && p.sql.as_deref().is_some_and(|s| crate::expr::analyze_aggregates(s, aggregates, "\"@exp\"").1))
-    {
+/// Deterministic stage of a projection when targeted by an alias filter,
+/// walking `projection_refs` transitively so calculations over windowed
+/// projections run at `FilterStage::PostWindow` (Stage 3).
+pub fn projection_filter_stage_in(p: &Projection, projections: &[Projection], aggregates: &[&str]) -> FilterStage {
+    fn is_windowed(p: &Projection, projections: &[Projection], aggregates: &[&str], visited: &mut Vec<String>) -> bool {
+        if visited.contains(&p.reference) {
+            return false;
+        }
+        visited.push(p.reference.clone());
+        if p.decorators.iter().any(|d| d.kind == DecoratorKind::Window)
+            || (p.is_calculation() && p.sql.as_deref().is_some_and(|s| crate::expr::analyze_aggregates(s, aggregates, "\"@exp\"").1))
+        {
+            return true;
+        }
+        for pref in &p.projection_refs {
+            if let Some(peer) = projections.iter().find(|x| {
+                x.reference == *pref
+                    || x.alias.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(pref))
+            }) {
+                if is_windowed(peer, projections, aggregates, visited) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    if is_windowed(p, projections, aggregates, &mut Vec::new()) {
         return FilterStage::PostWindow;
     }
     if p.is_measure_like() {
@@ -386,6 +408,11 @@ pub fn projection_filter_stage(p: &Projection, aggregates: &[&str]) -> FilterSta
     } else {
         FilterStage::PreAgg
     }
+}
+
+/// Deterministic stage of a projection when targeted by an alias filter.
+pub fn projection_filter_stage(p: &Projection, aggregates: &[&str]) -> FilterStage {
+    projection_filter_stage_in(p, &[], aggregates)
 }
 
 /// Deterministic stage of a single filter leaf.
@@ -396,7 +423,7 @@ pub fn filter_stage(f: &Filter, projections: &[Projection], aggregates: &[&str])
         projections
             .iter()
             .find(|p| p.reference == *pref)
-            .map(|p| projection_filter_stage(p, aggregates))
+            .map(|p| projection_filter_stage_in(p, projections, aggregates))
             .unwrap_or(FilterStage::PostAgg)
     } else if f.field_kind == Some(FieldKind::Measure) {
         FilterStage::PostAgg
@@ -408,7 +435,7 @@ pub fn filter_stage(f: &Filter, projections: &[Projection], aggregates: &[&str])
             projections
                 .iter()
                 .find(|p| p.reference == *pref)
-                .map(|p| projection_filter_stage(p, aggregates))
+                .map(|p| projection_filter_stage_in(p, projections, aggregates))
                 .unwrap_or(FilterStage::PostAgg)
         } else if o.field_kind == FieldKind::Measure {
             FilterStage::PostAgg

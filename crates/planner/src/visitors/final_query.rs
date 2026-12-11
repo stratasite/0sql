@@ -39,7 +39,7 @@ pub fn to_sql(graph: &Graph, q: &ResolvedQuery) -> Result<(String, usize)> {
             .collect::<Result<Vec<_>>>()?;
         let where_clauses = crate::visitors::sql::render_stage3_where(graph, q)?;
         let order_clauses = crate::visitors::sql::render_stage3_order_by(graph, q)?;
-        let mut outer = format!("SELECT\n\t{}\nFROM\n\t{root_cte}", select_cols.join(",\n\t"));
+        let mut outer = format!("SELECT\n\t{}\nFROM\n\t{root_cte} __s3", select_cols.join(",\n\t"));
         if !where_clauses.is_empty() {
             outer.push_str(&format!("\nWHERE\n\t{}", where_clauses.join("\n\tAND ")));
         }
@@ -71,10 +71,11 @@ pub fn to_sql(graph: &Graph, q: &ResolvedQuery) -> Result<(String, usize)> {
         sql.push_str(&final_stmt);
         Ok((sql, root_at))
     } else if d.temp_table_type() == "subquery" && d.supports_sub_queries() {
-        // The root statement is the whole string here: the intermediates
-        // are spliced into it, not placed in front of it.
+        // The root statement is the whole string here: splice intermediates in
+        // reverse topological order (parents before children) so multi-level
+        // nested CTEs (Stage 3, RankFilter, lod: include, Rule 4c) expand completely.
         let mut sql = final_stmt;
-        for (a, inter) in &intermediates {
+        for (a, inter) in intermediates.iter().rev() {
             sql = sql.replace(a, &format!("(\n{inter}\n)"));
         }
         Ok((sql, 0))

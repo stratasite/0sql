@@ -154,7 +154,7 @@ fn cascade_filtered_calculations<'a>(graph: &mut Graph<'a>, q: &ResolvedQuery<'a
                 ))
             })?;
             private_idx += 1;
-            let priv_alias = format!("__flt_{}_{}", calc.pid, private_idx);
+            let priv_alias = format!("__flt_{}_{}", calc.def.reference, private_idx);
             let clone = make_private_slice_projection(m, &priv_alias, &outer_sf, &outer_links, q.next_ordinal());
             graph.nodes[agg_id].add_projection(clone);
             new_sql = entity_gsub(&new_sql, &m.name, &format!("[{priv_alias}]"));
@@ -198,7 +198,7 @@ fn cascade_filtered_calculations<'a>(graph: &mut Graph<'a>, q: &ResolvedQuery<'a
                 }
             }
             private_idx += 1;
-            let priv_alias = format!("__flt_{}_{}", calc.pid, private_idx);
+            let priv_alias = format!("__flt_{}_{}", calc.def.reference, private_idx);
             let clone = make_private_slice_projection(m, &priv_alias, &combined_sf, &combined_links, q.next_ordinal());
             graph.nodes[agg_id].add_projection(clone);
             new_sql = entity_gsub(&new_sql, &peer.alias(), &format!("[{priv_alias}]"));

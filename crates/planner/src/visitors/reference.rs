@@ -10,20 +10,30 @@ use std::rc::Rc;
 use zsql_semantic::{Expression, Field, SemanticModel};
 use zsql_spec::CalcKind;
 
-pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, _q: &ResolvedQuery<'a>) -> Result<()> {
+pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Result<()> {
     for id in graph.post_order() {
         match graph.nodes[id].kind {
-            NodeKind::Query | NodeKind::Aggregation => visit_query_node(graph, id, semantic)?,
-            NodeKind::Merge => visit_merge_node(graph, id, semantic)?,
+            NodeKind::Query | NodeKind::Aggregation => visit_query_node(graph, id, semantic, q)?,
+            NodeKind::Merge => visit_merge_node(graph, id, semantic, q)?,
         }
     }
     Ok(())
 }
 
-fn visit_query_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel) -> Result<()> {
+fn visit_query_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Result<()> {
     let fields: Vec<&Field> = {
         let n = &graph.nodes[id];
-        n.dimensions().into_iter().chain(n.measures()).collect()
+        let mut fs: Vec<&Field> = n.dimensions().into_iter().chain(n.measures()).collect();
+        if (n.purpose.is_none() || n.purpose == Some("temporal")) && n.owner.is_none() {
+            if let Some(u) = &n.universe {
+                for d in crate::resolver::stage_tree_fields(&q.stage1_alias_filters, zsql_semantic::FieldKind::Dimension) {
+                    if u.has_field(d.id) && !fs.iter().any(|x| x.id == d.id) {
+                        fs.push(d);
+                    }
+                }
+            }
+        }
+        fs
     };
 
     for field in fields {
@@ -306,7 +316,7 @@ fn create_greedy_filter_ref<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a
 }
 
 /// Rails `set_field_reference_by_input_nodes` for a merge.
-fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel) -> Result<()> {
+fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Result<()> {
     let inputs = graph.nodes[id].inputs.clone();
     let projections: Vec<_> = graph.nodes[id].projections.iter().map(|p| p.proj.clone()).collect();
 
@@ -381,9 +391,19 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
             }
         }
     }
-    // Every field a filter reads, a comparison's other side included: the
-    // two measures of one may come from different inputs.
-    let fields: Vec<&'a Field> = graph.nodes[id].filters.iter().flat_map(|f| f.fields().collect::<Vec<_>>()).collect();
+    // Every field a filter reads (including Stage-2/3 mixed ORs on root Merge):
+    // the two measures of one may come from different inputs.
+    let mut fields: Vec<&'a Field> = graph.nodes[id].filters.iter().flat_map(|f| f.fields().collect::<Vec<_>>()).collect();
+    if graph.nodes[id].is_root() {
+        for m in crate::resolver::stage_tree_fields(&q.stage2_filters, zsql_semantic::FieldKind::Measure)
+            .into_iter()
+            .chain(crate::resolver::stage_tree_fields(&q.stage3_filters, zsql_semantic::FieldKind::Measure))
+        {
+            if !fields.iter().any(|x| x.id == m.id) {
+                fields.push(m);
+            }
+        }
+    }
     for field in fields {
         build_out_multi_source_reference(graph, id, semantic, RefKey::Field(field.id))?;
         if graph.nodes[id].field_refs.contains_key(&RefKey::Field(field.id)) {

@@ -22,6 +22,28 @@ fn uniq_fields(fields: Vec<&Field>) -> Vec<&Field> {
     out
 }
 
+pub fn stage_tree_fields<'a>(trees: &[crate::resolved::StageTree<'a>], kind: FieldKind) -> Vec<&'a Field> {
+    fn walk<'a>(t: &crate::resolved::StageTree<'a>, kind: FieldKind, out: &mut Vec<&'a Field>) {
+        match t {
+            crate::resolved::StageTree::Group(_, kids) => kids.iter().for_each(|k| walk(k, kind, out)),
+            crate::resolved::StageTree::Leaf(sf) => {
+                for leaf in std::iter::once(&sf.target).chain(sf.others.iter()) {
+                    if let crate::resolved::StageLeaf::Field(f) = leaf {
+                        if f.kind == kind && !out.iter().any(|x| x.id == f.id) {
+                            out.push(*f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for t in trees {
+        walk(t, kind, &mut out);
+    }
+    out
+}
+
 pub fn measures<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Vec<&'a Field> {
     let mut uids: Vec<&str> = Vec::new();
     for p in q.projections.iter().filter(|p| !p.is_calculation() && p.is_measure()) {
@@ -29,6 +51,12 @@ pub fn measures<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Vec<&
     }
     for f in &q.filters {
         uids.extend(f.fields().filter(|x| x.is_measure()).map(|x| x.uid.as_str()));
+    }
+    for m in stage_tree_fields(&q.stage2_filters, FieldKind::Measure)
+        .into_iter()
+        .chain(stage_tree_fields(&q.stage3_filters, FieldKind::Measure))
+    {
+        uids.push(m.uid.as_str());
     }
     for p in q.projections.iter().filter(|p| p.is_calculation()) {
         for u in &p.def.measure_refs {
@@ -47,6 +75,9 @@ pub fn dimensions<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Vec
     }
     for f in &q.filters {
         uids.extend(f.fields().filter(|x| x.is_dimension()).map(|x| x.uid.as_str()));
+    }
+    for d in stage_tree_fields(&q.stage1_alias_filters, FieldKind::Dimension) {
+        uids.push(d.uid.as_str());
     }
     for p in q.projections.iter().filter(|p| p.is_calculation()) {
         for u in &p.def.dimension_refs {
@@ -296,7 +327,7 @@ fn resolve_inner<'a>(
                     projections.push(Rc::new(rp));
                 }
             }
-            // Measure filters not cleanly projected get a column in the child.
+            // Measure filters (including Stage-2/3 mixed ORs) not cleanly projected get a column in the child.
             // A comparison of two measures reads both, from whichever
             // universes hold them, at the merge.
             for f in q.filters.iter().filter(|f| f.is_measure()) {
@@ -306,6 +337,19 @@ fn resolve_inner<'a>(
                     };
                     let projected = q.projections.iter().any(clean) || (f.is_comparison() && projections.iter().any(clean));
                     if !projected {
+                        projections.push(Rc::new(ResolvedProjection::for_field(m)));
+                    }
+                }
+            }
+            for m in stage_tree_fields(&q.stage2_filters, FieldKind::Measure)
+                .into_iter()
+                .chain(stage_tree_fields(&q.stage3_filters, FieldKind::Measure))
+            {
+                if u.has_field(m.id) {
+                    let clean = |p: &Rc<ResolvedProjection<'a>>| {
+                        p.field_id() == Some(m.id) && p.def.decorators.is_empty() && !p.is_filtered() && !p.has_lod()
+                    };
+                    if !projections.iter().any(clean) {
                         projections.push(Rc::new(ResolvedProjection::for_field(m)));
                     }
                 }
@@ -461,7 +505,14 @@ pub fn set_subtrees<'a>(graph: &mut Graph<'a>, id: usize, semantic: &'a Semantic
     let node = &graph.nodes[id];
     let base = node.universe.clone().expect("query node has a universe");
     let measures = node.measures();
-    let dimensions = node.dimensions();
+    let mut dimensions = node.dimensions();
+    if (node.purpose.is_none() || node.purpose == Some("temporal")) && node.owner.is_none() {
+        for d in stage_tree_fields(&q.stage1_alias_filters, FieldKind::Dimension) {
+            if base.has_field(d.id) && !dimensions.iter().any(|x| x.id == d.id) {
+                dimensions.push(d);
+            }
+        }
+    }
     let sorted = sort_paths_for_max_hints_and_dims(semantic, base, &measures, &dimensions, &q.hints);
     graph.nodes[id].subtrees = prune_to_minimum(sorted, &measures, &dimensions)?;
     Ok(())

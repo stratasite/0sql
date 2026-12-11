@@ -129,7 +129,16 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
             return true;
         }
         if let Some(pref) = &f.target_projection {
-            return level.drop.contains(pref);
+            if level.drop.contains(pref) {
+                return true;
+            }
+        }
+        for op in [&f.value_field, &f.value_end_field].into_iter().flatten() {
+            if let Some(pref) = &op.target_projection {
+                if level.drop.contains(pref) {
+                    return true;
+                }
+            }
         }
         f.field_kind == Some(FieldKind::Measure)
             || [&f.value_field, &f.value_end_field].iter().any(|o| o.as_ref().map(|o| o.field_kind == FieldKind::Measure).unwrap_or(false))
@@ -154,8 +163,12 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
     }
     dropped_refs.sort();
     dropped_refs.dedup();
-    let dropped_filters: Vec<Value> =
-        query.filters.iter().filter(|f| dropped_refs.contains(&f.reference)).map(|f| filter_value(semantic, f)).collect();
+    let dropped_filters: Vec<Value> = query
+        .filters
+        .iter()
+        .filter(|f| dropped_refs.contains(&f.reference))
+        .map(|f| filter_value(semantic, &detail.projections, f))
+        .collect();
     query.filters.retain(|f| !dropped_refs.contains(&f.reference));
 
     // 3. Drop the dimensions the level does not keep, then what needs them.
@@ -169,12 +182,38 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
     let keeps_date = field_dims.iter().any(|x| is_date(x) && level.keep.contains(&x.reference));
 
     // Simplify `lod: exclude` when excluded dimensions are already dropped by
-    // this level (§7: exclude simplifies at coarser levels).
+    // this level (§7: exclude simplifies at coarser levels, preserving
+    // `query_filters: ignore | ignore_excluded` semantics).
+    let kept_lod_dims: Vec<zsql_spec::LodDim> = detail
+        .projections
+        .iter()
+        .filter(|p| level.keep.contains(&p.reference) && !p.is_calculation() && p.field_kind == Some(FieldKind::Dimension))
+        .filter_map(|p| {
+            let uid = p.field_uid.clone()?;
+            Some(zsql_spec::LodDim { field_uid: uid, decorators: p.decorators.clone() })
+        })
+        .collect();
+    let filtered_dim_uids: Vec<&str> = query
+        .filters
+        .iter()
+        .filter(|f| f.field_kind == Some(FieldKind::Dimension))
+        .map(|f| f.field_uid.as_str())
+        .collect();
     for p in query.projections.iter_mut() {
-        if let Some(zsql_spec::Lod { kind: zsql_spec::LodKind::Exclude(dims), .. }) = &mut p.lod {
-            dims.retain(|d| !dropped_uids.contains(&d.field_uid.as_str()));
-            if dims.is_empty() {
-                p.lod = None;
+        if let Some(lod) = &mut p.lod {
+            if let zsql_spec::LodKind::Exclude(dims) = &mut lod.kind {
+                let qf = lod.query_filters;
+                dims.retain(|d| {
+                    !dropped_uids.contains(&d.field_uid.as_str())
+                        || (qf == zsql_spec::LodQueryFilters::IgnoreExcluded && filtered_dim_uids.contains(&d.field_uid.as_str()))
+                });
+                if dims.is_empty() {
+                    if qf == zsql_spec::LodQueryFilters::Apply {
+                        p.lod = None;
+                    } else {
+                        lod.kind = zsql_spec::LodKind::Fixed(kept_lod_dims.clone());
+                    }
+                }
             }
         }
     }
@@ -347,10 +386,21 @@ fn leaves(t: &Tree, out: &mut Vec<String>) {
 }
 
 /// A dropped filter as a caller would write it.
-fn filter_value(semantic: &SemanticModel, f: &Filter) -> Value {
-    let name =
-        |uid: &str, kind: Option<FieldKind>| semantic.field_by_uid(uid, kind).map(|x| x.name.clone()).unwrap_or_else(|| uid.to_string());
-    let mut v = json!({ "field": name(&f.field_uid, f.field_kind), "predicate": f.predicate });
+fn filter_value(semantic: &SemanticModel, projections: &[Projection], f: &Filter) -> Value {
+    let field_name = |uid: &str, kind: Option<FieldKind>, target_proj: Option<&str>| -> String {
+        if let Some(pref) = target_proj {
+            if let Some(p) = projections.iter().find(|p| p.reference == pref) {
+                if let Some(a) = &p.alias {
+                    return a.clone();
+                }
+            }
+        }
+        semantic.field_by_uid(uid, kind).map(|x| x.name.clone()).unwrap_or_else(|| uid.to_string())
+    };
+    let mut v = json!({
+        "field": field_name(&f.field_uid, f.field_kind, f.target_projection.as_deref()),
+        "predicate": f.predicate
+    });
     if let Some(x) = &f.filter_value {
         v["value"] = json!(x);
     }
@@ -358,10 +408,10 @@ fn filter_value(semantic: &SemanticModel, f: &Filter) -> Value {
         v["value_end"] = json!(x);
     }
     if let Some(o) = &f.value_field {
-        v["value_field"] = json!(name(&o.field_uid, Some(o.field_kind)));
+        v["value_field"] = json!(field_name(&o.field_uid, Some(o.field_kind), o.target_projection.as_deref()));
     }
     if let Some(o) = &f.value_end_field {
-        v["value_end_field"] = json!(name(&o.field_uid, Some(o.field_kind)));
+        v["value_end_field"] = json!(field_name(&o.field_uid, Some(o.field_kind), o.target_projection.as_deref()));
     }
     v
 }

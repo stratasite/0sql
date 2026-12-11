@@ -1441,6 +1441,11 @@ fn compile_linear_sum(state: &mut State<'_>, alias: &str, label: &str, lin: Line
     }
 
     if all_terms.is_empty() {
+        if let Some((_, f, _)) = terms.first() {
+            return Ok(SpanOutcome::Inline {
+                sql: format!("(CASE WHEN [{}]@m IS NULL THEN NULL ELSE 0 END)", f.name),
+            });
+        }
         return Ok(SpanOutcome::Inline { sql: "0".to_string() });
     }
     if all_terms.len() == 1 {
@@ -1794,6 +1799,32 @@ fn extract_single_branch_condition(call_sql: &str, span: &AggregateSpan) -> Opti
         lo += 1;
         hi -= 1;
     }
+    // Support `IF(cond, then_val, NULL)` / `IIF(cond, then_val, NULL)` alongside `CASE WHEN`.
+    if hi > lo + 2
+        && matches!(&tokens[lo].kind, TokenKind::Word(w) if w == "if" || w == "iif")
+        && matches!(tokens[lo + 1].kind, TokenKind::LParen)
+        && matching_rparen_tok(&tokens, lo + 1) == Some(hi - 1)
+    {
+        let mut commas = Vec::new();
+        let mut depth_p = 0i32;
+        for (idx, tok) in tokens.iter().enumerate().take(hi - 1).skip(lo + 2) {
+            match tok.kind {
+                TokenKind::LParen => depth_p += 1,
+                TokenKind::RParen => depth_p -= 1,
+                TokenKind::Comma if depth_p == 0 => commas.push(idx),
+                _ => {}
+            }
+        }
+        if commas.len() == 2 {
+            let cond_sql = arg_sql[tokens[lo + 1].end..tokens[commas[0]].start].trim().to_string();
+            let then_sql = arg_sql[tokens[commas[0]].end..tokens[commas[1]].start].trim().to_string();
+            let else_sql = arg_sql[tokens[commas[1]].end..tokens[hi - 1].start].trim().to_string();
+            if else_sql.eq_ignore_ascii_case("null") {
+                return Some(SingleBranch { cond_sql, then_sql, else_sql: Some(else_sql) });
+            }
+        }
+        return None;
+    }
     if hi <= lo || !matches!(&tokens[lo].kind, TokenKind::Word(w) if w == "case") {
         return None;
     }
@@ -1852,6 +1883,19 @@ fn extract_single_branch_condition(call_sql: &str, span: &AggregateSpan) -> Opti
 /// Splits a boolean condition at top-level `AND` keywords (respecting parens,
 /// nested `CASE ... END`, and `BETWEEN x AND y`).
 fn split_top_level_and(cond: &str) -> Vec<String> {
+    let mut trimmed = cond.trim();
+    loop {
+        let toks = tokenize(trimmed, "\"@exp\"");
+        if toks.len() >= 2
+            && matches!(toks[0].kind, TokenKind::LParen)
+            && matching_rparen_tok(&toks, 0) == Some(toks.len() - 1)
+        {
+            trimmed = trimmed[toks[0].end..toks[toks.len() - 1].start].trim();
+        } else {
+            break;
+        }
+    }
+    let cond = trimmed;
     let tokens = tokenize(cond, "\"@exp\"");
     let mut parts = Vec::new();
     let mut seg_start = 0usize;
@@ -2492,7 +2536,10 @@ fn fixed_dims_are_projected(query: &Query, dims: &[LodDim]) -> bool {
     dims.iter().all(|d| {
         proj_dims.iter().any(|p| {
             p.field_uid.as_deref() == Some(d.field_uid.as_str())
-                && (d.decorators.is_empty() || p.decorators == d.decorators)
+                && p.decorators
+                    .iter()
+                    .map(zsql_spec::Decorator::column_key)
+                    .eq(d.decorators.iter().map(zsql_spec::Decorator::column_key))
         })
     })
 }
@@ -2529,7 +2576,15 @@ fn decompose_row_dim_calc(state: &mut State<'_>, query: &mut Query, idx: usize) 
         if let TokenKind::BracketRef { name, tag } = &tok.kind {
             let raw = &inlined[tok.start..tok.end];
             match resolve_bracket_ref(name, *tag, raw, &calc, query, state.semantic, &alias)? {
-                RefTarget::Measure { field, .. } => {
+                RefTarget::Measure { field, peer_idx, .. } => {
+                    if let Some(pidx) = peer_idx {
+                        if query.projections[pidx].is_filtered() {
+                            return Err(Error::Resolution(format!(
+                                "Calculation \"{alias}\" with lod: \"row\" cannot reference filtered projection \"{}\"; apply the filter directly on the query or remove lod: \"row\".",
+                                query.projections[pidx].alias.as_deref().unwrap_or(name)
+                            )));
+                        }
+                    }
                     if !measures.iter().any(|f| f.id == field.id) {
                         measures.push(field);
                     }
@@ -2781,7 +2836,15 @@ fn expand_lod_formula(
         if let TokenKind::BracketRef { name, tag } = &tok.kind {
             let raw = &expanded[tok.start..tok.end];
             match resolve_bracket_ref(name, *tag, raw, calc, query, state.semantic, alias)? {
-                RefTarget::Measure { field, .. } => {
+                RefTarget::Measure { field, peer_idx, .. } => {
+                    if let Some(pidx) = peer_idx {
+                        if query.projections[pidx].is_filtered() {
+                            return Err(Error::Resolution(format!(
+                                "Calculation \"{alias}\" with explicit `lod` cannot reference filtered projection \"{}\" in v1; place the filter directly on \"{alias}\" instead.",
+                                query.projections[pidx].alias.as_deref().unwrap_or(name)
+                            )));
+                        }
+                    }
                     if !measure_uids.contains(&field.uid) {
                         measure_uids.push(field.uid.clone());
                     }
@@ -3064,6 +3127,20 @@ fn decompose_fixed_entity_calc(
     let data_type = calc.calculation_data_type.clone().unwrap_or_else(|| "string".into());
 
     let (entity_sql, measure_uids, dim_uids, _) = expand_lod_formula(&raw_sql, &calc, query, state, &alias, false)?;
+    // Guard against referencing dimensions outside `fixed_dims` inside a `lod: fixed` entity expression.
+    let fixed_uids: Vec<&str> = fixed_dims.iter().map(|d| d.field_uid.as_str()).collect();
+    for duid in &dim_uids {
+        if !fixed_uids.contains(&duid.as_str()) {
+            let dname = state
+                .semantic
+                .field_by_uid(duid, Some(FieldKind::Dimension))
+                .map(|f| f.name.as_str())
+                .unwrap_or(duid.as_str());
+            return Err(Error::Resolution(format!(
+                "Calculation \"{alias}\" with lod: fixed references dimension \"{dname}\", which is not in its `fixed` grain. Add \"{dname}\" to `fixed` or aggregate it."
+            )));
+        }
+    }
 
     // Anchor the placeholder dimension `syndir:lod_...` on every base universe that
     // reaches ALL entity key dimensions `fixed_dims`, so every consuming Aggregation/Query

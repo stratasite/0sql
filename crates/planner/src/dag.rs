@@ -596,7 +596,20 @@ impl<'a> Node<'a> {
             format!("{} \nprojections: \n\t{} \nfilters: \n\t{}", self.kind.class_name(), projections.join("\n\t"), filters.join("\n\t"));
         if let Some(ft) = &self.filter_tree {
             if ft.custom() {
-                s.push_str(&format!("\nfilter_tree: {ft:?}"));
+                fn fmt_ft(ft: &crate::resolved::FilledTree, filters: &[Filtered]) -> String {
+                    match ft {
+                        crate::resolved::FilledTree::Leaf(fid) => filters
+                            .iter()
+                            .find(|f| f.fid() == *fid)
+                            .map(|f| f.identity())
+                            .unwrap_or_else(|| "leaf".into()),
+                        crate::resolved::FilledTree::Group(op, kids) => {
+                            let parts: Vec<String> = kids.iter().map(|k| fmt_ft(k, filters)).collect();
+                            format!("{op}({})", parts.join(","))
+                        }
+                    }
+                }
+                s.push_str(&format!("\nfilter_tree: {}", fmt_ft(ft, &self.filters)));
             }
         }
         if !self.extra_where.is_empty() {
@@ -606,7 +619,7 @@ impl<'a> Node<'a> {
             s.push_str(&ew.join("\n\t"));
         }
         if let Some(t) = &self.transform {
-            if matches!(self.purpose, Some("lod_entity" | "lod_shifted")) {
+            if matches!(self.purpose, Some("lod_entity" | "lod_shifted" | "lod_include_inner")) {
                 s.push_str(&format!("\ntransform: {t}"));
             }
         }

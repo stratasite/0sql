@@ -140,7 +140,7 @@ fn create_extended_top_n<'a>(
     let ranked_dim_pid = ranked_dim.pid;
     sub_projs.push(ranked_dim);
 
-    // Metric projection: semantic measure, calc projection alias, or `count(*)`.
+    // Metric projection: semantic measure, calc projection alias (with peer aliases expanded), or `count(*)`.
     let metric_proj: Rc<ResolvedProjection<'a>> = if let Some(pref) = &top.def.top_n_measure_proj {
         let src = q
             .projections
@@ -148,10 +148,66 @@ fn create_extended_top_n<'a>(
             .find(|p| p.def.reference == *pref)
             .ok_or_else(|| Error::Resolution(format!("top_n_measure projection '{pref}' not found")))?;
         if src.is_calculation() {
-            let ms: Vec<&'a Field> = src.field_refs.iter().copied().filter(|f| f.is_measure()).collect();
-            let ds: Vec<&'a Field> = src.field_refs.iter().copied().filter(|f| f.is_dimension()).collect();
+            let mut sql = src.def.sql.clone().unwrap_or_default();
+            let mut ms: Vec<&'a Field> = src.field_refs.iter().copied().filter(|f| f.is_measure()).collect();
+            let mut ds: Vec<&'a Field> = src.field_refs.iter().copied().filter(|f| f.is_dimension()).collect();
+            // Expand peer projection references (`[Revenue]`, `[Cost]`, nested PostAgg calcs) into semantic field refs
+            // so the ranking sub-query stays self-contained even when underlying measures are also projected.
+            fn expand_peer_refs<'a>(
+                sql: &mut String,
+                p: &ResolvedProjection<'a>,
+                q: &ResolvedQuery<'a>,
+                ms: &mut Vec<&'a Field>,
+                ds: &mut Vec<&'a Field>,
+                visited: &mut Vec<usize>,
+            ) -> Result<()> {
+                if visited.contains(&p.pid) {
+                    return Ok(());
+                }
+                visited.push(p.pid);
+                for alias in &p.def.projection_refs {
+                    let Some(peer) = q.projections.iter().find(|x| x.pid != p.pid && x.match_alias(alias)) else {
+                        continue;
+                    };
+                    if peer.is_calculation() {
+                        let mut peer_sql = peer.def.sql.clone().unwrap_or_default();
+                        for f in &peer.field_refs {
+                            if f.is_measure() && !ms.iter().any(|x| x.id == f.id) {
+                                ms.push(*f);
+                            } else if f.is_dimension() && !ds.iter().any(|x| x.id == f.id) {
+                                ds.push(*f);
+                            }
+                        }
+                        expand_peer_refs(&mut peer_sql, peer, q, ms, ds, visited)?;
+                        *sql = crate::sql::expr::entity_gsub(sql, &peer.alias(), &format!("({peer_sql})"));
+                    } else if let Some(f) = peer.field {
+                        if f.uid.starts_with(crate::decompose::SYNTHETIC_MEASURE)
+                            && f.uid.contains("auto_")
+                        {
+                            return Err(Error::Resolution(format!(
+                                "top_n_measure '{}' cannot rank by an auto-included multi-grain calculation in v1",
+                                peer.alias()
+                            )));
+                        }
+                        let tag = if f.is_measure() {
+                            if !ms.iter().any(|x| x.id == f.id) {
+                                ms.push(f);
+                            }
+                            "@m"
+                        } else {
+                            if !ds.iter().any(|x| x.id == f.id) {
+                                ds.push(f);
+                            }
+                            "@d"
+                        };
+                        *sql = crate::sql::expr::entity_gsub(sql, &peer.alias(), &format!("[{}]{tag}", f.name));
+                    }
+                }
+                Ok(())
+            }
+            expand_peer_refs(&mut sql, src, q, &mut ms, &mut ds, &mut Vec::new())?;
             let mut rp = ResolvedProjection::for_calc_typed(
-                src.def.sql.clone().unwrap_or_default(),
+                sql,
                 src.alias(),
                 Some(ord),
                 ms,
@@ -163,6 +219,14 @@ fn create_extended_top_n<'a>(
             Rc::new(rp)
         } else {
             let f = src.field.ok_or_else(|| Error::Resolution(format!("top_n_measure '{}' has no field", src.alias())))?;
+            if f.uid.starts_with(crate::decompose::SYNTHETIC_MEASURE)
+                && (f.uid.contains("auto_") || f.uid.contains("lod_"))
+            {
+                return Err(Error::Resolution(format!(
+                    "top_n_measure '{}' cannot rank by an auto-included or LOD multi-grain calculation in v1",
+                    src.alias()
+                )));
+            }
             let mut rp = ResolvedProjection::for_field(f);
             rp.def.ordinal = Some(ord);
             Rc::new(rp)
