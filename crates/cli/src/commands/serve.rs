@@ -324,6 +324,17 @@ fn loopback(bind: &str) -> bool {
 /// Runs the server here until it is stopped. Inside a project, the
 /// project is deployed to it and redeployed as its files change.
 pub fn serve(args: ServeArgs, at: Where) -> Result<()> {
+    serve_with(args, at, |_, _, _| {})
+}
+
+/// [`serve`], invoking `on_ready` inside the server's Tokio runtime once
+/// the HTTP listener is bound, handing it the live [`zsql_server::ServerHandle`]
+/// and a shutdown watch channel.
+pub fn serve_with(
+    args: ServeArgs,
+    at: Where,
+    on_ready: impl FnOnce(SocketAddr, zsql_server::ServerHandle, zsql_server::Shutdown) + Send + 'static,
+) -> Result<()> {
     let bind = args.bind();
     let cfg = args.config()?;
     // The server asks nobody who they are, so where it listens is who
@@ -342,7 +353,8 @@ pub fn serve(args: ServeArgs, at: Where) -> Result<()> {
     let server = std::thread::Builder::new()
         .name("zsqld".into())
         .spawn(move || {
-            zsql_server::run_blocking(cfg, move |addr| {
+            zsql_server::run_blocking_with(cfg, move |addr, handle, shutdown| {
+                on_ready(addr, handle, shutdown);
                 let _ = tx.send(addr);
             })
         })

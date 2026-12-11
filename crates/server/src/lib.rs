@@ -88,6 +88,7 @@ mod archive;
 mod credentials;
 mod datasets;
 mod deploy;
+pub mod embed;
 mod error;
 mod exec;
 mod guard;
@@ -101,9 +102,10 @@ mod run;
 mod samples;
 
 pub use admission::AdmissionCounts;
+pub use embed::{EmbedError, ServerHandle, Shutdown, SpecColumn, SpecResult, SpecRun};
 pub use idle::IdleSettings;
 pub use mcp::Settings as McpSettings;
-pub use run::{run, run_blocking, serve, Config, RunLimits};
+pub use run::{run, run_blocking, run_blocking_with, serve, serve_with, Config, RunLimits};
 pub use samples::{memory_of as sample_memory, SampleSettings};
 pub use zsql_prep::Settings as PrepSettings;
 
