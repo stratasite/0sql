@@ -642,15 +642,15 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
     const LIKE_FOR_LIKE: &str = "the prior range is the query's own moved back a year, so a month the query cuts short \
         is cut short a year earlier too; Rails widened the end to the whole month (docs/time-resolution.md 7.2)";
     const ROW_PUSHDOWN: &str = "Phase 1: max([Net Paid]@m) pushes down to row-grain max(ss_net_paid) instead of \
-        running max() over a 1-row-per-group sum on a grouping Merge (docs/calculations-redesign.md §5)";
+        running max() over a 1-row-per-group sum on a grouping Merge";
     const ISOLATED_4C: &str = "Phase 1: Rule 4c plans Actives in an isolated 2-stage sub-CTE, removing GROUP BY and \
-        max() wrappers from sibling measures on the root Merge (docs/calculations-redesign.md §5)";
+        max() wrappers from sibling measures on the root Merge";
     const SINGLE_PASS: &str = "Phase 1: single-universe PostAgg calculation without OVER or post-agg decorators inlines \
-        directly into a single SELECT instead of a redundant CTE + Merge (docs/calculations-redesign.md §6)";
+        directly into a single SELECT instead of a redundant CTE + Merge";
     const NO_GROUPING_MERGE: &str = "Phase 1: identity sum([M]@m) collapses directly to [M]@m and pure-dimension \
-        aggregates lift into child aggregations, removing root Merge GROUP BY and max() hacks (docs/calculations-redesign.md §3.2, §5)";
+        aggregates lift into child aggregations, removing root Merge GROUP BY and max() hacks";
     const TOP_N_NULLS_LAST: &str = "Phase 4: global top_n ranking by a nullable aggregate emits explicit NULLS LAST \
-        so NULL-valued dimension groups never steal slot #1 on Postgres/DuckDB/Snowflake (docs/calculations-redesign.md §8.2, §8.3)";
+        so NULL-valued dimension groups never steal slot #1 on Postgres/DuckDB/Snowflake";
     &[
         ("TemporalizerTest#test_yoy_calc_local_ref#1", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
         ("TemporalizerTest#test_yoy_calc_local_ref#1@dev", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),

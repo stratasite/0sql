@@ -4,9 +4,7 @@ A plan, written 2026-10-21 on branch `exec`. It narrows that branch to
 the feature wanted now: read a warehouse's catalog and build a model
 from it, and collect sample values for its dimensions. Whether the
 server later executes planned queries, holds cubes or caches results is
-a separate decision; `docs/exec.md` stays on this branch as the survey
-of that, not as the plan of record, and `docs/execution-engine.md` is
-the library evaluation both rest on.
+a separate decision.
 
 The principle that 0sql never connects to a warehouse is struck. What
 replaces it is narrower and still worth saying: **0sql connects to
@@ -42,7 +40,7 @@ or pattern.
 
 The practical consequence is the dependency bill. This needs one HTTP
 client and three wire-protocol crates — about +27 s of clean build and
-+3 MB stripped, measured in `docs/execution-engine.md` — and no
++3 MB stripped — and no
 columnar library at all. A catalog is metadata; a sample is a few
 hundred short strings.
 
@@ -461,7 +459,7 @@ what makes the remaining adapters cheap instead of frightening.
       configuration are expressed. No statement that is not a read, a
       timeout defaulting to the `query_timeout` already on `Datasource`,
       and a row cap on every call. *Gate:* binary growth and clean build
-      time measured against `docs/execution-engine.md`'s table, and the
+      time measured against the baseline table, and the
       slim build (`--no-default-features`, which CI checks) still compiles
       — tokio enters it here, which is a measurable change and not a free
       one.

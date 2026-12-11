@@ -38,7 +38,7 @@ pub struct Plan {
     /// The plan explained: phase timings and the node graph. Asked for
     /// with [`Planner::plan_query_explained`].
     pub explain: Option<Explain>,
-    /// One plan per total level the query asked for; see docs/totals.md.
+    /// One plan per total level the query asked for.
     pub totals: Vec<LevelPlan>,
 }
 

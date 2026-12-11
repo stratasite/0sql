@@ -1,4 +1,4 @@
-//! Totals and subtotals (docs/totals.md): a spec's `totals` lowers to
+//! Totals and subtotals: a spec's `totals` lowers to
 //! levels, each the dimension projections it keeps, and goes back out as
 //! lists.
 

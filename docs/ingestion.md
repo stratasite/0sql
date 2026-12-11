@@ -883,7 +883,7 @@ know about it.
   it on.
 - **Other formats:** Parquet, Excel, JSON lines.
 - **Quotas.**
-- **More than one node:** a concern for `docs/clustering.md`.
+- **More than one node:** deferred to clustered mode.
 
 ## Phases
 

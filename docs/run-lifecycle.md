@@ -2,8 +2,7 @@
 
 Status: **built** on branch `run-lifecycle` (2026-12-01), phase by phase;
 "As built" below says where it differs from the plan. Agreed with the
-owner 2026-12-01. It replaces `docs/run-queue.md` for a single server; the
-clustered parts of that plan move to "Later" below.
+owner 2026-12-01. The clustered parts move to "Later" below.
 
 What this is: one lifecycle for every piece of work the server does on a
 caller's behalf — a semantic query, a raw SQL statement, a data prep run —
@@ -66,8 +65,7 @@ A review of the current code (`main` at 5c495fa) found:
   (`bin/ci:72`, `.github/workflows/ci.yml:80`).
 - Dataset backup and restore routes go; their tests change accordingly.
 - Docs: drop the variables from `docs/operating.md`, `docs/run.md`,
-  `README.md`; mark `docs/clustering.md` and `docs/run-queue.md` as the
-  clustered-mode plan.
+  and `README.md`.
 
 ## Data model
 
@@ -362,8 +360,7 @@ the build differs from the plan:
   membership table with leases; one live node free, more licensed; a
   `zsql-cluster` crate for the license, cross-node wake and cluster caps;
   shared deploys and credentials; dataset backup and restore; Prometheus
-  `/metrics`; rolling upgrades. `docs/clustering.md` and
-  `docs/run-queue.md` hold the earlier thinking.
+  `/metrics`; rolling upgrades.
 - A per-project queued cap, if a looping client ever floods a datasource.
 
 ## Not changing

@@ -1,4 +1,4 @@
-//! Total levels (docs/totals.md): the detail query with some dimensions
+//! Total levels: the detail query with some dimensions
 //! dropped, made from the lowered detail before either is planned.
 //!
 //! 1. Pin what the detail resolved: a window's or share's automatic

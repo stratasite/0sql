@@ -100,8 +100,7 @@ jobs:
           ZSQL_TEST_TRINO_DB: tpch
         run: |
           # adbc::tests load ADBC drivers, fetched into target/. The
-          # ones that need a BigQuery project are run by hand; see
-          # docs/exec-layer.md.
+          # ones that need a BigQuery project are run by hand.
           export ADBC_DRIVER_PATH=$(bin/adbc-drivers)
           # Druid has a job of its own, below.
           cargo test --locked -p zsql-datasource -- --ignored --skip live_bigquery --skip a_real_druid

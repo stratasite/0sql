@@ -2498,7 +2498,7 @@ async fn many_waiters_on_one_run_read_it_a_bounded_number_of_times() {
     s.app.runs.cancel(&id).unwrap();
 }
 
-/// Totals (docs/totals.md): a plan carries a statement per level; a run
+/// Totals: a plan carries a statement per level; a run
 /// and the MCP tools refuse a spec that asks for them, rather than
 /// answering without them.
 #[tokio::test]

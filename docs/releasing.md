@@ -23,8 +23,8 @@ binary ran on any distribution. A static binary cannot load a shared
 library, and an ADBC driver is one: those builds had the driver code
 compiled out and read Snowflake and BigQuery over REST, as text. The
 builds are now dynamic, so they load a driver where one is installed,
-and they answered the same requests several times faster in the trial
-(`docs/linux-build.md` has the numbers). A statically linked glibc was
+and they answered the same requests several times faster in the trial.
+A statically linked glibc was
 never a choice: it cannot resolve names, which was observed.
 
 What a build asks of the machine it runs on is the glibc it was built

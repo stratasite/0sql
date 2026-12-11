@@ -44,7 +44,7 @@ jobs:
           # the glibc they are built against is the oldest they will
           # run on. So they are built in an Ubuntu 22.04 container and
           # not on the runner: the runner's Ubuntu moves, and 22.04
-          # runners are retired on 2027-04-17. See docs/linux-build.md.
+          # runners are retired on 2027-04-17.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             container: ubuntu:22.04
