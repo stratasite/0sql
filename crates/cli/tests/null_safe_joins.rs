@@ -88,11 +88,8 @@ fn null_keys_merge_into_one_row_without_colliding_with_empty_string_sentinel() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let mut rows: Vec<(Option<String>, Option<f64>, Option<f64>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let mut rows: Vec<(Option<String>, Option<f64>, Option<f64>)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
 
     assert_eq!(
@@ -133,8 +130,7 @@ fn top_n_preserves_null_key_winner_on_join_back() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let rows: Vec<(Option<String>, f64)> =
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    let rows: Vec<(Option<String>, f64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
 
     assert_eq!(rows, vec![(None, 500.0), (Some("".into()), 300.0)], "SQL:\n{sql}");
 }

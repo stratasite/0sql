@@ -113,11 +113,8 @@ fn alias_filters_three_stages_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_s1).unwrap();
-    let rows_s1: Vec<(String, String, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows_s1: Vec<(String, String, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(rows_s1, vec![("Books".into(), "VIP".into(), 600.0)], "SQL:\n{sql_s1}");
 
     // 2. Stage 2: `Double > 200` (where Double = Revenue * 2) MUST produce the EXACT same `RANK()`
@@ -149,16 +146,9 @@ fn alias_filters_three_stages_execute_accurately() {
     let sql_alias = plan(&model, make_stage2_spec(json!({"field": "Double", "predicate": "greater_than", "value": 200})));
     let fetch = |sql: &str| -> Vec<(String, f64, i64)> {
         let mut s = conn.prepare(sql).unwrap();
-        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?)))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect()
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect()
     };
-    let expected_s2 = vec![
-        ("Books".into(), 600.0, 1),
-        ("Toys".into(), 300.0, 2),
-        ("Music".into(), 150.0, 3),
-    ];
+    let expected_s2 = vec![("Books".into(), 600.0, 1), ("Toys".into(), 300.0, 2), ("Music".into(), 150.0, 3)];
     assert_eq!(fetch(&sql_msr), expected_s2, "SQL:\n{sql_msr}");
     assert_eq!(fetch(&sql_alias), expected_s2, "SQL:\n{sql_alias}");
 
@@ -191,11 +181,7 @@ fn alias_filters_three_stages_execute_accurately() {
             "order_by": [{"field": "Rev Rank", "dir": "asc"}]
         }),
     );
-    assert_eq!(
-        fetch(&sql_s3),
-        vec![("Books".into(), 600.0, 1), ("Games".into(), 50.0, 4)],
-        "SQL:\n{sql_s3}"
-    );
+    assert_eq!(fetch(&sql_s3), vec![("Books".into(), 600.0, 1), ("Games".into(), 50.0, 4)], "SQL:\n{sql_s3}");
 }
 
 #[test]
@@ -257,11 +243,8 @@ fn partitioned_top_n_nulls_ties_bottom_n_and_totals_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_part).unwrap();
-    let rows: Vec<(String, Option<String>, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(String, Option<String>, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(
         rows,
         vec![
@@ -296,20 +279,8 @@ fn partitioned_top_n_nulls_ties_bottom_n_and_totals_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_ties).unwrap();
-    let rows_ties: Vec<(Option<String>, f64)> = stmt
-        .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(
-        rows_ties,
-        vec![
-            (None, 150.0),
-            (Some("B_Alpha".into()), 100.0),
-            (Some("B_Beta".into()), 100.0),
-        ],
-        "SQL:\n{sql_ties}"
-    );
+    let rows_ties: Vec<(Option<String>, f64)> = stmt.query_map([], |r| Ok((r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(rows_ties, vec![(None, 150.0), (Some("B_Alpha".into()), 100.0), (Some("B_Beta".into()), 100.0),], "SQL:\n{sql_ties}");
 
     // 3. Bottom-1 (`direction: "asc"`) per Category: Books -> B_Gamma (20), Music -> M_Two (40)
     //    (M_Three has NULL revenue and MUST sort LAST even in ASC!).
@@ -329,19 +300,9 @@ fn partitioned_top_n_nulls_ties_bottom_n_and_totals_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_bottom).unwrap();
-    let rows_bottom: Vec<(String, String, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(
-        rows_bottom,
-        vec![
-            ("Books".into(), "B_Gamma".into(), 20.0),
-            ("Music".into(), "M_Two".into(), 40.0),
-        ],
-        "SQL:\n{sql_bottom}"
-    );
+    let rows_bottom: Vec<(String, String, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(rows_bottom, vec![("Books".into(), "B_Gamma".into(), 20.0), ("Music".into(), "M_Two".into(), 40.0),], "SQL:\n{sql_bottom}");
 
     // 4. Global `top_n` `NULLS LAST`: Top 1 Brand in Music MUST be M_One (100), NOT M_Three (NULL)!
     let sql_global = plan(
@@ -355,11 +316,7 @@ fn partitioned_top_n_nulls_ties_bottom_n_and_totals_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_global).unwrap();
-    let rows_global: Vec<(String, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows_global: Vec<(String, f64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(rows_global, vec![("M_One".into(), 100.0)], "SQL:\n{sql_global}");
 
     // 5. `totals` with partitioned `top_n`: Category total MUST equal sum of ONLY the winning brands!
@@ -381,11 +338,7 @@ fn partitioned_top_n_nulls_ties_bottom_n_and_totals_execute_accurately() {
     };
     let resp = model.sql(req, &|_| Ok(())).unwrap();
     let mut s_cat = conn.prepare(&resp.totals[0].sql).unwrap();
-    let mut cat_totals: Vec<(String, f64)> = s_cat
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let mut cat_totals: Vec<(String, f64)> = s_cat.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
     cat_totals.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(cat_totals, vec![("Books".into(), 250.0), ("Music".into(), 140.0)], "SQL:\n{}", resp.totals[0].sql);
 
@@ -452,19 +405,12 @@ fn windows_measure_order_last_value_frame_and_top_level_order_by_execute_accurat
         }),
     );
     let mut stmt = conn.prepare(&sql_pareto).unwrap();
-    let rows_p: Vec<(String, f64, f64, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows_p: Vec<(String, f64, f64, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();
     // Order: B(30), C(20), A(10). Cumul: 30, 50, 60. Last Rev: 10 on EVERY row!
     assert_eq!(
         rows_p,
-        vec![
-            ("B".into(), 30.0, 30.0, 10.0),
-            ("C".into(), 20.0, 50.0, 10.0),
-            ("A".into(), 10.0, 60.0, 10.0),
-        ],
+        vec![("B".into(), 30.0, 30.0, 10.0), ("C".into(), 20.0, 50.0, 10.0), ("A".into(), 10.0, 60.0, 10.0),],
         "SQL:\n{sql_pareto}"
     );
 
@@ -493,16 +439,8 @@ fn windows_measure_order_last_value_frame_and_top_level_order_by_execute_accurat
         }),
     );
     let mut stmt = conn.prepare(&sql_frame).unwrap();
-    let rows_f: Vec<(String, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(
-        rows_f,
-        vec![("A".into(), 20.0), ("B".into(), 20.0), ("C".into(), 25.0)],
-        "SQL:\n{sql_frame}"
-    );
+    let rows_f: Vec<(String, f64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(rows_f, vec![("A".into(), 20.0), ("B".into(), 20.0), ("C".into(), 25.0)], "SQL:\n{sql_frame}");
 
     // 3. Top-level `order_by` with `nulls: "first"` vs `nulls: "last"` on nullable Revenue (including D=NULL).
     let sql_nf = plan(

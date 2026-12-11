@@ -107,11 +107,8 @@ fn lod_row_histogram_and_rule4c_override_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_hist).unwrap();
-    let rows: Vec<(String, i64, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(String, i64, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(rows, vec![("Big".into(), 1, 150.0), ("Small".into(), 2, 120.0)], "SQL:\n{sql_hist}");
 
     // 2. Compare default Rule 4c (2 customers: alice + bob) vs explicit `lod: "row"` (1 customer: bob only).
@@ -296,16 +293,8 @@ fn lod_fixed_entity_dimension_reconciles_null_keys_and_temporal_cohorts() {
         }),
     );
     let mut stmt = conn.prepare(&sql_tier).unwrap();
-    let rows: Vec<(Option<String>, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(
-        rows,
-        vec![(Some("Standard".into()), 200.0), (Some("VIP".into()), 600.0), (None, 50.0)],
-        "SQL:\n{sql_tier}"
-    );
+    let rows: Vec<(Option<String>, f64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(rows, vec![(Some("Standard".into()), 200.0), (Some("VIP".into()), 600.0), (None, 50.0)], "SQL:\n{sql_tier}");
 
     // 2. Lifetime cohort (`query_filters: "ignore"`) + YoY:
     //    alice is VIP in BOTH 2024 (600) and 2023 (100) -> VIP YoY = (600 - 100)/100 = +5.0!
@@ -333,18 +322,11 @@ fn lod_fixed_entity_dimension_reconciles_null_keys_and_temporal_cohorts() {
         }),
     );
     let mut stmt = conn.prepare(&sql_lifetime).unwrap();
-    let rows: Vec<(Option<String>, f64, Option<f64>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(Option<String>, f64, Option<f64>)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(
         rows,
-        vec![
-            (Some("Standard".into()), 200.0, Some(0.0)),
-            (Some("VIP".into()), 600.0, Some(5.0)),
-            (None, 50.0, None),
-        ],
+        vec![(Some("Standard".into()), 200.0, Some(0.0)), (Some("VIP".into()), 600.0, Some(5.0)), (None, 50.0, None),],
         "SQL:\n{sql_lifetime}"
     );
 }
@@ -387,14 +369,7 @@ fn lod_fixed_rollup_computes_true_participating_entity_averages_per_state() {
         }),
     );
     let mut stmt = conn.prepare(&sql).unwrap();
-    let rows: Vec<(String, f64, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
-    assert_eq!(
-        rows,
-        vec![("CA".into(), 260.0, 150.0), ("NY".into(), 340.0, 200.0)],
-        "SQL:\n{sql}"
-    );
+    let rows: Vec<(String, f64, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(rows, vec![("CA".into(), 260.0, 150.0), ("NY".into(), 340.0, 200.0)], "SQL:\n{sql}");
 }

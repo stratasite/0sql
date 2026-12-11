@@ -115,9 +115,8 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
             let def = &origin.def;
             // A lifted calculation plans as a synthetic field; it is
             // still the calculation the caller wrote.
-            let field = origin
-                .field
-                .filter(|f| !f.uid.starts_with(SYNTHETIC_MEASURE) && !f.uid.starts_with(crate::decompose::SYNTHETIC_DIMENSION));
+            let field =
+                origin.field.filter(|f| !f.uid.starts_with(SYNTHETIC_MEASURE) && !f.uid.starts_with(crate::decompose::SYNTHETIC_DIMENSION));
             let calculation = field.is_none();
             let kind = match (field.map(|f| f.kind), def.field_kind, def.calc_kind) {
                 (Some(FieldKind::Dimension), _, _)

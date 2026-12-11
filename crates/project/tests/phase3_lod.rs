@@ -27,9 +27,7 @@ fn plan_tpcds(spec: serde_json::Value) -> Result<Plan, String> {
     let spec = zsql_spec::Spec::from_value(spec).map_err(|e| e.to_string())?;
     let base = dialects.base().map_err(|e| e.to_string())?;
     let q = zsql_spec::lower(&spec, semantic(), &base).map_err(|e| e.to_string())?;
-    zsql_planner::Planner::new(semantic(), &dialects, None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(semantic(), &dialects, None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 fn build_mini_model(name: &str) -> SemanticModel {
@@ -86,9 +84,7 @@ fn plan_mini(model: &SemanticModel, spec: serde_json::Value) -> Result<Plan, Str
     let spec = zsql_spec::Spec::from_value(spec).map_err(|e| e.to_string())?;
     let base = dialects.base().map_err(|e| e.to_string())?;
     let q = zsql_spec::lower(&spec, model, &base).map_err(|e| e.to_string())?;
-    zsql_planner::Planner::new(model, &dialects, None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(model, &dialects, None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 #[test]

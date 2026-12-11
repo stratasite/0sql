@@ -32,10 +32,7 @@ fn multi_fact_merge_emits_two_equality_null_safe_on_clause() {
             {"field": "Catalog Net Paid"}
         ]
     }));
-    assert!(
-        sql.contains("COALESCE(") && sql.contains("IS NULL) = ("),
-        "expected two-equality NULL-safe ON clause:\n{sql}"
-    );
+    assert!(sql.contains("COALESCE(") && sql.contains("IS NULL) = ("), "expected two-equality NULL-safe ON clause:\n{sql}");
 }
 
 #[test]
@@ -65,8 +62,7 @@ fn top_n_join_back_uses_two_equality_null_safe_on_clause() {
         ]
     }));
     assert!(
-        sql.contains("ON COALESCE(T1.\"i_category\", '') = COALESCE(")
-            && sql.contains("AND (T1.\"i_category\" IS NULL) = ("),
+        sql.contains("ON COALESCE(T1.\"i_category\", '') = COALESCE(") && sql.contains("AND (T1.\"i_category\" IS NULL) = ("),
         "expected NULL-safe top_n join-back:\n{sql}"
     );
 }
@@ -113,10 +109,7 @@ fn dialect_null_safe_equals_and_order_by_nulls_across_adapters() {
         mssql.null_safe_equals("A1.k", &["A0.k".into()], Some("boolean")).unwrap(),
         "COALESCE(A1.k, CAST(0 AS BIT)) = COALESCE(A0.k, CAST(0 AS BIT)) AND CASE WHEN A1.k IS NULL THEN 1 ELSE 0 END = CASE WHEN A0.k IS NULL THEN 1 ELSE 0 END"
     );
-    assert_eq!(
-        mssql.order_by_nulls("sum(x)", "desc", false).unwrap(),
-        "CASE WHEN sum(x) IS NULL THEN 1 ELSE 0 END, sum(x) desc"
-    );
+    assert_eq!(mssql.order_by_nulls("sum(x)", "desc", false).unwrap(), "CASE WHEN sum(x) IS NULL THEN 1 ELSE 0 END, sum(x) desc");
 
     // MySQL: CHAR text cast + CASE NULLS FIRST emulation
     let mysql = dialects.get("mysql").unwrap();
@@ -124,10 +117,7 @@ fn dialect_null_safe_equals_and_order_by_nulls_across_adapters() {
         mysql.null_safe_equals("A1.k", &["A0.k".into()], None).unwrap(),
         "COALESCE(CAST(A1.k AS CHAR), '') = COALESCE(CAST(A0.k AS CHAR), '') AND (A1.k IS NULL) = (A0.k IS NULL)"
     );
-    assert_eq!(
-        mysql.order_by_nulls("sum(x)", "asc", true).unwrap(),
-        "CASE WHEN sum(x) IS NULL THEN 0 ELSE 1 END, sum(x) asc"
-    );
+    assert_eq!(mysql.order_by_nulls("sum(x)", "asc", true).unwrap(), "CASE WHEN sum(x) IS NULL THEN 0 ELSE 1 END, sum(x) asc");
 
     // BigQuery: typed DATE sentinel; CAST AS STRING fallback for date_time
     let bq = dialects.get("bigquery").unwrap();

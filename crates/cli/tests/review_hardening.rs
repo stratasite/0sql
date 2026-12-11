@@ -114,11 +114,7 @@ fn date_projected_temporalize_and_lod_temporalize_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_yoy).unwrap();
-    let rows: Vec<(f64, Option<f64>)> = stmt
-        .query_map([], |r| Ok((r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(f64, Option<f64>)> = stmt.query_map([], |r| Ok((r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(rows.len(), 1, "SQL:\n{sql_yoy}");
     assert!((rows[0].0 - 300.0).abs() < 1e-6, "SQL:\n{sql_yoy}");
     assert!((rows[0].1.expect("YoY must not be NULL!") - 0.5).abs() < 1e-6, "expected +0.5 YoY, got {:?}; SQL:\n{sql_yoy}", rows[0].1);
@@ -235,11 +231,8 @@ fn top_n_calc_contribute_lod_stage_filters_and_totals_execute_accurately() {
         }),
     );
     let mut stmt = conn.prepare(&sql_contrib_ent).unwrap();
-    let shares: Vec<(String, String, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let shares: Vec<(String, String, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     // VIP = alice (CA=100, NY=400 -> shares 0.2 and 0.8); Std = bob(200)+carol(50) all CA -> share 1.0.
     assert_eq!(shares.len(), 3, "SQL:\n{sql_contrib_ent}");
     assert!((shares[0].2 - 0.2).abs() < 1e-6 && (shares[1].2 - 0.8).abs() < 1e-6, "shares={shares:?}\nSQL:\n{sql_contrib_ent}");
@@ -293,8 +286,7 @@ fn top_n_calc_contribute_lod_stage_filters_and_totals_execute_accurately() {
             ]
         }),
     );
-    let (_, _, vip_yoy): (String, String, f64) =
-        conn.query_row(&sql_s1_temp, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    let (_, _, vip_yoy): (String, String, f64) = conn.query_row(&sql_s1_temp, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
     assert!((vip_yoy - (-0.6)).abs() < 1e-6, "expected -0.60 VIP YoY, got {vip_yoy}; SQL:\n{sql_s1_temp}");
 
     // 5. Stage-2 mixed OR with unprojected measure (`Revenue > 150`) + Stage-3 transitive calc over window (`RankPlus1 <= 3`).
@@ -375,4 +367,121 @@ fn top_n_calc_contribute_lod_stage_filters_and_totals_execute_accurately() {
     let mut stmt = conn.prepare(&sql_inc_ign).unwrap();
     let states: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(states, vec!["CA".to_string()], "SQL:\n{sql_inc_ign}");
+}
+
+#[test]
+fn shifted_lod_preserves_top_n_and_snapshot_strategies() {
+    // 1. `top_n` + `lod: include` + `temporalize`: shifted 2023 LOD CTE MUST retain the `top_n` strategy!
+    let model = build_model("shifted_strat");
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE sales (state VARCHAR, category VARCHAR, brand VARCHAR, customer_id VARCHAR, order_date DATE, revenue DOUBLE, cost DOUBLE);
+        INSERT INTO sales VALUES
+            -- 2024: B1 is the top 1 brand (rev 500 vs B2 rev 100)
+            ('CA', 'Books', 'B1', 'alice', DATE '2024-06-01', 500.0, 100.0),
+            ('CA', 'Books', 'B2', 'bob',   DATE '2024-06-01', 100.0,  20.0),
+            -- 2023: B1 alice = 200; B2 bob = 1000 (excluded by top_n 1 Brand!)
+            ('CA', 'Books', 'B1', 'alice', DATE '2023-06-01', 200.0,  40.0),
+            ('CA', 'Books', 'B2', 'bob',   DATE '2023-06-01', 1000.0, 200.0);
+        "#,
+    )
+    .unwrap();
+    let sql_topn_lod = plan(
+        &model,
+        json!({
+            "projections": [
+                {"field": "State"},
+                {
+                    "calculation": true,
+                    "alias": "LY Top Brand Avg Cust",
+                    "sql": "avg([Revenue])",
+                    "lod": {"include": ["Customer ID"]},
+                    "decorators": [{"type": "temporalize", "transform": "year_over_year", "percent_change": false}]
+                }
+            ],
+            "filters": [
+                {"field": "Order Date", "predicate": "between", "value": "2024-01-01", "value_end": "2024-12-31"},
+                {"field": "Brand", "predicate": "top_n", "value": 1, "top_n_measure": "Revenue"}
+            ]
+        }),
+    );
+    // If `top_n` were dropped on the shifted 2023 CTE, avg(200, 1000) would be 600.0 instead of 200.0!
+    let (_, ly_top): (String, f64) = conn.query_row(&sql_topn_lod, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!((ly_top - 200.0).abs() < 1e-6, "expected 200.0 (top_n B1 only), got {ly_top}; SQL:\n{sql_topn_lod}");
+
+    // 2. Snapshot measure + `lod: include` + `temporalize`: shifted 2023 LOD CTE MUST shift the as-of snapshot strategy!
+    let dir = std::env::temp_dir().join(format!("zsql-duck-rh-snap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("models")).unwrap();
+    std::fs::write(dir.join("project.yml"), "name: Snap\nuid: snap\nproduction_branch: main\n").unwrap();
+    std::fs::write(dir.join("datasources.yml"), "duck:\n  name: Duck\n  adapter: duckdb\n  tier: hot\n").unwrap();
+    std::fs::write(
+        dir.join("models/tbl.balances.yml"),
+        r#"name: Balances
+physical_name: balances
+datasource: duck
+cost: 100
+snapshot: Snapshot Date
+fields:
+  - type: dimension
+    name: State
+    data_type: string
+    expression: state
+  - type: dimension
+    name: Customer ID
+    data_type: string
+    expression: customer_id
+  - type: dimension
+    name: Snapshot Date
+    data_type: date
+    expression: snapshot_date
+  - type: measure
+    name: Balance
+    data_type: decimal
+    snapshot: ending
+    expression: sum(balance)
+"#,
+    )
+    .unwrap();
+    let loaded = zsql_project::load(&dir, dialects()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let snap_model = Model::from_loaded("snap", "main", loaded, dialects()).unwrap();
+
+    let sconn = Connection::open_in_memory().unwrap();
+    sconn
+        .execute_batch(
+            r#"
+        CREATE TABLE balances (state VARCHAR, customer_id VARCHAR, snapshot_date DATE, balance DOUBLE);
+        INSERT INTO balances VALUES
+            -- 2023 has TWO snapshots: Jan=100, Dec=200 (ending snapshot as-of Dec 2023 = 200, NOT sum 300!)
+            ('CA', 'alice', DATE '2023-01-31', 100.0),
+            ('CA', 'alice', DATE '2023-12-31', 200.0),
+            -- 2024 has TWO snapshots: Jan=300, Dec=400 (ending snapshot as-of Dec 2024 = 400)
+            ('CA', 'alice', DATE '2024-01-31', 300.0),
+            ('CA', 'alice', DATE '2024-12-31', 400.0);
+        "#,
+        )
+        .unwrap();
+    let sql_snap_lod = plan(
+        &snap_model,
+        json!({
+            "projections": [
+                {"field": "State"},
+                {
+                    "calculation": true,
+                    "alias": "LY Ending Avg Bal",
+                    "sql": "avg([Balance])",
+                    "lod": {"include": ["Customer ID"]},
+                    "decorators": [{"type": "temporalize", "transform": "year_over_year", "percent_change": false}]
+                }
+            ],
+            "filters": [
+                {"field": "Snapshot Date", "predicate": "between", "value": "2024-01-01", "value_end": "2024-12-31"}
+            ]
+        }),
+    );
+    // If snapshot strategy were dropped on 2023, alice would sum 100+200 = 300.0 instead of 200.0!
+    let (_, ly_bal): (String, f64) = sconn.query_row(&sql_snap_lod, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!((ly_bal - 200.0).abs() < 1e-6, "expected 200.0 (2023-12-31 ending snapshot), got {ly_bal}; SQL:\n{sql_snap_lod}");
 }

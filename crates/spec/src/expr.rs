@@ -26,7 +26,10 @@ pub enum TokenKind {
     /// Numeric literal.
     Number,
     /// `[Name]`, `[Name]@m`, or `[Name]@d` (name trimmed, original case preserved).
-    BracketRef { name: String, tag: RefTag },
+    BracketRef {
+        name: String,
+        tag: RefTag,
+    },
     LParen,
     RParen,
     Comma,
@@ -330,19 +333,11 @@ pub fn analyze_aggregates(sql: &str, aggregates: &[&str], quote: &str) -> (Vec<A
     let tokens = tokenize(sql, quote);
     let mut calls = Vec::new();
     let mut windowed = false;
-    scan_range(sql, &tokens, 0, tokens.len(), aggregates, &mut calls, &mut windowed);
+    scan_range(&tokens, 0, tokens.len(), aggregates, &mut calls, &mut windowed);
     (calls, windowed)
 }
 
-fn scan_range(
-    sql: &str,
-    tokens: &[Token],
-    from: usize,
-    to: usize,
-    aggregates: &[&str],
-    out: &mut Vec<AggregateSpan>,
-    windowed: &mut bool,
-) {
+fn scan_range(tokens: &[Token], from: usize, to: usize, aggregates: &[&str], out: &mut Vec<AggregateSpan>, windowed: &mut bool) {
     let mut i = from;
     while i < to {
         // Detect any `OVER (` window clause, even on non-aggregate window functions like `lag(...) over (...)`.
@@ -350,7 +345,7 @@ fn scan_range(
         if is_word(tokens.get(i), "over") && is_lparen(tokens.get(i + 1)) {
             *windowed = true;
             if let Some(rp) = matching_rparen(tokens, i + 1) {
-                scan_range(sql, tokens, i + 2, rp, aggregates, out, windowed);
+                scan_range(tokens, i + 2, rp, aggregates, out, windowed);
                 i = rp + 1;
                 continue;
             }
@@ -401,12 +396,12 @@ fn scan_range(
                     // a grouping aggregate (e.g. `sum(sum(x)) over (order by avg(y))`).
                     if cur < to && is_word(tokens.get(cur), "over") && is_lparen(tokens.get(cur + 1)) {
                         *windowed = true;
-                        scan_range(sql, tokens, val_lp + 1, val_rp, aggregates, out, windowed);
+                        scan_range(tokens, val_lp + 1, val_rp, aggregates, out, windowed);
                         if let Some((f_from, f_to)) = filter_tok_range {
-                            scan_range(sql, tokens, f_from, f_to, aggregates, out, windowed);
+                            scan_range(tokens, f_from, f_to, aggregates, out, windowed);
                         }
                         if let Some(orp) = matching_rparen(tokens, cur + 1) {
-                            scan_range(sql, tokens, cur + 2, orp, aggregates, out, windowed);
+                            scan_range(tokens, cur + 2, orp, aggregates, out, windowed);
                             i = orp + 1;
                         } else {
                             i = cur + 1;
@@ -501,17 +496,15 @@ pub fn unwrap_simple_aggregate(sql: &str, quote: &str) -> Option<SimpleAggregate
     // Reject parametric calls, WITHIN GROUP, OVER, or any trailing tokens other than FILTER (WHERE ...).
     let mut cur = rp + 1;
     let mut filter_cond: Option<&str> = None;
-    if cur < hi {
-        if cur + 2 < hi && is_word(tokens.get(cur), "filter") && is_lparen(tokens.get(cur + 1)) {
-            let frp = matching_rparen(&tokens, cur + 1)?;
-            if !is_word(tokens.get(cur + 2), "where") || frp + 1 != hi || cur + 3 >= frp {
-                return None;
-            }
-            let c_start = tokens[cur + 3].start;
-            let c_end = tokens[frp].start;
-            filter_cond = Some(sql[c_start..c_end].trim());
-            cur = frp + 1;
+    if cur + 2 < hi && is_word(tokens.get(cur), "filter") && is_lparen(tokens.get(cur + 1)) {
+        let frp = matching_rparen(&tokens, cur + 1)?;
+        if !is_word(tokens.get(cur + 2), "where") || frp + 1 != hi || cur + 3 >= frp {
+            return None;
         }
+        let c_start = tokens[cur + 3].start;
+        let c_end = tokens[frp].start;
+        filter_cond = Some(sql[c_start..c_end].trim());
+        cur = frp + 1;
     }
     if cur != hi {
         return None;
@@ -564,10 +557,8 @@ pub fn aggregates_every_reference(sql: &str, aggregates: &[&str]) -> bool {
         return false;
     }
     for tok in &tokens {
-        if matches!(tok.kind, TokenKind::BracketRef { .. }) {
-            if !calls.iter().any(|c| tok.start >= c.start && tok.end <= c.end) {
-                return false;
-            }
+        if matches!(tok.kind, TokenKind::BracketRef { .. }) && !calls.iter().any(|c| tok.start >= c.start && tok.end <= c.end) {
+            return false;
         }
     }
     true

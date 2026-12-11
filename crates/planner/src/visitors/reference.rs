@@ -60,9 +60,11 @@ fn visit_query_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
             // decorator (e.g. `month(Date)`) resolves to the decorated
             // projection SQL rather than the raw column so SELECT matches GROUP BY.
             if is_postagg && rf.is_dimension() {
-                if let Some(dp) = graph.nodes[id].projections.iter().find(|p| {
-                    !p.is_calculation() && p.field().map(|f| f.id == rf.id).unwrap_or(false) && !p.decorators().is_empty()
-                }) {
+                if let Some(dp) = graph.nodes[id]
+                    .projections
+                    .iter()
+                    .find(|p| !p.is_calculation() && p.field().map(|f| f.id == rf.id).unwrap_or(false) && !p.decorators().is_empty())
+                {
                     sources.push(Reference::Proj { proj: dp.proj.clone(), by_field: true });
                     continue;
                 }
@@ -171,22 +173,16 @@ fn append_projection_references<'a>(
     sources: &mut Vec<Reference<'a>>,
 ) -> Result<()> {
     for alias in calc.def.projection_refs.clone() {
-        let local = graph.nodes[id]
-            .projections
-            .iter()
-            .find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias))
-            .map(|p| p.proj.clone());
+        let local =
+            graph.nodes[id].projections.iter().find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias)).map(|p| p.proj.clone());
         if let Some(pj) = local {
             sources.push(Reference::Proj { proj: pj, by_field: false });
             continue;
         }
         let mut found = None;
         for input in graph.nodes[id].inputs.clone() {
-            if let Some(pj) = graph.nodes[input]
-                .projections
-                .iter()
-                .find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias))
-                .map(|p| p.proj.clone())
+            if let Some(pj) =
+                graph.nodes[input].projections.iter().find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias)).map(|p| p.proj.clone())
             {
                 found = Some((pj, input));
                 break;
@@ -228,11 +224,8 @@ fn build_out_multi_source_reference<'a>(graph: &mut Graph<'a>, id: NodeId, seman
                 })
                 .map(|p| Reference::Node { entity: Entity::Proj(p.proj.clone()), node: *i })
         };
-        let mut source_refs: Vec<Reference<'a>> = if field.is_measure() {
-            inputs.iter().filter_map(|i| pick_proj(i, true)).collect()
-        } else {
-            vec![]
-        };
+        let mut source_refs: Vec<Reference<'a>> =
+            if field.is_measure() { inputs.iter().filter_map(|i| pick_proj(i, true)).collect() } else { vec![] };
         if source_refs.is_empty() {
             source_refs = inputs.iter().filter_map(|i| pick_proj(i, false)).collect();
         }
@@ -342,10 +335,7 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
     // Unconstrained copies bind first, so the field-keyed fallback always
     // belongs to an unsegmented, unfiltered copy when one exists.
     let (plain, constrained): (Vec<_>, Vec<_>) = projections.into_iter().partition(|p| {
-        !(p.is_measure()
-            && (!crate::visitors::segmentation::component_links(p).is_empty()
-                || p.is_filtered()
-                || p.has_lod()))
+        !(p.is_measure() && (!crate::visitors::segmentation::component_links(p).is_empty() || p.is_filtered() || p.has_lod()))
     });
     let projections: Vec<_> = plain.into_iter().chain(constrained).collect();
     for p in projections {

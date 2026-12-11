@@ -268,11 +268,8 @@ fn total_calculation<'a>(
     };
     let slice_sig = crate::visitors::segmentation::node_slice_signature(&graph.nodes[agg]);
     let total_node = find_or_create_total_node(graph, semantic, q, measure, c, agg)?;
-    let digest_key = if slice_sig.filter_key.is_empty() {
-        measure.name.clone()
-    } else {
-        format!("{}|{}", measure.name, slice_sig.filter_key)
-    };
+    let digest_key =
+        if slice_sig.filter_key.is_empty() { measure.name.clone() } else { format!("{}|{}", measure.name, slice_sig.filter_key) };
     let alias = digest(&digest_key, "total_");
     if let Some(existing) = graph.nodes[total_node].projections.iter().find(|p| p.is_calculation() && p.proj.match_alias(&alias)) {
         return Ok(existing.proj.clone());
@@ -310,15 +307,12 @@ fn find_or_create_total_node<'a>(
 
     let (filters, filters_w, eff_tree, eff_extra_where) = match &slice_f {
         Some(sf) => {
-            let q_dim_w: Vec<Filtered<'a>> =
-                q_denom_filters.iter().filter(|f| f.is_dimension()).cloned().map(Filtered::new).collect();
-            let q_msr_w: Vec<Filtered<'a>> =
-                q_denom_filters.iter().filter(|f| f.is_measure()).cloned().map(Filtered::new).collect();
+            let q_dim_w: Vec<Filtered<'a>> = q_denom_filters.iter().filter(|f| f.is_dimension()).cloned().map(Filtered::new).collect();
+            let q_msr_w: Vec<Filtered<'a>> = q_denom_filters.iter().filter(|f| f.is_measure()).cloned().map(Filtered::new).collect();
             let q_dim_fids: Vec<usize> = q_dim_w.iter().map(|f| f.fid()).collect();
             let q_dim_tree = crate::visitors::segment_fork::prune_filled_tree(&q.tree, &q_dim_fids)
                 .unwrap_or_else(|| crate::resolved::FilledTree::Group("and".into(), vec![]));
-            let (mut eff_w, eff_t, eff_ew) =
-                crate::visitors::segment_fork::build_effective_slice_filters(&q_dim_w, &q_dim_tree, sf);
+            let (mut eff_w, eff_t, eff_ew) = crate::visitors::segment_fork::build_effective_slice_filters(&q_dim_w, &q_dim_tree, sf);
             eff_w.extend(q_msr_w);
             let eff_r: Vec<Rc<ResolvedFilter<'a>>> = eff_w.iter().map(|f| f.filter.clone()).collect();
             (eff_r, eff_w, eff_t, eff_ew)

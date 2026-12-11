@@ -47,8 +47,7 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, universes: &U
 
         // Snapshot `id`'s original query-level dimension filters and tree BEFORE
         // any fork or in-place slice mutation.
-        let orig_dim_filters: Vec<Filtered<'a>> =
-            graph.nodes[id].filters.iter().filter(|f| f.is_dimension()).cloned().collect();
+        let orig_dim_filters: Vec<Filtered<'a>> = graph.nodes[id].filters.iter().filter(|f| f.is_dimension()).cloned().collect();
         let orig_tree: FilledTree = graph.nodes[id].filter_tree.clone().unwrap_or_else(|| q.tree.clone());
 
         let home = order[0];
@@ -104,9 +103,10 @@ fn materialize_filter_columns<'a>(graph: &mut Graph<'a>, id: NodeId) {
         .flat_map(|f| f.fields().filter(|x| x.is_measure()).collect::<Vec<_>>())
         .collect();
     for f in fields {
-        let clean = graph.nodes[id].projections.iter().any(|p| {
-            p.field().map(|x| x.id == f.id).unwrap_or(false) && p.decorators().is_empty() && !p.proj.is_filtered()
-        });
+        let clean = graph.nodes[id]
+            .projections
+            .iter()
+            .any(|p| p.field().map(|x| x.id == f.id).unwrap_or(false) && p.decorators().is_empty() && !p.proj.is_filtered());
         if !clean {
             graph.nodes[id].add_projection(Rc::new(ResolvedProjection::for_field(f)));
         }
@@ -120,12 +120,8 @@ fn materialize_filter_columns<'a>(graph: &mut Graph<'a>, id: NodeId) {
 /// measures it reads (direct `@m` refs or peer measure aliases, intersecting or
 /// overriding any existing peer filters).
 fn cascade_filtered_calculations<'a>(graph: &mut Graph<'a>, q: &ResolvedQuery<'a>) -> Result<()> {
-    let filtered_calcs: Vec<Rc<ResolvedProjection<'a>>> = q
-        .projections
-        .iter()
-        .filter(|p| p.is_calculation() && p.persisted && p.is_filtered())
-        .cloned()
-        .collect();
+    let filtered_calcs: Vec<Rc<ResolvedProjection<'a>>> =
+        q.projections.iter().filter(|p| p.is_calculation() && p.persisted && p.is_filtered()).cloned().collect();
     if filtered_calcs.is_empty() {
         return Ok(());
     }
@@ -212,7 +208,7 @@ fn cascade_filtered_calculations<'a>(graph: &mut Graph<'a>, q: &ResolvedQuery<'a
             updated.def.sql = Some(new_sql);
             updated.def.projection_refs = new_proj_refs;
             updated.def.measure_refs = vec![];
-            updated.field_refs = new_field_refs.drain(..).collect();
+            updated.field_refs = std::mem::take(&mut new_field_refs);
             updated.filters = vec![];
             updated.filter_tree = None;
             updated.def.override_filters = false;
@@ -228,20 +224,12 @@ fn cascade_filtered_calculations<'a>(graph: &mut Graph<'a>, q: &ResolvedQuery<'a
                         || (p.is_calculation() && p.proj.field_refs.iter().any(|f| f.id == mid))
                 }) || graph.nodes[root].filters.iter().any(|f| f.reads(mid));
                 if !still_needed {
-                    let agg_ids: Vec<NodeId> = graph
-                        .live()
-                        .filter(|n| n.kind == NodeKind::Aggregation)
-                        .map(|n| n.id)
-                        .collect();
+                    let agg_ids: Vec<NodeId> = graph.live().filter(|n| n.kind == NodeKind::Aggregation).map(|n| n.id).collect();
                     for aid in agg_ids {
                         let doomed: Vec<usize> = graph.nodes[aid]
                             .projections
                             .iter()
-                            .filter(|p| {
-                                !p.proj.persisted
-                                    && !p.proj.is_filtered()
-                                    && p.field().map(|f| f.id == mid).unwrap_or(false)
-                            })
+                            .filter(|p| !p.proj.persisted && !p.proj.is_filtered() && p.field().map(|f| f.id == mid).unwrap_or(false))
                             .map(|p| p.proj.pid)
                             .collect();
                         for pid in doomed {
@@ -259,9 +247,7 @@ fn find_agg_for_field(graph: &Graph, field_id: Id) -> Option<NodeId> {
     graph
         .live()
         .find(|n| {
-            n.kind == NodeKind::Aggregation
-                && n.purpose.is_none()
-                && n.universe.as_ref().map(|u| u.has_field(field_id)).unwrap_or(false)
+            n.kind == NodeKind::Aggregation && n.purpose.is_none() && n.universe.as_ref().map(|u| u.has_field(field_id)).unwrap_or(false)
         })
         .map(|n| n.id)
 }
@@ -299,25 +285,19 @@ fn combine_slice_filters<'a>(peer: &SliceFilters<'a>, outer: &SliceFilters<'a>, 
                 }
             }
         }
-        peer.filters
-            .iter()
-            .filter(|f| !f.fields().any(|x| outer_field_ids.contains(&x.id)))
-            .cloned()
-            .collect()
+        peer.filters.iter().filter(|f| !f.fields().any(|x| outer_field_ids.contains(&x.id))).cloned().collect()
     } else {
         peer.filters.clone()
     };
 
     let kept_peer_fids: Vec<usize> = kept_peer_filters.iter().map(|f| f.fid).collect();
-    let peer_tree = peer
-        .filter_tree
-        .as_ref()
-        .and_then(|t| prune_filled_tree(t, &kept_peer_fids))
-        .or_else(|| {
-            (!kept_peer_fids.is_empty()).then(|| FilledTree::Group("and".into(), kept_peer_fids.iter().copied().map(FilledTree::Leaf).collect()))
-        });
+    let peer_tree = peer.filter_tree.as_ref().and_then(|t| prune_filled_tree(t, &kept_peer_fids)).or_else(|| {
+        (!kept_peer_fids.is_empty())
+            .then(|| FilledTree::Group("and".into(), kept_peer_fids.iter().copied().map(FilledTree::Leaf).collect()))
+    });
     let outer_tree = outer.filter_tree.clone().or_else(|| {
-        (!outer.filters.is_empty()).then(|| FilledTree::Group("and".into(), outer.filters.iter().map(|f| FilledTree::Leaf(f.fid)).collect()))
+        (!outer.filters.is_empty())
+            .then(|| FilledTree::Group("and".into(), outer.filters.iter().map(|f| FilledTree::Leaf(f.fid)).collect()))
     });
 
     let mut filters = kept_peer_filters;
@@ -333,13 +313,7 @@ fn combine_slice_filters<'a>(peer: &SliceFilters<'a>, outer: &SliceFilters<'a>, 
     }
     let override_filters = !overridden_field_ids.is_empty();
 
-    Ok(SliceFilters {
-        filters,
-        filter_tree: combine_and_trees(peer_tree, outer_tree),
-        override_filters,
-        overridden_field_ids,
-        extra_where,
-    })
+    Ok(SliceFilters { filters, filter_tree: combine_and_trees(peer_tree, outer_tree), override_filters, overridden_field_ids, extra_where })
 }
 
 fn field_in_filled_or(tree: &FilledTree, filters: &[Rc<ResolvedFilter<'_>>], field_id: Id) -> bool {
@@ -630,11 +604,7 @@ pub fn build_effective_slice_filters<'a>(
     sf: &SliceFilters<'a>,
 ) -> (Vec<Filtered<'a>>, Option<FilledTree>, Vec<crate::dag::ExtraWhereClause<'a>>) {
     let overridden: HashSet<Id> = sf.overridden_ids().into_iter().collect();
-    let kept_q: Vec<Filtered<'a>> = q_dim_filters
-        .iter()
-        .filter(|f| !f.fields().any(|x| overridden.contains(&x.id)))
-        .cloned()
-        .collect();
+    let kept_q: Vec<Filtered<'a>> = q_dim_filters.iter().filter(|f| !f.fields().any(|x| overridden.contains(&x.id))).cloned().collect();
     let kept_q_fids: Vec<usize> = kept_q.iter().map(|f| f.fid()).collect();
     let pruned_q_tree = prune_filled_tree(q_tree, &kept_q_fids);
 
@@ -644,8 +614,7 @@ pub fn build_effective_slice_filters<'a>(
 
     let mut combined = kept_q;
     combined.extend(sf.filters.iter().cloned().map(Filtered::new));
-    let combined_tree = combine_and_trees(pruned_q_tree, slice_tree)
-        .or_else(|| Some(FilledTree::Group("and".into(), vec![])));
+    let combined_tree = combine_and_trees(pruned_q_tree, slice_tree).or_else(|| Some(FilledTree::Group("and".into(), vec![])));
     (combined, combined_tree, sf.extra_where.clone())
 }
 
@@ -654,7 +623,11 @@ pub fn prune_filled_tree(tree: &FilledTree, keep_fids: &[usize]) -> Option<Fille
         FilledTree::Leaf(fid) => keep_fids.contains(fid).then_some(FilledTree::Leaf(*fid)),
         FilledTree::Group(op, kids) => {
             let kept: Vec<FilledTree> = kids.iter().filter_map(|k| prune_filled_tree(k, keep_fids)).collect();
-            if kept.is_empty() { None } else { Some(FilledTree::Group(op.clone(), kept)) }
+            if kept.is_empty() {
+                None
+            } else {
+                Some(FilledTree::Group(op.clone(), kept))
+            }
         }
     }
 }
@@ -716,16 +689,10 @@ fn universe_for<'a>(
     if candidates.is_empty() {
         // Check if any slice filter dimension is unreachable from every table holding `field`.
         if !slice_dims.is_empty() {
-            let measure_bases: Vec<&Arc<Base<'a>>> = universes
-                .bases
-                .iter()
-                .filter(|u| u.datasource.id == graph.datasource.id && u.has_measure(field.id))
-                .collect();
-            let unreachable: Vec<&str> = slice_dims
-                .iter()
-                .filter(|d| !measure_bases.iter().any(|b| b.has_dimension(d.id)))
-                .map(|d| d.name.as_str())
-                .collect();
+            let measure_bases: Vec<&Arc<Base<'a>>> =
+                universes.bases.iter().filter(|u| u.datasource.id == graph.datasource.id && u.has_measure(field.id)).collect();
+            let unreachable: Vec<&str> =
+                slice_dims.iter().filter(|d| !measure_bases.iter().any(|b| b.has_dimension(d.id))).map(|d| d.name.as_str()).collect();
             let tables: Vec<&str> = measure_bases.iter().map(|b| b.root.name.as_str()).collect();
             if !unreachable.is_empty() {
                 return Err(Error::Resolution(format!(

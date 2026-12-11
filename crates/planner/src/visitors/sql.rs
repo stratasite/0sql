@@ -65,10 +65,7 @@ fn node_to_sql<'a>(graph: &Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
             sql.r#where(substitute_refs(&ew.sql, &pairs));
         }
         // Stage-1 alias filters on main & temporal Aggregation / Query nodes (never on helper/entity CTEs).
-        if !node.is_merge()
-            && (node.purpose.is_none() || node.purpose == Some("temporal"))
-            && node.owner.is_none()
-        {
+        if !node.is_merge() && (node.purpose.is_none() || node.purpose == Some("temporal")) && node.owner.is_none() {
             for tree in &q.stage1_alias_filters {
                 if node_covers_stage_tree(node, tree) {
                     if let Some(cond) = render_stage_tree_on_node(&cx, node, tree)? {
@@ -486,12 +483,7 @@ fn apply_strategy<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, parent: &Node<'a>, st
                 };
                 conds.push(format!("{left} = {node_alias}.{}", key.alias));
             }
-            let entry = format!(
-                "\n\tLEFT JOIN {} AS {}\n\t\tON {}",
-                child.alias(cx.graph),
-                node_alias,
-                conds.join(" AND\n\t\t")
-            );
+            let entry = format!("\n\tLEFT JOIN {} AS {}\n\t\tON {}", child.alias(cx.graph), node_alias, conds.join(" AND\n\t\t"));
             sql.from(entry);
         }
     }
@@ -771,7 +763,8 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
             let dir = obj.get("dir").and_then(serde_json::Value::as_str).unwrap_or("asc");
             let nulls = obj.get("nulls").and_then(serde_json::Value::as_str);
             let expr_sql = if key == "-1" {
-                let dates: Vec<&Projected<'a>> = node.projections.iter().filter(|x| x.field().map(|f| f.is_date()).unwrap_or(false)).collect();
+                let dates: Vec<&Projected<'a>> =
+                    node.projections.iter().filter(|x| x.field().map(|f| f.is_date()).unwrap_or(false)).collect();
                 match dates.iter().find(|x| x.proj.def.axis == "x").or(dates.first()) {
                     Some(dt) => term(dt)?,
                     None => continue,
@@ -830,8 +823,7 @@ fn window_sql<'a>(cx: &Ctx<'_, 'a>, d: &zsql_spec::Decorator, _p: &Projected<'a>
     // AND CURRENT ROW in SQL (returning the current row!), so emit the full partition
     // frame whenever `last_value` has an ORDER BY unless an explicit `frame` or `moving`
     // mode overrides it (§8.3).
-    let whole_partition =
-        (supplied_order && function == "first_value") || (function == "last_value" && !orders.is_empty());
+    let whole_partition = (supplied_order && function == "first_value") || (function == "last_value" && !orders.is_empty());
     let mut win = format!("{call} OVER (");
     if !partitions.is_empty() {
         win.push_str(&format!("PARTITION BY {}", partitions.join(", ")));
@@ -1092,11 +1084,7 @@ fn translate_node_filters_to_sql<'a>(cx: &Ctx<'_, 'a>, sql: &mut Builder, node: 
     let having_filters = node.having_filters();
     // A filtered-slice node carries its own combined filter tree; an imported
     // segment node prunes against its own tree; otherwise use the query's tree.
-    let tree = node
-        .filter_tree
-        .as_ref()
-        .or_else(|| node.owner.as_ref().map(|o| &o.tree))
-        .unwrap_or(&cx.q.tree);
+    let tree = node.filter_tree.as_ref().or_else(|| node.owner.as_ref().map(|o| &o.tree)).unwrap_or(&cx.q.tree);
     let mut subtree = prune(tree, &where_filters);
     let measure_tree = if node.group_by() { Some(prune(tree, &having_filters)) } else { None };
 
@@ -1415,11 +1403,7 @@ fn lower_sql(cx: &Ctx, sql: &str, field: &Field) -> Result<String> {
 // ------------------------------------------------------------------ Phase 4: RankFilter & Stage 1/2/3 alias filters
 
 fn render_rank_filter<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, rf: &crate::dag::RankFilter) -> Result<String> {
-    let input = node
-        .plain_inputs()
-        .first()
-        .copied()
-        .ok_or_else(|| Error::Resolution("rank_filter node has no input".into()))?;
+    let input = node.plain_inputs().first().copied().ok_or_else(|| Error::Resolution("rank_filter node has no input".into()))?;
     let in_node = &cx.graph.nodes[input];
     let in_cte = in_node.alias(cx.graph);
     let in_alias = node.table_alias(AliasKey::Node(input), in_node.kind.alias_letter());
@@ -1443,11 +1427,7 @@ fn render_rank_filter<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, rf: &crate::dag::Ra
     let metric_col = col_on_in(rf.metric_pid)?;
 
     let rn_fn = if rf.with_ties { "RANK()" } else { "ROW_NUMBER()" };
-    let part_clause = if part_exprs.is_empty() {
-        String::new()
-    } else {
-        format!("PARTITION BY {} ", part_exprs.join(", "))
-    };
+    let part_clause = if part_exprs.is_empty() { String::new() } else { format!("PARTITION BY {} ", part_exprs.join(", ")) };
     let dir_sql = rf.direction.sql().to_uppercase();
     let metric_order = cx.graph.dialect.order_by_nulls(&format!("{in_alias}.{metric_col}"), &dir_sql, false)?;
     let tiebreak = if rf.with_ties { String::new() } else { format!(", {in_alias}.{ranked_col} ASC") };
@@ -1535,9 +1515,12 @@ fn stage_leaf_data_type(leaf: &crate::resolved::StageLeaf) -> Option<DataType> {
         crate::resolved::StageLeaf::Proj(p) => {
             if p.is_calculation() {
                 p.def.calculation_data_type.as_deref().and_then(DataType::from_name).or(Some(DataType::Decimal))
-            } else if p.def.decorators.iter().any(|d| d.kind == DecoratorKind::Window) {
-                Some(DataType::Decimal)
-            } else if p.def.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Contribute | DecoratorKind::Temporalize)) {
+            } else if p
+                .def
+                .decorators
+                .iter()
+                .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
+            {
                 Some(DataType::Decimal)
             } else if let Some(ex) = p.def.decorators.iter().find(|d| d.kind == DecoratorKind::Extract) {
                 match ex.str("extract").unwrap_or("") {
@@ -1554,9 +1537,8 @@ fn stage_leaf_data_type(leaf: &crate::resolved::StageLeaf) -> Option<DataType> {
 fn stage_leaf_sql_on_node<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, leaf: &crate::resolved::StageLeaf<'a>) -> Result<String> {
     match leaf {
         crate::resolved::StageLeaf::Proj(p) => {
-            let projected = find_node_projection_by_pid(node, p.pid).ok_or_else(|| {
-                Error::Resolution(format!("Filter target projection '{}' is not materialized on this node", p.alias()))
-            })?;
+            let projected = find_node_projection_by_pid(node, p.pid)
+                .ok_or_else(|| Error::Resolution(format!("Filter target projection '{}' is not materialized on this node", p.alias())))?;
             projection_to_sql(cx, projected, node)
         }
         crate::resolved::StageLeaf::Field(f) => {
@@ -1571,11 +1553,7 @@ fn stage_leaf_sql_on_node<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, leaf: &crate::r
     }
 }
 
-fn render_stage_tree_on_node<'a>(
-    cx: &Ctx<'_, 'a>,
-    node: &Node<'a>,
-    tree: &crate::resolved::StageTree<'a>,
-) -> Result<Option<String>> {
+fn render_stage_tree_on_node<'a>(cx: &Ctx<'_, 'a>, node: &Node<'a>, tree: &crate::resolved::StageTree<'a>) -> Result<Option<String>> {
     match tree {
         crate::resolved::StageTree::Group(op, kids) => {
             let mut parts = Vec::new();
@@ -1595,11 +1573,7 @@ fn render_stage_tree_on_node<'a>(
         crate::resolved::StageTree::Leaf(sf) => {
             let lhs_sql = stage_leaf_sql_on_node(cx, node, &sf.target)?;
             let dt = stage_leaf_data_type(&sf.target);
-            let other_sqls: Vec<String> = sf
-                .others
-                .iter()
-                .map(|o| stage_leaf_sql_on_node(cx, node, o))
-                .collect::<Result<_>>()?;
+            let other_sqls: Vec<String> = sf.others.iter().map(|o| stage_leaf_sql_on_node(cx, node, o)).collect::<Result<_>>()?;
             render_stage_predicate(&cx.graph.dialect, &lhs_sql, dt, &sf.def, &other_sqls).map(Some)
         }
     }
@@ -1619,9 +1593,9 @@ pub fn render_stage3_where(graph: &Graph, q: &ResolvedQuery) -> Result<Vec<Strin
 
 fn stage3_leaf_col(graph: &Graph, root: &Node, leaf: &crate::resolved::StageLeaf) -> Result<String> {
     let alias = match leaf {
-        crate::resolved::StageLeaf::Proj(p) => find_node_projection_by_pid(root, p.pid)
-            .map(|x| x.alias.clone())
-            .unwrap_or_else(|| p.alias()),
+        crate::resolved::StageLeaf::Proj(p) => {
+            find_node_projection_by_pid(root, p.pid).map(|x| x.alias.clone()).unwrap_or_else(|| p.alias())
+        }
         crate::resolved::StageLeaf::Field(f) => root
             .projections
             .iter()
@@ -1730,14 +1704,8 @@ fn render_stage_predicate(
     let val = f.filter_value.as_deref().unwrap_or("");
     let val_end = f.filter_value_end.as_deref().unwrap_or("");
     if is_date && !matches!(f.predicate, InList | ExcludeList | IsNull | IsNotNull) {
-        let synth = zsql_semantic::Field::dimension(
-            0,
-            "__stage_date".into(),
-            "__stage_date".into(),
-            dt,
-        );
-        return dates::filter_sql(d, &synth, lhs_sql, f.predicate, val, f.filter_value_end.as_deref(), None)
-            .map_err(Error::Resolution);
+        let synth = zsql_semantic::Field::dimension(0, "__stage_date".into(), "__stage_date".into(), dt);
+        return dates::filter_sql(d, &synth, lhs_sql, f.predicate, val, f.filter_value_end.as_deref(), None).map_err(Error::Resolution);
     }
     let lit_scalar = |v: &str| -> Result<String> {
         if is_date {

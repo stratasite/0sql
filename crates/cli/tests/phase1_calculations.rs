@@ -100,9 +100,7 @@ fn row_pushdown_avg_max_and_conditional_count_star_return_exact_numbers() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let row: (String, f64, f64, f64, i64) = stmt
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-        .unwrap();
+    let row: (String, f64, f64, f64, i64) = stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
     assert_eq!(row, ("East".to_string(), 90.0, 30.0, 50.0, 2), "SQL:\n{sql}");
 }
 
@@ -132,21 +130,11 @@ fn linear_sum_handles_null_terms_and_single_table_constants_accurately() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let rows: Vec<(String, Option<f64>, Option<f64>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(String, Option<f64>, Option<f64>)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     // East: Gross=100, Discount=NULL -> Net=100 (NOT NULL!), Shifted = 2*100 + 1*1 = 201
     // West: Gross=NULL, Discount=NULL -> Net=NULL (all terms NULL), Shifted = 2*0 + 1*1 = 1 (1 row!)
-    assert_eq!(
-        rows,
-        vec![
-            ("East".to_string(), Some(100.0), Some(201.0)),
-            ("West".to_string(), None, Some(1.0)),
-        ],
-        "SQL:\n{sql}"
-    );
+    assert_eq!(rows, vec![("East".to_string(), Some(100.0), Some(201.0)), ("West".to_string(), None, Some(1.0)),], "SQL:\n{sql}");
 }
 
 #[test]
@@ -189,9 +177,7 @@ fn pure_structure_4b_vs_4c_with_alice_two_60_dollar_orders_and_where_pushdown() 
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let row: (String, f64, i64, i64, i64) = stmt
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-        .unwrap();
+    let row: (String, f64, i64, i64, i64) = stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
     // Gross = 430, Big Lines = 1 (Carol), Big Spenders = 3 (Alice, Bob, Carol), Big Book Spenders = 1 (Alice only!)
     assert_eq!(row, ("East".to_string(), 430.0, 1, 3, 1), "SQL:\n{sql}");
 }
@@ -221,10 +207,6 @@ fn inlined_postagg_over_decorated_month_executes_cleanly_on_duckdb() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let rows: Vec<f64> = stmt
-        .query_map([], |r| r.get::<_, f64>(1))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<f64> = stmt.query_map([], |r| r.get::<_, f64>(1)).unwrap().map(|r| r.unwrap()).collect();
     assert_eq!(rows, vec![0.0, 120.0], "SQL:\n{sql}");
 }

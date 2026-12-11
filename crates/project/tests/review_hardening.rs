@@ -29,11 +29,7 @@ fn build_model_for_adapter(name: &str, adapter: &str) -> SemanticModel {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("models")).unwrap();
     std::fs::write(dir.join("project.yml"), "name: RH\nuid: rh\nproduction_branch: main\n").unwrap();
-    std::fs::write(
-        dir.join("datasources.yml"),
-        format!("ds:\n  name: DS\n  adapter: {adapter}\n  tier: hot\n"),
-    )
-    .unwrap();
+    std::fs::write(dir.join("datasources.yml"), format!("ds:\n  name: DS\n  adapter: {adapter}\n  tier: hot\n")).unwrap();
     std::fs::write(
         dir.join("models/tbl.sales.yml"),
         r#"name: Sales
@@ -85,9 +81,7 @@ fn plan(model: &SemanticModel, spec: serde_json::Value) -> Result<Plan, String> 
     let spec = zsql_spec::Spec::from_value(spec).map_err(|e| e.to_string())?;
     let base = dialects().base().map_err(|e| e.to_string())?;
     let q = zsql_spec::lower(&spec, model, &base).map_err(|e| e.to_string())?;
-    zsql_planner::Planner::new(model, dialects(), None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(model, dialects(), None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 #[test]

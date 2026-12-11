@@ -389,10 +389,9 @@ pub fn projection_filter_stage_in(p: &Projection, projections: &[Projection], ag
             return true;
         }
         for pref in &p.projection_refs {
-            if let Some(peer) = projections.iter().find(|x| {
-                x.reference == *pref
-                    || x.alias.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(pref))
-            }) {
+            if let Some(peer) =
+                projections.iter().find(|x| x.reference == *pref || x.alias.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(pref)))
+            {
                 if is_windowed(peer, projections, aggregates, visited) {
                     return true;
                 }

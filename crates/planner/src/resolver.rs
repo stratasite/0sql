@@ -52,9 +52,8 @@ pub fn measures<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Vec<&
     for f in &q.filters {
         uids.extend(f.fields().filter(|x| x.is_measure()).map(|x| x.uid.as_str()));
     }
-    for m in stage_tree_fields(&q.stage2_filters, FieldKind::Measure)
-        .into_iter()
-        .chain(stage_tree_fields(&q.stage3_filters, FieldKind::Measure))
+    for m in
+        stage_tree_fields(&q.stage2_filters, FieldKind::Measure).into_iter().chain(stage_tree_fields(&q.stage3_filters, FieldKind::Measure))
     {
         uids.push(m.uid.as_str());
     }
@@ -477,10 +476,7 @@ fn can_inline_single_universe<'a>(
         if !p.links.is_empty() || p.is_filtered() || p.has_lod() {
             return false;
         }
-        if p.def
-            .decorators
-            .iter()
-            .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
+        if p.def.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
         {
             return false;
         }

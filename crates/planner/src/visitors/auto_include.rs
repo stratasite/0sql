@@ -50,19 +50,14 @@ fn apply_one<'a>(
     let holder_nodes: Vec<NodeId> = graph
         .live()
         .filter(|n| {
-            n.kind == NodeKind::Aggregation
-                && n.projections.iter().any(|p| p.field().map(|f| f.id == spec.field_id).unwrap_or(false))
+            n.kind == NodeKind::Aggregation && n.projections.iter().any(|p| p.field().map(|f| f.id == spec.field_id).unwrap_or(false))
         })
         .map(|n| n.id)
         .collect();
 
     // Find the placeholder projection record (on the query if whole-calc, or on a holder node if compound).
-    let placeholder_proj: Option<Rc<ResolvedProjection<'a>>> = q
-        .projections
-        .iter()
-        .find(|p| p.field_id() == Some(spec.field_id))
-        .cloned()
-        .or_else(|| {
+    let placeholder_proj: Option<Rc<ResolvedProjection<'a>>> =
+        q.projections.iter().find(|p| p.field_id() == Some(spec.field_id)).cloned().or_else(|| {
             holder_nodes.iter().find_map(|&nid| {
                 graph.nodes[nid]
                     .projections
@@ -86,14 +81,9 @@ fn apply_one<'a>(
 
     for uid in &spec.include_dim_uids {
         let Some(d) = semantic.field_by_uid(uid, Some(FieldKind::Dimension)) else {
-            return Err(Error::Resolution(format!(
-                "Calculation \"{}\" references unknown entity dimension '{uid}'.",
-                spec.calc_alias
-            )));
+            return Err(Error::Resolution(format!("Calculation \"{}\" references unknown entity dimension '{uid}'.", spec.calc_alias)));
         };
-        let already_plain = outer_dims.iter().any(|p| {
-            !p.is_calculation() && p.field_id() == Some(d.id) && p.def.decorators.is_empty()
-        });
+        let already_plain = outer_dims.iter().any(|p| !p.is_calculation() && p.field_id() == Some(d.id) && p.def.decorators.is_empty());
         if !already_plain {
             let mut rp = ResolvedProjection::for_field(d);
             rp.def.ordinal = Some(next_ord);
@@ -104,10 +94,7 @@ fn apply_one<'a>(
 
     for uid in &spec.measure_uids {
         let Some(m) = semantic.field_by_uid(uid, Some(FieldKind::Measure)) else {
-            return Err(Error::Resolution(format!(
-                "Calculation \"{}\" references unknown measure '{uid}'.",
-                spec.calc_alias
-            )));
+            return Err(Error::Resolution(format!("Calculation \"{}\" references unknown measure '{uid}'.", spec.calc_alias)));
         };
         if !sub_projs.iter().any(|p| !p.is_calculation() && p.field_id() == Some(m.id)) {
             let mut rp = ResolvedProjection::for_field(m);
@@ -126,8 +113,7 @@ fn apply_one<'a>(
     let (sub_filters, sub_tree, slice_extra_where) = match crate::visitors::segmentation::component_filters(&placeholder) {
         Some(sf) => {
             let q_dim_w: Vec<crate::dag::Filtered<'a>> = q_dim_filters.into_iter().map(crate::dag::Filtered::new).collect();
-            let (eff_w, eff_tree, eff_ew) =
-                crate::visitors::segment_fork::build_effective_slice_filters(&q_dim_w, &q_dim_tree, &sf);
+            let (eff_w, eff_tree, eff_ew) = crate::visitors::segment_fork::build_effective_slice_filters(&q_dim_w, &q_dim_tree, &sf);
             let fs: Vec<Rc<ResolvedFilter<'a>>> = eff_w.into_iter().map(|f| f.filter).collect();
             let tr = eff_tree.unwrap_or_else(|| FilledTree::Group("and".into(), vec![]));
             (fs, tr, eff_ew)
@@ -137,18 +123,12 @@ fn apply_one<'a>(
 
     // Resolve extra WHERE clauses extracted from top-level pure-dim AND conjuncts.
     let mut extra_clauses: Vec<ExtraWhereClause<'a>> = slice_extra_where;
-    let mut extra_req_dims: Vec<&'a Field> = extra_clauses
-        .iter()
-        .flat_map(|ew| ew.fields.iter().copied())
-        .collect();
+    let mut extra_req_dims: Vec<&'a Field> = extra_clauses.iter().flat_map(|ew| ew.fields.iter().copied()).collect();
     for ew in &spec.extra_where {
         let mut fields = Vec::new();
         for uid in &ew.dimension_uids {
             let Some(f) = semantic.field_by_uid(uid, Some(FieldKind::Dimension)) else {
-                return Err(Error::Resolution(format!(
-                    "Calculation \"{}\" references unknown filter dimension '{uid}'.",
-                    spec.calc_alias
-                )));
+                return Err(Error::Resolution(format!("Calculation \"{}\" references unknown filter dimension '{uid}'.", spec.calc_alias)));
             };
             if !fields.iter().any(|x: &&Field| x.id == f.id) {
                 fields.push(f);
@@ -175,22 +155,14 @@ fn apply_one<'a>(
         stage3_filters: vec![],
     };
 
-    let opts = Options {
-        datasource: Some(graph.datasource),
-        required_dims: extra_req_dims,
-        segment_keys: false,
-        ..Default::default()
-    };
+    let opts = Options { datasource: Some(graph.datasource), required_dims: extra_req_dims, segment_keys: false, ..Default::default() };
     let mut sub_graph = resolver::resolve_with(semantic, universes, dialects, &sub, &opts)?;
 
     // Push extracted pure-dim WHERE clauses into every inner Query/Aggregation node
     // and refresh subtrees so the referenced dimension tables are joined.
     if !extra_clauses.is_empty() {
-        let sub_ids: Vec<NodeId> = sub_graph
-            .live()
-            .filter(|n| matches!(n.kind, NodeKind::Aggregation | NodeKind::Query))
-            .map(|n| n.id)
-            .collect();
+        let sub_ids: Vec<NodeId> =
+            sub_graph.live().filter(|n| matches!(n.kind, NodeKind::Aggregation | NodeKind::Query)).map(|n| n.id).collect();
         for sid in sub_ids {
             sub_graph.nodes[sid].extra_where.extend(extra_clauses.clone());
             resolver::set_subtrees(&mut sub_graph, sid, semantic, &sub)?;
@@ -225,40 +197,28 @@ fn apply_one<'a>(
         for pid in pids {
             graph.nodes[hid].delete_projection(pid);
         }
-        let still_has_measures = graph.nodes[hid].projections.iter().any(|p| p.is_measure())
-            || graph.nodes[hid].filters.iter().any(|f| f.is_measure());
+        let still_has_measures =
+            graph.nodes[hid].projections.iter().any(|p| p.is_measure()) || graph.nodes[hid].filters.iter().any(|f| f.is_measure());
         if !still_has_measures {
             graph.destroy_node(hid);
         }
     }
 
     // Build the private grouping `re_agg` Merge node over `inner_root`.
-    let outer_dim_fields: Vec<&'a Field> = spec
-        .outer_dim_uids
-        .iter()
-        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension)))
-        .collect();
-    let outer_msr_fields: Vec<&'a Field> = spec
-        .outer_measure_uids
-        .iter()
-        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure)))
-        .collect();
+    let outer_dim_fields: Vec<&'a Field> =
+        spec.outer_dim_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension))).collect();
+    let outer_msr_fields: Vec<&'a Field> =
+        spec.outer_measure_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure))).collect();
 
     // Check if this single 4c whole-calc is the ONLY thing the query computes
     // (no remaining live non-inner nodes, no other calculations/measure filters/decorators).
-    let has_other_live = graph.live().any(|n| {
-        n.id != inner_root
-            && n.purpose != Some("lod_include_inner")
-            && !is_ancestor(graph, n.id, inner_root)
-    });
+    let has_other_live =
+        graph.live().any(|n| n.id != inner_root && n.purpose != Some("lod_include_inner") && !is_ancestor(graph, n.id, inner_root));
     let is_whole_query_proj = q.projections.iter().any(|p| p.pid == placeholder.pid);
     let has_outer_postagg = q.projections.iter().any(|p| p.is_calculation() && !p.is_dimension());
     let has_measure_filter = q.filters.iter().any(|f| f.is_measure());
     let has_post_decorator = q.projections.iter().any(|p| {
-        p.def
-            .decorators
-            .iter()
-            .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
+        p.def.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
     });
     let direct_root = !has_other_live && is_whole_query_proj && !has_outer_postagg && !has_measure_filter && !has_post_decorator;
 
@@ -310,10 +270,7 @@ fn apply_one<'a>(
     graph.add_edge(inner_root, re_agg_id);
 
     // Ensure the main graph has a root Merge node.
-    let existing_root = graph
-        .live()
-        .find(|n| n.is_root() && n.id != re_agg_id)
-        .map(|n| n.id);
+    let existing_root = graph.live().find(|n| n.is_root() && n.id != re_agg_id).map(|n| n.id);
     let root = match existing_root {
         Some(r) if graph.nodes[r].is_merge() => r,
         Some(r) => {
@@ -361,7 +318,11 @@ fn prune_filled_tree(tree: &FilledTree, keep_fids: &[usize]) -> Option<FilledTre
         FilledTree::Leaf(fid) => keep_fids.contains(fid).then_some(FilledTree::Leaf(*fid)),
         FilledTree::Group(op, kids) => {
             let kept: Vec<FilledTree> = kids.iter().filter_map(|k| prune_filled_tree(k, keep_fids)).collect();
-            if kept.is_empty() { None } else { Some(FilledTree::Group(op.clone(), kept)) }
+            if kept.is_empty() {
+                None
+            } else {
+                Some(FilledTree::Group(op.clone(), kept))
+            }
         }
     }
 }

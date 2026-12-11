@@ -276,7 +276,11 @@ impl Dialect {
             _ => None,
         };
         let wrap = |e: &str| -> String {
-            if needs_parens(e) { format!("({e})") } else { e.to_string() }
+            if needs_parens(e) {
+                format!("({e})")
+            } else {
+                e.to_string()
+            }
         };
         let (l_coal, r_coal) = match sentinel {
             Some(c) => {

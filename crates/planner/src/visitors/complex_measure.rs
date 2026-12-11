@@ -269,12 +269,8 @@ fn create_non_local_measure_graph<'a>(
         projections.push(Rc::new(rp));
     }
     let (filters, tree, extra_where) = if node_sliced {
-        let fs: Vec<Rc<ResolvedFilter<'a>>> = graph.nodes[id]
-            .filters
-            .iter()
-            .filter(|f| f.is_dimension())
-            .map(|f| f.filter.clone())
-            .collect();
+        let fs: Vec<Rc<ResolvedFilter<'a>>> =
+            graph.nodes[id].filters.iter().filter(|f| f.is_dimension()).map(|f| f.filter.clone()).collect();
         let fids: Vec<usize> = fs.iter().map(|f| f.fid).collect();
         let tr = graph.nodes[id]
             .filter_tree

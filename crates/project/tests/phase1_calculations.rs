@@ -34,9 +34,7 @@ fn lower_tpcds(spec: serde_json::Value) -> Result<zsql_spec::Query, String> {
 fn plan_tpcds(spec: serde_json::Value) -> Result<Plan, String> {
     let dialects = Dialects::builtin();
     let q = lower_tpcds(spec)?;
-    zsql_planner::Planner::new(semantic(), &dialects, None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(semantic(), &dialects, None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 fn build_mini_model(name: &str) -> SemanticModel {
@@ -97,9 +95,7 @@ fn plan_mini(model: &SemanticModel, spec: serde_json::Value) -> Result<Plan, Str
     let spec = zsql_spec::Spec::from_value(spec).map_err(|e| e.to_string())?;
     let base = dialects.base().map_err(|e| e.to_string())?;
     let q = zsql_spec::lower(&spec, model, &base).map_err(|e| e.to_string())?;
-    zsql_planner::Planner::new(model, &dialects, None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(model, &dialects, None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 #[test]
@@ -300,10 +296,7 @@ fn pure_structure_default_grain_4c_and_4d_and_explain_inferred_lod() {
     assert!(!p.sql.contains("filter (where"), "FILTER normalized to portable CASE WHEN:\n{}", p.sql);
     let explain = p.explain.as_ref().unwrap();
     assert!(
-        explain
-            .inferred_lods
-            .iter()
-            .any(|l| l.calculation == "Big Book Buyers" && l.inferred_lod == json!({"include": ["Customer ID"]})),
+        explain.inferred_lods.iter().any(|l| l.calculation == "Big Book Buyers" && l.inferred_lod == json!({"include": ["Customer ID"]})),
         "explain reports inferred_lod: {:?}",
         explain.inferred_lods
     );
@@ -408,8 +401,7 @@ fn postagg_projected_dimension_guard_and_decorated_date_resolution() {
     .unwrap();
     assert!(!p.sql.contains("WITH"), "single-pass inlined:\n{}", p.sql);
     assert!(
-        p.sql.contains("DATE_TRUNC('month', T0.\"order_date\")::DATE")
-            && p.sql.contains("then sum(T0.\"gross\") end AS \"H2 Gross\""),
+        p.sql.contains("DATE_TRUNC('month', T0.\"order_date\")::DATE") && p.sql.contains("then sum(T0.\"gross\") end AS \"H2 Gross\""),
         "PostAgg reads decorated date:\n{}",
         p.sql
     );

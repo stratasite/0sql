@@ -32,11 +32,8 @@ pub fn to_sql(graph: &Graph, q: &ResolvedQuery) -> Result<(String, usize)> {
         if !intermediates.iter().any(|(a, _)| *a == root_cte) {
             intermediates.push((root_cte.clone(), last));
         }
-        let select_cols: Vec<String> = graph.nodes[root]
-            .projections
-            .iter()
-            .map(|p| graph.dialect.quote(&p.alias).map_err(Error::from))
-            .collect::<Result<Vec<_>>>()?;
+        let select_cols: Vec<String> =
+            graph.nodes[root].projections.iter().map(|p| graph.dialect.quote(&p.alias).map_err(Error::from)).collect::<Result<Vec<_>>>()?;
         let where_clauses = crate::visitors::sql::render_stage3_where(graph, q)?;
         let order_clauses = crate::visitors::sql::render_stage3_order_by(graph, q)?;
         let mut outer = format!("SELECT\n\t{}\nFROM\n\t{root_cte} __s3", select_cols.join(",\n\t"));

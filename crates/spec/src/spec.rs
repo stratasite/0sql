@@ -314,6 +314,7 @@ pub struct ExpandingSpec {
 
 /// A parsed filter spec: a flat list, or a logic tree.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum FilterNodeSpec {
     Leaf(FilterLeafSpec),
     Group(String, Vec<FilterNodeSpec>),
@@ -506,11 +507,7 @@ fn project_dialect_lists(semantic: &SemanticModel, dialect: &Dialect) -> (Vec<St
             }
         }
     }
-    let quote = if quotes.len() == 1 {
-        quotes.remove(0)
-    } else {
-        dialect.str("quote").unwrap_or("\"@exp\"").to_string()
-    };
+    let quote = if quotes.len() == 1 { quotes.remove(0) } else { dialect.str("quote").unwrap_or("\"@exp\"").to_string() };
     (reserved, aggregates, quote)
 }
 
@@ -590,10 +587,8 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     }
 
     // Complete peer alias table: (reference, lower-cased display alias).
-    let mut peer_aliases: Vec<(String, String)> = projections
-        .iter()
-        .map(|p| (p.reference.clone(), display_alias(&cx, p).trim().to_lowercase()))
-        .collect();
+    let mut peer_aliases: Vec<(String, String)> =
+        projections.iter().map(|p| (p.reference.clone(), display_alias(&cx, p).trim().to_lowercase())).collect();
     for c in &pending {
         peer_aliases.push((c.reference.clone(), c.alias.trim().to_lowercase()));
     }
@@ -601,11 +596,25 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
     // Lower each calculation, resolving `[Name]` against all peers EXCEPT itself.
     let mut lowered_calcs: Vec<(Projection, bool, bool, bool)> = Vec::with_capacity(pending.len());
     for c in &pending {
-        let proj = lower_calculation(&cx, c.spec, c.reference.clone(), c.ordinal, &c.alias, c.sql.clone(), c.data_type.clone(), c.axis.clone(), &c.parsed, &peer_aliases)?;
+        let proj = lower_calculation(
+            &cx,
+            c.spec,
+            c.reference.clone(),
+            c.ordinal,
+            &c.alias,
+            c.sql.clone(),
+            c.data_type.clone(),
+            c.axis.clone(),
+            &c.parsed,
+            &peer_aliases,
+        )?;
         let has_agg = c.parsed.has_aggregate_functions();
         let has_over = c.parsed.has_window_functions();
         let has_win = has_over
-            || proj.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize));
+            || proj
+                .decorators
+                .iter()
+                .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize));
         lowered_calcs.push((proj, has_agg, has_win, has_over));
     }
 
@@ -622,7 +631,10 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
             if matching_field {
                 continue;
             }
-            if let Some(j) = lowered_calcs.iter().position(|(p, _, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone())) {
+            if let Some(j) = lowered_calcs
+                .iter()
+                .position(|(p, _, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone()))
+            {
                 if !deps[i].contains(&j) {
                     deps[i].push(j);
                 }
@@ -685,15 +697,19 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                 } else {
                     lowered_calcs
                         .iter()
-                        .find(|(p, _, _, _)| p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone()))
+                        .find(|(p, _, _, _)| {
+                            p.reference != my_ref && p.alias.as_deref().map(|a| a.trim().to_lowercase()) == Some(want.clone())
+                        })
                         .map(|(p, _, _, _)| p.is_measure_like())
                         .unwrap_or(false)
                 }
             });
             let c_alias = lowered_calcs[i].0.alias.as_deref().unwrap_or("");
-            let has_dec_win = lowered_calcs[i].0.decorators.iter().any(|d| {
-                matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize)
-            });
+            let has_dec_win = lowered_calcs[i]
+                .0
+                .decorators
+                .iter()
+                .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize));
             match lowered_calcs[i].0.lod.as_ref().map(|l| &l.kind) {
                 Some(crate::LodKind::Row) => {
                     if has_over || has_dec_win {
@@ -711,9 +727,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                     }
                     if dims.is_empty() {
                         if !(reads_measure_field || reads_measure_peer) {
-                            return Err(record_invalid(format!(
-                                "Calculation '{c_alias}' with lod: fixed [] must reference a measure"
-                            )));
+                            return Err(record_invalid(format!("Calculation '{c_alias}' with lod: fixed [] must reference a measure")));
                         }
                         CalcKind::PostAgg
                     } else {
@@ -725,10 +739,8 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                                     && p.decorators.iter().map(Decorator::column_key).eq(ld.decorators.iter().map(Decorator::column_key))
                             })
                         });
-                        let is_numeric_dt = matches!(
-                            lowered_calcs[i].0.calculation_data_type.as_deref(),
-                            None | Some("decimal" | "integer" | "bigint")
-                        );
+                        let is_numeric_dt =
+                            matches!(lowered_calcs[i].0.calculation_data_type.as_deref(), None | Some("decimal" | "integer" | "bigint"));
                         if all_fixed_projected && is_numeric_dt && (reads_measure_field || reads_measure_peer) {
                             CalcKind::PostAgg
                         } else {
@@ -748,9 +760,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                         )));
                     }
                     if !(reads_measure_field || reads_measure_peer) {
-                        return Err(record_invalid(format!(
-                            "Calculation '{c_alias}' with lod: exclude must reference a measure"
-                        )));
+                        return Err(record_invalid(format!("Calculation '{c_alias}' with lod: exclude must reference a measure")));
                     }
                     CalcKind::PostAgg
                 }
@@ -810,11 +820,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
         .iter()
         .map(|p| {
             let uid = p.field_uid.clone();
-            let name = p
-                .field_uid
-                .as_deref()
-                .and_then(|u| cx.semantic.field_by_uid(u, p.field_kind))
-                .map(|f| f.name.to_lowercase());
+            let name = p.field_uid.as_deref().and_then(|u| cx.semantic.field_by_uid(u, p.field_kind)).map(|f| f.name.to_lowercase());
             let alias = display_alias(&cx, p).trim().to_lowercase();
             let is_dim = !p.is_measure_like() && !p.is_expansion();
             let is_win = crate::projection_filter_stage_in(p, &projections, &aggs_slice) == crate::FilterStage::PostWindow;
@@ -882,9 +888,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                 }
                 // 2. Dimension uid/name match
                 if let Some((pref, uid, _, _, is_dim, is_win)) = all_projs_info.iter().find(|(_, uid, name, _, is_dim, _)| {
-                    *is_dim
-                        && (uid.as_deref().is_some_and(|u| u.to_lowercase() == want)
-                            || name.as_deref() == Some(want.as_str()))
+                    *is_dim && (uid.as_deref().is_some_and(|u| u.to_lowercase() == want) || name.as_deref() == Some(want.as_str()))
                 }) {
                     return check_target(pref, uid, *is_dim, *is_win);
                 }
@@ -894,13 +898,11 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                     .find(|(pref, uid, name, _, _, is_win)| {
                         *pref != p_ref
                             && !*is_win
-                            && (uid.as_deref().is_some_and(|u| u.to_lowercase() == want)
-                                || name.as_deref() == Some(want.as_str()))
+                            && (uid.as_deref().is_some_and(|u| u.to_lowercase() == want) || name.as_deref() == Some(want.as_str()))
                     })
                     .or_else(|| {
                         all_projs_info.iter().find(|(_, uid, name, _, _, _)| {
-                            uid.as_deref().is_some_and(|u| u.to_lowercase() == want)
-                                || name.as_deref() == Some(want.as_str())
+                            uid.as_deref().is_some_and(|u| u.to_lowercase() == want) || name.as_deref() == Some(want.as_str())
                         })
                     })
                 {
@@ -936,17 +938,12 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                         } else {
                             resolve_dim(k)?
                         };
-                        let dir_s = v
-                            .as_str()
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .unwrap_or_default();
+                        let dir_s = v.as_str().map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
                         let dir = match dir_s.as_str() {
                             "asc" => "asc",
                             "desc" => "desc",
                             other => {
-                                return Err(invalid(format!(
-                                    "{label} on {owner}: unknown order_by direction '{other}' (use asc or desc)"
-                                )))
+                                return Err(invalid(format!("{label} on {owner}: unknown order_by direction '{other}' (use asc or desc)")))
                             }
                         };
                         resolved.insert(key, Value::String(dir.into()));
@@ -966,9 +963,9 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                                 )));
                             }
                         }
-                        let field_val = obj.get("field").ok_or_else(|| {
-                            invalid(format!("{label} on {owner}: window order_by entry missing `field`"))
-                        })?;
+                        let field_val = obj
+                            .get("field")
+                            .ok_or_else(|| invalid(format!("{label} on {owner}: window order_by entry missing `field`")))?;
                         let ftext = ref_text(field_val)?;
                         let target = if ftext == "-1" { "-1".to_string() } else { resolve_window_order(&ftext)? };
                         let dir = match obj.get("dir").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -994,7 +991,9 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                 }
                 None | Some(Value::Null) => {}
                 Some(other) => {
-                    return Err(invalid(format!("{label} on {owner}: order_by must be an array of {{field, dir, nulls}} or an object map, got {other}")));
+                    return Err(invalid(format!(
+                        "{label} on {owner}: order_by must be an array of {{field, dir, nulls}} or an object map, got {other}"
+                    )));
                 }
             }
         }
@@ -1015,11 +1014,7 @@ pub fn lower(spec: &Spec, semantic: &SemanticModel, dialect: &Dialect) -> Result
                     .collect();
                 for uid in pf_uids {
                     if field_in_or_branch(tree, &filters, uid) {
-                        let fname = cx
-                            .semantic
-                            .field_by_uid(uid, Some(FieldKind::Dimension))
-                            .map(|f| f.name.as_str())
-                            .unwrap_or(uid);
+                        let fname = cx.semantic.field_by_uid(uid, Some(FieldKind::Dimension)).map(|f| f.name.as_str()).unwrap_or(uid);
                         return Err(record_invalid(format!(
                             "override_filters on '{p_alias}' cannot override '{fname}' because '{fname}' appears inside an OR branch of the query's filters"
                         )));
@@ -1213,14 +1208,8 @@ fn lower_field_projection(cx: &Cx, p: &ProjectionSpec, reference: String, ordina
     }
 
     let alias = p.alias.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(str::to_string);
-    let (proj_filters, proj_filter_tree) = lower_projection_filters(
-        cx,
-        p.filters.as_ref(),
-        p.override_filters,
-        alias.as_deref(),
-        &reference,
-        Some(field.kind),
-    )?;
+    let (proj_filters, proj_filter_tree) =
+        lower_projection_filters(cx, p.filters.as_ref(), p.override_filters, alias.as_deref(), &reference, Some(field.kind))?;
     let lod = lower_lod(cx, p.lod.as_ref(), alias.as_deref(), Some(field.kind))?;
 
     let projection = Projection {
@@ -1345,14 +1334,8 @@ fn lower_calculation(
         decorators.push(lower_decorator(d, None, alias)?);
     }
 
-    let (proj_filters, proj_filter_tree) = lower_projection_filters(
-        cx,
-        p.filters.as_ref(),
-        p.override_filters,
-        Some(alias),
-        &reference,
-        None,
-    )?;
+    let (proj_filters, proj_filter_tree) =
+        lower_projection_filters(cx, p.filters.as_ref(), p.override_filters, Some(alias), &reference, None)?;
     let explicit_alias = p.alias.as_deref().map(str::trim).filter(|a| !a.is_empty());
     let lod = lower_lod(cx, p.lod.as_ref(), explicit_alias, None)?;
 
@@ -1701,11 +1684,7 @@ fn lower_projection_filters(
             || f.value_field.as_ref().map(|o| o.field_kind == FieldKind::Measure).unwrap_or(false)
             || f.value_end_field.as_ref().map(|o| o.field_kind == FieldKind::Measure).unwrap_or(false);
         if is_msr {
-            let name = cx
-                .semantic
-                .field_by_uid(&f.field_uid, f.field_kind)
-                .map(|fld| fld.name.as_str())
-                .unwrap_or(&f.field_uid);
+            let name = cx.semantic.field_by_uid(&f.field_uid, f.field_kind).map(|fld| fld.name.as_str()).unwrap_or(&f.field_uid);
             return Err(record_invalid(format!(
                 "Projection filters on '{alias}' support dimension filters only (got measure '{name}'). Use a segment for entity cohorts or a PostAgg CASE expression for group masking."
             )));
@@ -1716,12 +1695,7 @@ fn lower_projection_filters(
 
 /// Lowers `ProjectionSpec.lod` (`"row"`, `{"include": [...]}`, `{"exclude": [...]}`,
 /// `{"fixed": [...]}` + optional `query_filters`) and enforces mandatory `alias`.
-fn lower_lod(
-    cx: &Cx,
-    spec: Option<&Value>,
-    alias: Option<&str>,
-    field_kind: Option<FieldKind>,
-) -> Result<Option<crate::Lod>> {
+fn lower_lod(cx: &Cx, spec: Option<&Value>, alias: Option<&str>, field_kind: Option<FieldKind>) -> Result<Option<crate::Lod>> {
     let Some(val) = spec.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -1771,14 +1745,13 @@ fn lower_lod(
                 }
             }
             if mode_keys.len() != 1 {
-                return Err(invalid(format!(
-                    "lod on '{alias}': specify exactly one of `include`, `exclude`, or `fixed`"
-                )));
+                return Err(invalid(format!("lod on '{alias}': specify exactly one of `include`, `exclude`, or `fixed`")));
             }
             let mode = mode_keys[0];
-            let raw_dims = map.get(mode).and_then(Value::as_array).ok_or_else(|| {
-                invalid(format!("lod on '{alias}': `{mode}` must be an array of dimension references"))
-            })?;
+            let raw_dims = map
+                .get(mode)
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid(format!("lod on '{alias}': `{mode}` must be an array of dimension references")))?;
             if matches!(mode, "include" | "exclude") && raw_dims.is_empty() {
                 return Err(invalid(format!("lod on '{alias}': `{mode}` requires at least one dimension")));
             }
@@ -1808,9 +1781,7 @@ fn lower_lod(
             )));
         }
     };
-    if field_kind == Some(FieldKind::Measure)
-        && matches!(lod.kind, crate::LodKind::Row | crate::LodKind::Include(_))
-    {
+    if field_kind == Some(FieldKind::Measure) && matches!(lod.kind, crate::LodKind::Row | crate::LodKind::Include(_)) {
         return Err(record_invalid(format!(
             "lod on plain measure '{alias}' supports `exclude` or `fixed` only; use an aggregating calculation for `row` or `include`"
         )));
@@ -1860,10 +1831,7 @@ fn validate_lods(cx: &Cx, projections: &[Projection], filters: &[Filter], filter
         .filter_map(|p| p.field_uid.clone())
         .collect();
     let dim_name = |uid: &str| -> String {
-        cx.semantic
-            .field_by_uid(uid, Some(FieldKind::Dimension))
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| uid.to_string())
+        cx.semantic.field_by_uid(uid, Some(FieldKind::Dimension)).map(|f| f.name.clone()).unwrap_or_else(|| uid.to_string())
     };
     for p in projections {
         let Some(lod) = &p.lod else { continue };
@@ -2016,12 +1984,7 @@ fn field_in_or_branch(tree: &Tree, filters: &[Filter], field_uid: &str) -> bool 
     walk(tree, filters, field_uid, false)
 }
 
-fn lower_filters(
-    cx: &Cx,
-    spec: Option<&Value>,
-    prefix: &str,
-    projections: Option<&[Projection]>,
-) -> Result<(Vec<Filter>, Option<Tree>)> {
+fn lower_filters(cx: &Cx, spec: Option<&Value>, prefix: &str, projections: Option<&[Projection]>) -> Result<(Vec<Filter>, Option<Tree>)> {
     let Some(node) = spec.map(parse_filters).transpose()?.flatten() else { return Ok((vec![], None)) };
     let flat = matches!(&node, FilterNodeSpec::Group(op, kids) if op == "and" && kids.iter().all(|k| matches!(k, FilterNodeSpec::Leaf(_))));
     let mut filters = Vec::new();
@@ -2097,9 +2060,8 @@ fn resolve_filter_target<'a, 'p>(
     };
 
     if ft_norm.as_deref() == Some("alias") {
-        let projs = projections.ok_or_else(|| {
-            record_invalid(format!("field_type: \"alias\" on '{source}' is only supported in top-level query filters"))
-        })?;
+        let projs = projections
+            .ok_or_else(|| record_invalid(format!("field_type: \"alias\" on '{source}' is only supported in top-level query filters")))?;
         let hits = find_aliases(projs);
         // Prefer a non-plain (calc/decorated/filtered/LOD) projection when both a plain field and a derived alias share the name.
         let picked = hits
@@ -2164,10 +2126,7 @@ fn projection_data_type(cx: &Cx, p: &Projection) -> Option<DataType> {
             _ => Some(DataType::Integer),
         }
     } else {
-        p.field_uid
-            .as_deref()
-            .and_then(|u| cx.semantic.field_by_uid(u, p.field_kind))
-            .and_then(|f| f.data_type)
+        p.field_uid.as_deref().and_then(|u| cx.semantic.field_by_uid(u, p.field_kind)).and_then(|f| f.data_type)
     }
 }
 
@@ -2202,13 +2161,7 @@ fn scalar_text(v: Option<&Value>) -> Result<Option<String>> {
     })
 }
 
-fn lower_filter(
-    cx: &Cx,
-    leaf: &FilterLeafSpec,
-    reference: String,
-    ordinal: i64,
-    projections: Option<&[Projection]>,
-) -> Result<Filter> {
+fn lower_filter(cx: &Cx, leaf: &FilterLeafSpec, reference: String, ordinal: i64, projections: Option<&[Projection]>) -> Result<Filter> {
     let source = ref_text(&leaf.field)?;
     let target = resolve_filter_target(cx, &source, leaf.field_type.as_deref(), projections)?;
     let predicate: Predicate = serde_json::from_value(Value::String(leaf.predicate.trim().to_lowercase()))
@@ -2349,19 +2302,19 @@ fn lower_filter(
                         visited.push(p.reference.clone());
                         if p.is_filtered()
                             || p.has_lod()
-                            || p.decorators.iter().any(|d| {
-                                matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize)
-                            })
+                            || p.decorators
+                                .iter()
+                                .any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
                             || (p.is_calculation()
                                 && p.sql.as_deref().is_some_and(|s| crate::expr::analyze_aggregates(s, aggs, "\"@exp\"").1))
                         {
                             return true;
                         }
                         for pref in &p.projection_refs {
-                            if let Some(peer) = all.iter().find(|x| {
-                                x.reference == *pref
-                                    || x.alias.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(pref))
-                            }) {
+                            if let Some(peer) = all
+                                .iter()
+                                .find(|x| x.reference == *pref || x.alias.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(pref)))
+                            {
                                 if check(peer, all, aggs, visited) {
                                     return true;
                                 }
@@ -2397,10 +2350,7 @@ fn lower_filter(
         let pt = ref_text(pv)?;
         let df = cx.resolve(&pt, Some("dimension"))?;
         if df.id == field.id {
-            return Err(record_invalid(format!(
-                "top_n partition_by cannot include the ranked dimension '{}' itself",
-                field.name
-            )));
+            return Err(record_invalid(format!("top_n partition_by cannot include the ranked dimension '{}' itself", field.name)));
         }
         if !partition_by.contains(&df.uid) {
             partition_by.push(df.uid.clone());
@@ -2583,14 +2533,10 @@ fn lower_alias_comparison(
     if predicate != Predicate::Between && end.is_some() {
         return Err(record_invalid(format!("value_end_field is only for between ({source})")));
     }
-    let lhs_fam = family_of_type(projection_data_type(cx, lhs)).ok_or_else(|| {
-        record_invalid(format!("{} cannot be compared with another field", display_alias(cx, lhs)))
-    })?;
+    let lhs_fam = family_of_type(projection_data_type(cx, lhs))
+        .ok_or_else(|| record_invalid(format!("{} cannot be compared with another field", display_alias(cx, lhs))))?;
     if other_fam != Some(lhs_fam) || end.as_ref().is_some_and(|(_, f)| *f != Some(lhs_fam)) {
-        return Err(record_invalid(format!(
-            "Comparison filter on {} compares incompatible types",
-            display_alias(cx, lhs)
-        )));
+        return Err(record_invalid(format!("Comparison filter on {} compares incompatible types", display_alias(cx, lhs))));
     }
     if !lhs_fam.allows(predicate) {
         return Err(record_invalid(format!(
@@ -2666,7 +2612,8 @@ fn lower_comparison(
             }
         };
         let (other, end) = (resolve_op(&leaf.value_field)?, resolve_op(&leaf.value_end_field)?);
-        let (other_op, other_fam) = other.ok_or_else(|| record_invalid(format!("value_end_field needs a value_field beside it ({source})")))?;
+        let (other_op, other_fam) =
+            other.ok_or_else(|| record_invalid(format!("value_end_field needs a value_field beside it ({source})")))?;
         if predicate == Predicate::Between && end.is_none() {
             return Err(record_invalid(format!("Between two fields needs value_end_field as well as value_field ({source})")));
         }
@@ -2784,23 +2731,16 @@ fn lower_comparison(
 fn validate_window_frame(frame: &Value, func: &str, owner: &str) -> Result<()> {
     const NO_FRAME: [&str; 8] = ["rank", "dense_rank", "row_number", "percent_rank", "cume_dist", "ntile", "lag", "lead"];
     if NO_FRAME.contains(&func) {
-        return Err(record_invalid(format!(
-            "window frame on {owner}: `{func}` does not accept a window frame clause"
-        )));
+        return Err(record_invalid(format!("window frame on {owner}: `{func}` does not accept a window frame clause")));
     }
-    let obj = frame.as_object().ok_or_else(|| {
-        invalid(format!("window frame on {owner}: expected an object with `unit`, `start`, and `end`"))
-    })?;
+    let obj =
+        frame.as_object().ok_or_else(|| invalid(format!("window frame on {owner}: expected an object with `unit`, `start`, and `end`")))?;
     for k in obj.keys() {
         if !matches!(k.as_str(), "unit" | "start" | "end") {
             return Err(invalid(format!("window frame on {owner}: unknown key '{k}' (expected unit, start, end)")));
         }
     }
-    let unit = obj
-        .get("unit")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let unit = obj.get("unit").and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
     if unit != "rows" && unit != "range" {
         return Err(invalid(format!("window frame on {owner}: `unit` must be \"rows\" or \"range\"")));
     }
@@ -2923,11 +2863,9 @@ fn validate_filter_tree_stages(cx: &Cx, projections: &[Projection], filters: &[F
                 .find(|f| f.reference == *r)
                 .map(|f| crate::filter_stage(f, projections, aggs))
                 .unwrap_or(crate::FilterStage::PreAgg),
-            Tree::Group(_, kids) => kids
-                .iter()
-                .map(|k| subtree_stage(k, filters, projections, aggs))
-                .max()
-                .unwrap_or(crate::FilterStage::PreAgg),
+            Tree::Group(_, kids) => {
+                kids.iter().map(|k| subtree_stage(k, filters, projections, aggs)).max().unwrap_or(crate::FilterStage::PreAgg)
+            }
         }
     }
 
@@ -3013,12 +2951,7 @@ fn lower_query_order_by(cx: &Cx, specs: &[OrderBySpec], projections: &[Projectio
                         })
                 })
             })
-            .ok_or_else(|| {
-                record_invalid(format!(
-                    "order_by: '{}' is not a projected column of the query",
-                    raw.trim()
-                ))
-            })?;
+            .ok_or_else(|| record_invalid(format!("order_by: '{}' is not a projected column of the query", raw.trim())))?;
         let dir = match entry.dir.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("asc") => OrderBy::Asc,
             Some("desc") => OrderBy::Desc,
@@ -3394,11 +3327,9 @@ fn decorator_spec_in(d: &Decorator, all_projs: &[Projection]) -> DecoratorSpec {
                 }
             } else if k == "order_by" {
                 match v {
-                    Value::Object(map) => Value::Object(
-                        map.iter()
-                            .map(|(mk, mv)| (unresolve_proj_ref(mk, all_projs), mv.clone()))
-                            .collect(),
-                    ),
+                    Value::Object(map) => {
+                        Value::Object(map.iter().map(|(mk, mv)| (unresolve_proj_ref(mk, all_projs), mv.clone())).collect())
+                    }
                     Value::Array(items) => Value::Array(
                         items
                             .iter()
@@ -3435,11 +3366,7 @@ fn filter_leaf_spec(f: &Filter, projections: &[Projection]) -> Value {
         })
     };
     let top_n_measure = if let Some(pref) = &f.top_n_measure_proj {
-        projections
-            .iter()
-            .find(|p| p.reference == *pref)
-            .and_then(|p| p.alias.clone().or_else(|| p.field_uid.clone()))
-            .map(Value::String)
+        projections.iter().find(|p| p.reference == *pref).and_then(|p| p.alias.clone().or_else(|| p.field_uid.clone())).map(Value::String)
     } else if let Some(uid) = &f.top_n_measure {
         let collides = projections.iter().any(|p| {
             p.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(uid))

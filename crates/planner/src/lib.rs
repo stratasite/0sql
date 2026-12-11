@@ -469,11 +469,8 @@ fn run_plan<'a>(
     lod_specs: &[decompose::LodSpec],
     inferred_lods: &[InferredLod],
 ) -> Result<Plan> {
-    let opts = resolver::Options {
-        required_dims,
-        has_auto_includes: !auto_includes.is_empty() || !lod_specs.is_empty(),
-        ..Default::default()
-    };
+    let opts =
+        resolver::Options { required_dims, has_auto_includes: !auto_includes.is_empty() || !lod_specs.is_empty(), ..Default::default() };
     let mut phases: Vec<Phase> = Vec::new();
     macro_rules! phase {
         ($name:literal, $e:expr) => {{

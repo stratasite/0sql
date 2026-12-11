@@ -114,11 +114,8 @@ fn side_by_side_filtered_measures_preserve_nulls_and_null_keys() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let rows: Vec<(Option<String>, Option<f64>, Option<f64>, Option<i64>, Option<f64>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(Option<String>, Option<f64>, Option<f64>, Option<i64>, Option<f64>)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().map(|r| r.unwrap()).collect();
 
     // Books: Total=400, US=100, US Orders=1, US Share=0.25
     // Music: Total=50, US=NULL, US Orders=NULL (NOT 0!), US Share=NULL
@@ -171,20 +168,10 @@ fn override_filters_replaces_country_and_keeps_date_filter() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let rows: Vec<(String, Option<f64>, Option<f64>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(String, Option<f64>, Option<f64>)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     // 2023 EU row (999) MUST be excluded; Music returns NULL for US and 75 for EU.
-    assert_eq!(
-        rows,
-        vec![
-            ("Books".into(), Some(100.0), Some(250.0)),
-            ("Music".into(), None, Some(75.0)),
-        ],
-        "SQL:\n{sql}"
-    );
+    assert_eq!(rows, vec![("Books".into(), Some(100.0), Some(250.0)), ("Music".into(), None, Some(75.0)),], "SQL:\n{sql}");
 }
 
 #[test]
@@ -220,11 +207,8 @@ fn query_level_having_does_not_reintroduce_dropped_groups_from_filtered_fork() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let rows: Vec<(String, f64, f64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(|r| r.unwrap())
-        .collect();
+    let rows: Vec<(String, f64, f64)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|r| r.unwrap()).collect();
     // Music (Total=40 <= 100) MUST NOT sneak back in through the US Revenue FULL JOIN!
     assert_eq!(rows, vec![("Books".into(), 200.0, 200.0)], "SQL:\n{sql}");
 }
@@ -266,9 +250,8 @@ fn filtered_aliases_aggregates_and_rule4a_slice_fork_return_exact_numbers() {
     .unwrap();
 
     let mut stmt = conn.prepare(&sql).unwrap();
-    let row: (String, f64, f64, f64, f64, f64, i64) = stmt
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
-        .unwrap();
+    let row: (String, f64, f64, f64, f64, f64, i64) =
+        stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).unwrap();
     // Acme:
     // US Revenue = 10+30+50 = 90, EU Revenue = 15
     // Avg US = (10+30+50)/3 = 30, Avg EU = 15 -> Avg Ratio = 2.0

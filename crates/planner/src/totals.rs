@@ -193,12 +193,8 @@ pub fn level_query(semantic: &SemanticModel, aggregates: &[String], detail: &Que
             Some(zsql_spec::LodDim { field_uid: uid, decorators: p.decorators.clone() })
         })
         .collect();
-    let filtered_dim_uids: Vec<&str> = query
-        .filters
-        .iter()
-        .filter(|f| f.field_kind == Some(FieldKind::Dimension))
-        .map(|f| f.field_uid.as_str())
-        .collect();
+    let filtered_dim_uids: Vec<&str> =
+        query.filters.iter().filter(|f| f.field_kind == Some(FieldKind::Dimension)).map(|f| f.field_uid.as_str()).collect();
     for p in query.projections.iter_mut() {
         if let Some(lod) = &mut p.lod {
             if let zsql_spec::LodKind::Exclude(dims) = &mut lod.kind {
@@ -329,10 +325,11 @@ fn all_dropped_dims_aggregated(semantic: &SemanticModel, p: &Projection, dropped
         .collect();
     for tok in &tokens {
         if let zsql_spec::expr::TokenKind::BracketRef { name, tag } = &tok.kind {
-            if *tag != zsql_spec::expr::RefTag::Measure && dropped_names.contains(&name.trim().to_lowercase()) {
-                if !spans.iter().any(|s| tok.start >= s.start && tok.end <= s.end) {
-                    return false;
-                }
+            if *tag != zsql_spec::expr::RefTag::Measure
+                && dropped_names.contains(&name.trim().to_lowercase())
+                && !spans.iter().any(|s| tok.start >= s.start && tok.end <= s.end)
+            {
+                return false;
             }
         }
     }

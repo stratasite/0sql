@@ -90,8 +90,8 @@ fn create_top_n_segmentation<'a>(
     graph.nodes[id].delete_filter(top.fid);
     if let Some(tree) = graph.nodes[id].filter_tree.take() {
         let kept: Vec<usize> = graph.nodes[id].filters.iter().map(|f| f.fid()).collect();
-        graph.nodes[id].filter_tree = crate::visitors::segment_fork::prune_filled_tree(&tree, &kept)
-            .or_else(|| Some(FilledTree::Group("and".into(), vec![])));
+        graph.nodes[id].filter_tree =
+            crate::visitors::segment_fork::prune_filled_tree(&tree, &kept).or_else(|| Some(FilledTree::Group("and".into(), vec![])));
     }
     Ok(())
 }
@@ -110,11 +110,8 @@ fn create_extended_top_n<'a>(
     top: &Rc<ResolvedFilter<'a>>,
 ) -> Result<()> {
     let dimension = top.field;
-    let limit = top
-        .def
-        .filter_value
-        .clone()
-        .ok_or_else(|| Error::Resolution(format!("top_n on {} requires a numeric limit", dimension.name)))?;
+    let limit =
+        top.def.filter_value.clone().ok_or_else(|| Error::Resolution(format!("top_n on {} requires a numeric limit", dimension.name)))?;
     let direction = top.def.top_n_direction.unwrap_or(OrderBy::Desc);
     let with_ties = top.def.top_n_with_ties;
 
@@ -122,9 +119,9 @@ fn create_extended_top_n<'a>(
     let mut part_pids: Vec<usize> = Vec::new();
     let mut ord = 0i64;
     for uid in &top.def.partition_by {
-        let df = semantic.field_by_uid(uid, Some(FieldKind::Dimension)).ok_or_else(|| {
-            Error::Resolution(format!("top_n partition_by dimension '{uid}' not found"))
-        })?;
+        let df = semantic
+            .field_by_uid(uid, Some(FieldKind::Dimension))
+            .ok_or_else(|| Error::Resolution(format!("top_n partition_by dimension '{uid}' not found")))?;
         let mut dp = ResolvedProjection::for_field(df);
         dp.def.ordinal = Some(ord);
         ord += 1;
@@ -181,9 +178,7 @@ fn create_extended_top_n<'a>(
                         expand_peer_refs(&mut peer_sql, peer, q, ms, ds, visited)?;
                         *sql = crate::sql::expr::entity_gsub(sql, &peer.alias(), &format!("({peer_sql})"));
                     } else if let Some(f) = peer.field {
-                        if f.uid.starts_with(crate::decompose::SYNTHETIC_MEASURE)
-                            && f.uid.contains("auto_")
-                        {
+                        if f.uid.starts_with(crate::decompose::SYNTHETIC_MEASURE) && f.uid.contains("auto_") {
                             return Err(Error::Resolution(format!(
                                 "top_n_measure '{}' cannot rank by an auto-included multi-grain calculation in v1",
                                 peer.alias()
@@ -206,22 +201,12 @@ fn create_extended_top_n<'a>(
                 Ok(())
             }
             expand_peer_refs(&mut sql, src, q, &mut ms, &mut ds, &mut Vec::new())?;
-            let mut rp = ResolvedProjection::for_calc_typed(
-                sql,
-                src.alias(),
-                Some(ord),
-                ms,
-                ds,
-                src.def.calc_kind,
-                false,
-            );
+            let mut rp = ResolvedProjection::for_calc_typed(sql, src.alias(), Some(ord), ms, ds, src.def.calc_kind, false);
             rp.def.projection_refs = vec![];
             Rc::new(rp)
         } else {
             let f = src.field.ok_or_else(|| Error::Resolution(format!("top_n_measure '{}' has no field", src.alias())))?;
-            if f.uid.starts_with(crate::decompose::SYNTHETIC_MEASURE)
-                && (f.uid.contains("auto_") || f.uid.contains("lod_"))
-            {
+            if f.uid.starts_with(crate::decompose::SYNTHETIC_MEASURE) && (f.uid.contains("auto_") || f.uid.contains("lod_")) {
                 return Err(Error::Resolution(format!(
                     "top_n_measure '{}' cannot rank by an auto-included or LOD multi-grain calculation in v1",
                     src.alias()
@@ -292,14 +277,7 @@ fn create_extended_top_n<'a>(
     let key_projs: Vec<Rc<ResolvedProjection<'a>>> = sub_projs.into_iter().filter(|p| p.pid != metric_pid).collect();
     let mut rank_node = Node::merge(key_projs, vec![], "inner".to_string());
     rank_node.purpose = Some("strategy");
-    rank_node.rank_filter = Some(RankFilter {
-        partition_pids: part_pids,
-        ranked_dim_pid,
-        metric_pid,
-        direction,
-        with_ties,
-        limit,
-    });
+    rank_node.rank_filter = Some(RankFilter { partition_pids: part_pids, ranked_dim_pid, metric_pid, direction, with_ties, limit });
     let rank_id = graph.add_node(rank_node);
     graph.add_edge(inner_root, rank_id);
 
@@ -307,8 +285,8 @@ fn create_extended_top_n<'a>(
     graph.nodes[id].delete_filter(top.fid);
     if let Some(tree) = graph.nodes[id].filter_tree.take() {
         let kept: Vec<usize> = graph.nodes[id].filters.iter().map(|f| f.fid()).collect();
-        graph.nodes[id].filter_tree = crate::visitors::segment_fork::prune_filled_tree(&tree, &kept)
-            .or_else(|| Some(FilledTree::Group("and".into(), vec![])));
+        graph.nodes[id].filter_tree =
+            crate::visitors::segment_fork::prune_filled_tree(&tree, &kept).or_else(|| Some(FilledTree::Group("and".into(), vec![])));
     }
     Ok(())
 }

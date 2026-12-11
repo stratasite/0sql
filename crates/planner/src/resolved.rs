@@ -337,9 +337,9 @@ impl<'a> ResolvedFilter<'a> {
         }
         let mut partition_fields = Vec::new();
         for uid in &def.partition_by {
-            let f = semantic.field_by_uid(uid, Some(FieldKind::Dimension)).ok_or_else(|| {
-                Error::Resolution(format!("top_n partition_by dimension '{uid}' not found"))
-            })?;
+            let f = semantic
+                .field_by_uid(uid, Some(FieldKind::Dimension))
+                .ok_or_else(|| Error::Resolution(format!("top_n partition_by dimension '{uid}' not found")))?;
             if f.id != field.id && !partition_fields.iter().any(|x: &&Field| x.id == f.id) {
                 partition_fields.push(f);
             }
@@ -354,9 +354,7 @@ impl<'a> ResolvedFilter<'a> {
     }
     /// Every field the filter reads: its own, then compared fields and `top_n` `partition_by` dims.
     pub fn fields(&self) -> impl Iterator<Item = &'a Field> + '_ {
-        std::iter::once(self.field)
-            .chain(self.others.iter().copied())
-            .chain(self.partition_fields.iter().copied())
+        std::iter::once(self.field).chain(self.others.iter().copied()).chain(self.partition_fields.iter().copied())
     }
     pub fn is_measure(&self) -> bool {
         self.field.is_measure()
@@ -686,13 +684,12 @@ impl<'a> ResolvedQuery<'a> {
         } else if def.filter_tree.is_none() {
             FilledTree::Group("and".into(), (0..filters.len()).map(FilledTree::Leaf).collect())
         } else {
-            let kept_tree = if sem_conjuncts.len() == 1
-                && !matches!(&def.filter_tree, Some(Tree::Group(op, _)) if op.eq_ignore_ascii_case("and"))
-            {
-                sem_conjuncts[0].clone()
-            } else {
-                Tree::Group("and".into(), sem_conjuncts)
-            };
+            let kept_tree =
+                if sem_conjuncts.len() == 1 && !matches!(&def.filter_tree, Some(Tree::Group(op, _)) if op.eq_ignore_ascii_case("and")) {
+                    sem_conjuncts[0].clone()
+                } else {
+                    Tree::Group("and".into(), sem_conjuncts)
+                };
             FilledTree::from_tree(&kept_tree, &by_ref).unwrap_or(FilledTree::Group("and".into(), vec![]))
         };
         let hints = resolve_hints(semantic, &def.hints, &|| "the query's".to_string())?;
@@ -1051,9 +1048,9 @@ fn resolve_stage_tree<'a>(
                     StageLeaf::Proj(p.clone())
                 }
                 None => {
-                    let fld = semantic.field_by_uid(&f.field_uid, f.field_kind).ok_or_else(|| {
-                        Error::Resolution(format!("Filter field '{}' is no longer available", f.field_uid))
-                    })?;
+                    let fld = semantic
+                        .field_by_uid(&f.field_uid, f.field_kind)
+                        .ok_or_else(|| Error::Resolution(format!("Filter field '{}' is no longer available", f.field_uid)))?;
                     StageLeaf::Field(fld)
                 }
             };
@@ -1066,9 +1063,9 @@ fn resolve_stage_tree<'a>(
                         .ok_or_else(|| Error::Resolution(format!("Comparison alias target '{pref}' not found")))?;
                     others.push(StageLeaf::Proj(p.clone()));
                 } else {
-                    let fld = semantic.field_by_uid(&op.field_uid, Some(op.field_kind)).ok_or_else(|| {
-                        Error::Resolution(format!("Comparison field '{}' is no longer available", op.field_uid))
-                    })?;
+                    let fld = semantic
+                        .field_by_uid(&op.field_uid, Some(op.field_kind))
+                        .ok_or_else(|| Error::Resolution(format!("Comparison field '{}' is no longer available", op.field_uid)))?;
                     others.push(StageLeaf::Field(fld));
                 }
             }

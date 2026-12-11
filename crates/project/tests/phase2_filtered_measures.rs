@@ -29,9 +29,7 @@ fn plan_tpcds(spec: serde_json::Value) -> Result<Plan, String> {
     let spec = zsql_spec::Spec::from_value(spec).map_err(|e| e.to_string())?;
     let base = dialects.base().map_err(|e| e.to_string())?;
     let q = zsql_spec::lower(&spec, semantic(), &base).map_err(|e| e.to_string())?;
-    zsql_planner::Planner::new(semantic(), &dialects, None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(semantic(), &dialects, None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 fn build_mini_model(name: &str) -> SemanticModel {
@@ -114,9 +112,7 @@ fn plan_mini(model: &SemanticModel, spec: serde_json::Value) -> Result<Plan, Str
     let spec = zsql_spec::Spec::from_value(spec).map_err(|e| e.to_string())?;
     let base = dialects.base().map_err(|e| e.to_string())?;
     let q = zsql_spec::lower(&spec, model, &base).map_err(|e| e.to_string())?;
-    zsql_planner::Planner::new(model, &dialects, None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(model, &dialects, None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 #[test]
@@ -181,7 +177,11 @@ fn override_filters_replaces_matching_query_filter_and_refuses_or_conflict() {
         }),
     )
     .unwrap();
-    assert!(p.sql.to_lowercase().contains("'us'") && p.sql.to_lowercase().contains("'eu'") && p.sql.contains("2024-01-01"), "SQL:\n{}", p.sql);
+    assert!(
+        p.sql.to_lowercase().contains("'us'") && p.sql.to_lowercase().contains("'eu'") && p.sql.contains("2024-01-01"),
+        "SQL:\n{}",
+        p.sql
+    );
 
     // Refusal when overridden field sits inside a query-level OR branch.
     let err = plan_mini(

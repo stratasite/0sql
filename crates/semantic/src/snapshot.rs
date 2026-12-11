@@ -463,14 +463,7 @@ impl Expression {
 
     /// A synthetic expression on a table carrying both local column refs (from
     /// unwrapped measures) and dimension refs (from inline predicates/args).
-    pub fn synthetic(
-        id: Id,
-        table_id: Id,
-        field_id: Id,
-        sql: String,
-        column_refs: Vec<String>,
-        dimension_ref_ids: Vec<Id>,
-    ) -> Expression {
+    pub fn synthetic(id: Id, table_id: Id, field_id: Id, sql: String, column_refs: Vec<String>, dimension_ref_ids: Vec<Id>) -> Expression {
         Expression {
             id,
             table_id,

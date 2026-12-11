@@ -201,14 +201,29 @@ impl<'a> MultiExpr<'a> {
 /// node's column, from another projection of its own, or composed.
 #[derive(Debug, Clone)]
 pub enum Reference<'a> {
-    Table { entity: Entity<'a>, expression: &'a Expression, table: &'a Table, greedy: Vec<&'a Expression> },
-    Node { entity: Entity<'a>, node: NodeId },
+    Table {
+        entity: Entity<'a>,
+        expression: &'a Expression,
+        table: &'a Table,
+        greedy: Vec<&'a Expression>,
+    },
+    Node {
+        entity: Entity<'a>,
+        node: NodeId,
+    },
     /// Reference to another projection of the same node. When `by_field` is
     /// true, the formula named the underlying field (`[Date]@d`) while the
     /// node projects it decorated (`Month(Date)`), so substitution matches
     /// the field's name rather than the projection's alias.
-    Proj { proj: Rc<ResolvedProjection<'a>>, by_field: bool },
-    Multi { entity: Entity<'a>, expression: Option<MultiExpr<'a>>, sources: Vec<Reference<'a>> },
+    Proj {
+        proj: Rc<ResolvedProjection<'a>>,
+        by_field: bool,
+    },
+    Multi {
+        entity: Entity<'a>,
+        expression: Option<MultiExpr<'a>>,
+        sources: Vec<Reference<'a>>,
+    },
 }
 
 impl<'a> Reference<'a> {
@@ -598,11 +613,9 @@ impl<'a> Node<'a> {
             if ft.custom() {
                 fn fmt_ft(ft: &crate::resolved::FilledTree, filters: &[Filtered]) -> String {
                     match ft {
-                        crate::resolved::FilledTree::Leaf(fid) => filters
-                            .iter()
-                            .find(|f| f.fid() == *fid)
-                            .map(|f| f.identity())
-                            .unwrap_or_else(|| "leaf".into()),
+                        crate::resolved::FilledTree::Leaf(fid) => {
+                            filters.iter().find(|f| f.fid() == *fid).map(|f| f.identity()).unwrap_or_else(|| "leaf".into())
+                        }
                         crate::resolved::FilledTree::Group(op, kids) => {
                             let parts: Vec<String> = kids.iter().map(|k| fmt_ft(k, filters)).collect();
                             format!("{op}({})", parts.join(","))
@@ -625,11 +638,7 @@ impl<'a> Node<'a> {
         }
         if let Some(rf) = &self.rank_filter {
             let pid_id = |pid: usize| -> String {
-                self.plain_inputs()
-                    .first()
-                    .and_then(|&inp| graph.nodes[inp].projected(pid))
-                    .map(|p| p.identity())
-                    .unwrap_or_default()
+                self.plain_inputs().first().and_then(|&inp| graph.nodes[inp].projected(pid)).map(|p| p.identity()).unwrap_or_default()
             };
             let parts: Vec<String> = rf.partition_pids.iter().map(|&pid| pid_id(pid)).collect();
             s.push_str(&format!(

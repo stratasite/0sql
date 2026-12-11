@@ -663,7 +663,10 @@ mod tests {
         assert_eq!(column_gsub("date(substr(\"Date\", 1, 4) || '-01')", "Date", &d, "T0"), "date(substr(T0.\"Date\", 1, 4) || '-01')");
         assert_eq!(column_gsub("T0.date + 1", "date", &d, "T0"), "T0.date + 1");
         assert_eq!(column_gsub("'date' || date", "date", &d, "T0"), "'date' || T0.\"date\"");
-        assert_eq!(column_gsub("sum(case when [Order Date]@d = '2024-01-01' then date end)", "date", &d, "T0"), "sum(case when [Order Date]@d = '2024-01-01' then T0.\"date\" end)");
+        assert_eq!(
+            column_gsub("sum(case when [Order Date]@d = '2024-01-01' then date end)", "date", &d, "T0"),
+            "sum(case when [Order Date]@d = '2024-01-01' then T0.\"date\" end)"
+        );
         let twice = qualify("\"date\" || \"date\"", &["date".to_string(), "date".to_string()], &d, "T0");
         assert_eq!(twice, "T0.\"date\" || T0.\"date\"");
         assert_eq!(qualify(&twice, &["date".to_string()], &d, "T0"), twice);

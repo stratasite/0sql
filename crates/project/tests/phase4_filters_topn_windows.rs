@@ -83,9 +83,7 @@ fn plan_mini(model: &SemanticModel, spec: serde_json::Value) -> Result<Plan, Str
     let spec = zsql_spec::Spec::from_value(spec).map_err(|e| e.to_string())?;
     let base = dialects().base().map_err(|e| e.to_string())?;
     let q = zsql_spec::lower(&spec, model, &base).map_err(|e| e.to_string())?;
-    zsql_planner::Planner::new(model, dialects(), None)
-        .plan_query_explained(q, None, true)
-        .map_err(|e| e.to_string())
+    zsql_planner::Planner::new(model, dialects(), None).plan_query_explained(q, None, true).map_err(|e| e.to_string())
 }
 
 #[test]
@@ -106,10 +104,7 @@ fn alias_filter_ambiguity_and_disambiguation() {
         }),
     )
     .unwrap_err();
-    assert!(
-        err_name.contains("matches both") && err_name.contains("alias"),
-        "expected ambiguity error mentioning alias, got: {err_name}"
-    );
+    assert!(err_name.contains("matches both") && err_name.contains("alias"), "expected ambiguity error mentioning alias, got: {err_name}");
 
     // 2. Exact collision with a model field synonym (`Sales Total`) MUST also refuse.
     let err_syn = plan_mini(
@@ -125,10 +120,7 @@ fn alias_filter_ambiguity_and_disambiguation() {
         }),
     )
     .unwrap_err();
-    assert!(
-        err_syn.contains("matches both") && err_syn.contains("alias"),
-        "expected synonym ambiguity error, got: {err_syn}"
-    );
+    assert!(err_syn.contains("matches both") && err_syn.contains("alias"), "expected synonym ambiguity error, got: {err_syn}");
 
     // 3. Disambiguating with `field_type: "alias"` succeeds and filters the computed alias!
     let p_alias = plan_mini(
@@ -450,11 +442,7 @@ fn windows_last_value_frame_order_by_totals_and_round_trip() {
         "last_value full-partition frame expected:\n{}",
         p.sql
     );
-    assert!(
-        p.sql.contains("ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"),
-        "explicit centered frame expected:\n{}",
-        p.sql
-    );
+    assert!(p.sql.contains("ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"), "explicit centered frame expected:\n{}", p.sql);
     assert!(p.sql.contains("desc NULLS LAST"), "top-level order_by nulls last:\n{}", p.sql);
 
     // 2. `totals` with Stage-2/3 alias filter drops them into `dropped_filters`, keeps partitioned `top_n`,
@@ -479,9 +467,7 @@ fn windows_last_value_frame_order_by_totals_and_round_trip() {
     .unwrap();
     let base = dialects().base().unwrap();
     let q_tot = zsql_spec::lower(&spec_tot, &model, &base).unwrap();
-    let plan_tot = zsql_planner::Planner::new(&model, dialects(), None)
-        .plan_query_explained(q_tot, None, true)
-        .unwrap();
+    let plan_tot = zsql_planner::Planner::new(&model, dialects(), None).plan_query_explained(q_tot, None, true).unwrap();
     assert_eq!(plan_tot.totals.len(), 2);
     for t in &plan_tot.totals {
         assert!(
@@ -489,11 +475,7 @@ fn windows_last_value_frame_order_by_totals_and_round_trip() {
             "Double filter dropped at total level: {:?}",
             t.dropped_filters
         );
-        assert!(
-            t.sql.contains("ROW_NUMBER() OVER"),
-            "partitioned top_n survives at total level:\n{}",
-            t.sql
-        );
+        assert!(t.sql.contains("ROW_NUMBER() OVER"), "partitioned top_n survives at total level:\n{}", t.sql);
     }
 
     // 3. `to_spec()` round-trip preserves alias filter `field_type: "alias"`, extended `top_n`, and top-level `order_by`.

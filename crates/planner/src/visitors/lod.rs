@@ -96,7 +96,7 @@ fn select_lod_filters<'a>(
     let base_tree = prune_filled_tree(&q.tree, &base_fids)
         .unwrap_or_else(|| FilledTree::Group("and".into(), base_fids.iter().map(|&fid| FilledTree::Leaf(fid)).collect()));
 
-    match owner.and_then(|p| crate::visitors::segmentation::component_filters(p)) {
+    match owner.and_then(crate::visitors::segmentation::component_filters) {
         Some(sf) => {
             let base_w: Vec<Filtered<'a>> = base_filters.into_iter().map(Filtered::new).collect();
             let (eff_w, eff_tree, eff_ew) = build_effective_slice_filters(&base_w, &base_tree, &sf);
@@ -109,9 +109,9 @@ fn select_lod_filters<'a>(
 }
 
 fn resolve_lod_dim<'a>(semantic: &'a SemanticModel, ld: &LodDim, alias: &str) -> Result<(&'a Field, Rc<ResolvedProjection<'a>>)> {
-    let f = semantic.field_by_uid(&ld.field_uid, Some(FieldKind::Dimension)).ok_or_else(|| {
-        Error::Resolution(format!("LOD \"{alias}\" references unknown dimension '{}'.", ld.field_uid))
-    })?;
+    let f = semantic
+        .field_by_uid(&ld.field_uid, Some(FieldKind::Dimension))
+        .ok_or_else(|| Error::Resolution(format!("LOD \"{alias}\" references unknown dimension '{}'.", ld.field_uid)))?;
     let mut rp = ResolvedProjection::for_field(f);
     rp.def.decorators = ld.decorators.clone();
     Ok((f, Rc::new(rp)))
@@ -120,11 +120,7 @@ fn resolve_lod_dim<'a>(semantic: &'a SemanticModel, ld: &LodDim, alias: &str) ->
 fn same_lod_dim(p: &ResolvedProjection, ld: &LodDim) -> bool {
     !p.is_calculation()
         && p.def.field_uid.as_deref() == Some(ld.field_uid.as_str())
-        && p.def
-            .decorators
-            .iter()
-            .map(zsql_spec::Decorator::column_key)
-            .eq(ld.decorators.iter().map(zsql_spec::Decorator::column_key))
+        && p.def.decorators.iter().map(zsql_spec::Decorator::column_key).eq(ld.decorators.iter().map(zsql_spec::Decorator::column_key))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,16 +243,8 @@ fn apply_include<'a>(
     q: &ResolvedQuery<'a>,
     spec: &LodSpec,
 ) -> Result<()> {
-    let LodSpec::Include {
-        field_id,
-        calc_alias,
-        include_dims,
-        measure_uids,
-        outer_sql,
-        outer_dim_uids,
-        outer_measure_uids,
-        query_filters,
-    } = spec
+    let LodSpec::Include { field_id, calc_alias, include_dims, measure_uids, outer_sql, outer_dim_uids, outer_measure_uids, query_filters } =
+        spec
     else {
         return Ok(());
     };
@@ -287,9 +275,9 @@ fn apply_include<'a>(
         }
     }
     for uid in measure_uids {
-        let m = semantic.field_by_uid(uid, Some(FieldKind::Measure)).ok_or_else(|| {
-            Error::Resolution(format!("LOD \"{calc_alias}\" references unknown measure '{uid}'."))
-        })?;
+        let m = semantic
+            .field_by_uid(uid, Some(FieldKind::Measure))
+            .ok_or_else(|| Error::Resolution(format!("LOD \"{calc_alias}\" references unknown measure '{uid}'.")))?;
         if !sub_projs.iter().any(|p| !p.is_calculation() && p.field_id() == Some(m.id)) {
             let mut rp = ResolvedProjection::for_field(m);
             rp.def.ordinal = Some(next_ord);
@@ -313,14 +301,10 @@ fn apply_include<'a>(
         &[],
     )?;
 
-    let outer_m_fields: Vec<&'a Field> = outer_measure_uids
-        .iter()
-        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure)))
-        .collect();
-    let outer_d_fields: Vec<&'a Field> = outer_dim_uids
-        .iter()
-        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension)))
-        .collect();
+    let outer_m_fields: Vec<&'a Field> =
+        outer_measure_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure))).collect();
+    let outer_d_fields: Vec<&'a Field> =
+        outer_dim_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension))).collect();
 
     let mut re_agg_calc = ResolvedProjection::for_calc_typed(
         outer_sql.clone(),
@@ -399,19 +383,14 @@ fn apply_coarse<'a>(
         return Ok(());
     };
 
-    let holder_nodes: Vec<NodeId> = graph
-        .live()
-        .filter(|n| n.kind == NodeKind::Aggregation && n.has_proj(target_proj.pid))
-        .map(|n| n.id)
-        .collect();
+    let holder_nodes: Vec<NodeId> =
+        graph.live().filter(|n| n.kind == NodeKind::Aggregation && n.has_proj(target_proj.pid)).map(|n| n.id).collect();
 
     let outer_dims: Vec<Rc<ResolvedProjection<'a>>> =
         q.projections.iter().filter(|p| p.is_dimension() && !p.is_carried()).cloned().collect();
 
-    let lod_dim_ids: Vec<Id> = lod_dims
-        .iter()
-        .filter_map(|ld| semantic.field_by_uid(&ld.field_uid, Some(FieldKind::Dimension)).map(|f| f.id))
-        .collect();
+    let lod_dim_ids: Vec<Id> =
+        lod_dims.iter().filter_map(|ld| semantic.field_by_uid(&ld.field_uid, Some(FieldKind::Dimension)).map(|f| f.id)).collect();
 
     let target_dims: Vec<Rc<ResolvedProjection<'a>>> = if is_exclude {
         outer_dims.iter().filter(|p| !lod_dims.iter().any(|ld| same_lod_dim(p, ld))).cloned().collect()
@@ -434,9 +413,9 @@ fn apply_coarse<'a>(
     let sub_val_proj: Rc<ResolvedProjection<'a>> = match calc_sql {
         None => {
             let uid = measure_uids.first().ok_or_else(|| Error::Resolution(format!("LOD \"{calc_alias}\" has no measure.")))?;
-            let m = semantic.field_by_uid(uid, Some(FieldKind::Measure)).ok_or_else(|| {
-                Error::Resolution(format!("LOD \"{calc_alias}\" references unknown measure '{uid}'."))
-            })?;
+            let m = semantic
+                .field_by_uid(uid, Some(FieldKind::Measure))
+                .ok_or_else(|| Error::Resolution(format!("LOD \"{calc_alias}\" references unknown measure '{uid}'.")))?;
             let mut rp = ResolvedProjection::for_field(m);
             rp.def.alias = Some(target_proj.alias());
             rp.def.ordinal = Some(next_ord);
@@ -551,9 +530,9 @@ fn apply_fixed_rollup<'a>(
     // ---- CTE 1: entity totals at `fixed_dims` alone (`WHERE <fixed_dims> IS NOT NULL`) ----
     let mut cte1_projs = entity_dim_projs.clone();
     for uid in measure_uids {
-        let m = semantic.field_by_uid(uid, Some(FieldKind::Measure)).ok_or_else(|| {
-            Error::Resolution(format!("LOD \"{calc_alias}\" references unknown measure '{uid}'."))
-        })?;
+        let m = semantic
+            .field_by_uid(uid, Some(FieldKind::Measure))
+            .ok_or_else(|| Error::Resolution(format!("LOD \"{calc_alias}\" references unknown measure '{uid}'.")))?;
         let mut rp = ResolvedProjection::for_field(m);
         rp.def.ordinal = Some(next_ord);
         next_ord += 1;
@@ -590,16 +569,10 @@ fn apply_fixed_rollup<'a>(
     // Collect participating `(query_dims, fixed_dims)` pairs from every fact universe
     // that holds any measure referenced by this `lod: fixed` rollup, so cross-fact
     // formulas (e.g. Store + Catalog) include customers active in either fact.
-    let part_req_dims: Vec<&'a Field> = part_projs
-        .iter()
-        .filter_map(|p| p.field)
-        .chain(part_filters.iter().flat_map(|f| f.fields()))
-        .collect();
+    let part_req_dims: Vec<&'a Field> =
+        part_projs.iter().filter_map(|p| p.field).chain(part_filters.iter().flat_map(|f| f.fields())).collect();
     let mut part_bases: Vec<std::sync::Arc<crate::universe::Base<'a>>> = Vec::new();
-    let measure_fields: Vec<&'a Field> = measure_uids
-        .iter()
-        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure)))
-        .collect();
+    let measure_fields: Vec<&'a Field> = measure_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure))).collect();
     for m in &measure_fields {
         if part_bases.iter().any(|b| b.has_measure(m.id)) {
             continue;
@@ -607,11 +580,7 @@ fn apply_fixed_rollup<'a>(
         let cands: Vec<_> = universes
             .bases
             .iter()
-            .filter(|u| {
-                u.datasource.id == graph.datasource.id
-                    && u.has_measure(m.id)
-                    && part_req_dims.iter().all(|d| u.has_field(d.id))
-            })
+            .filter(|u| u.datasource.id == graph.datasource.id && u.has_measure(m.id) && part_req_dims.iter().all(|d| u.has_field(d.id)))
             .cloned()
             .collect();
         if !cands.is_empty() {
@@ -662,14 +631,10 @@ fn apply_fixed_rollup<'a>(
     };
 
     // ---- Outer rollup (`re_agg` Merge): `participants LEFT JOIN entity_totals ON <plain =>` ----
-    let outer_m_fields: Vec<&'a Field> = outer_measure_uids
-        .iter()
-        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure)))
-        .collect();
-    let outer_d_fields: Vec<&'a Field> = outer_dim_uids
-        .iter()
-        .filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension)))
-        .collect();
+    let outer_m_fields: Vec<&'a Field> =
+        outer_measure_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure))).collect();
+    let outer_d_fields: Vec<&'a Field> =
+        outer_dim_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension))).collect();
 
     let mut re_agg_calc = ResolvedProjection::for_calc_typed(
         outer_sql.clone(),
@@ -770,15 +735,8 @@ fn apply_fixed_entity<'a>(
 
     let ms: Vec<&'a Field> = measure_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure))).collect();
     let ds: Vec<&'a Field> = dim_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Dimension))).collect();
-    let mut val_calc = ResolvedProjection::for_calc_typed(
-        entity_sql.clone(),
-        calc_alias.clone(),
-        Some(next_ord),
-        ms,
-        ds,
-        Some(CalcKind::PostAgg),
-        false,
-    );
+    let mut val_calc =
+        ResolvedProjection::for_calc_typed(entity_sql.clone(), calc_alias.clone(), Some(next_ord), ms, ds, Some(CalcKind::PostAgg), false);
     val_calc.def.calculation_data_type = owner.as_ref().and_then(|o| o.field).and_then(|f| f.data_type).map(|dt| dt.name().to_string());
     let val_calc = Rc::new(val_calc);
     sub_projs.push(val_calc.clone());
