@@ -201,10 +201,29 @@ impl<'a> MultiExpr<'a> {
 /// node's column, from another projection of its own, or composed.
 #[derive(Debug, Clone)]
 pub enum Reference<'a> {
-    Table { entity: Entity<'a>, expression: &'a Expression, table: &'a Table, greedy: Vec<&'a Expression> },
-    Node { entity: Entity<'a>, node: NodeId },
-    Proj { proj: Rc<ResolvedProjection<'a>> },
-    Multi { entity: Entity<'a>, expression: Option<MultiExpr<'a>>, sources: Vec<Reference<'a>> },
+    Table {
+        entity: Entity<'a>,
+        expression: &'a Expression,
+        table: &'a Table,
+        greedy: Vec<&'a Expression>,
+    },
+    Node {
+        entity: Entity<'a>,
+        node: NodeId,
+    },
+    /// Reference to another projection of the same node. When `by_field` is
+    /// true, the formula named the underlying field (`[Date]@d`) while the
+    /// node projects it decorated (`Month(Date)`), so substitution matches
+    /// the field's name rather than the projection's alias.
+    Proj {
+        proj: Rc<ResolvedProjection<'a>>,
+        by_field: bool,
+    },
+    Multi {
+        entity: Entity<'a>,
+        expression: Option<MultiExpr<'a>>,
+        sources: Vec<Reference<'a>>,
+    },
 }
 
 impl<'a> Reference<'a> {
@@ -255,6 +274,9 @@ pub enum StrategyKind<'a> {
     ExcludeByJoinKeys,
     /// Join on the keys only and carry the node's expanding columns in.
     ExpandByJoinKeys { sid: usize, left: bool },
+    /// 1:1 `LEFT JOIN` on plain `=` for a `lod: fixed` entity CTE (with
+    /// `WHERE <key_dims> IS NOT NULL` on the CTE side).
+    LodEntityJoin { key_pids: Vec<usize>, query_filters: zsql_spec::LodQueryFilters },
 }
 
 /// The segment an imported node belongs to: its WHERE prunes against the
@@ -273,6 +295,7 @@ impl StrategyKind<'_> {
             StrategyKind::SegmentByJoinKeys { .. } => "segment_by_join_keys",
             StrategyKind::ExcludeByJoinKeys => "exclude_by_join_keys",
             StrategyKind::ExpandByJoinKeys { .. } => "expand_by_join_keys",
+            StrategyKind::LodEntityJoin { .. } => "lod_entity_join",
         }
     }
 }
@@ -281,6 +304,26 @@ impl StrategyKind<'_> {
 pub struct Strategy<'a> {
     pub node: NodeId,
     pub kind: StrategyKind<'a>,
+}
+
+/// A raw SQL WHERE predicate pushed into a node (e.g. a top-level pure-dimension
+/// `AND` conjunct extracted from a Rule 4c `CASE WHEN` / `FILTER`).
+#[derive(Debug, Clone)]
+pub struct ExtraWhereClause<'a> {
+    pub sql: String,
+    pub fields: Vec<&'a Field>,
+}
+
+/// Partitioned / Bottom-N / tie-aware `top_n` ranking filter wrapping an inner
+/// aggregation at exact grain `partition_by ∪ {ranked_dim}` (§8.2).
+#[derive(Debug, Clone)]
+pub struct RankFilter {
+    pub partition_pids: Vec<usize>,
+    pub ranked_dim_pid: usize,
+    pub metric_pid: usize,
+    pub direction: zsql_spec::OrderBy,
+    pub with_ties: bool,
+    pub limit: String,
 }
 
 #[derive(Debug)]
@@ -304,6 +347,14 @@ pub struct Node<'a> {
     pub strategies: Vec<Strategy<'a>>,
     pub projections: Vec<Projected<'a>>,
     pub filters: Vec<Filtered<'a>>,
+    /// Node-local filter logic tree (used by filtered measure forks whose
+    /// filters combine query-level and projection-level filters).
+    pub filter_tree: Option<crate::resolved::FilledTree>,
+    /// Extra SQL WHERE clauses pushed into this node (e.g. from Rule 4c predicates).
+    pub extra_where: Vec<ExtraWhereClause<'a>>,
+    /// When set on a strategy `Merge` node, renders a windowed `ROW_NUMBER()`/`RANK()`
+    /// filter CTE for partitioned / Bottom-N / tie-aware `top_n` (§8.2).
+    pub rank_filter: Option<RankFilter>,
     pub inputs: Vec<NodeId>,
     pub outputs: Vec<NodeId>,
     pub should_group_by: Option<bool>,
@@ -352,6 +403,9 @@ impl<'a> Node<'a> {
             strategies: vec![],
             projections: projections.into_iter().map(Projected::new).collect(),
             filters: filters.into_iter().map(Filtered::new).collect(),
+            filter_tree: None,
+            extra_where: vec![],
+            rank_filter: None,
             inputs: vec![],
             outputs: vec![],
             should_group_by: None,
@@ -489,6 +543,13 @@ impl<'a> Node<'a> {
         for f in &self.filters {
             out.extend(f.fields().filter(|x| x.is_dimension()));
         }
+        for w in &self.extra_where {
+            for f in &w.fields {
+                if f.is_dimension() && !out.iter().any(|x| x.id == f.id) {
+                    out.push(f);
+                }
+            }
+        }
         out
     }
 
@@ -548,6 +609,48 @@ impl<'a> Node<'a> {
         filters.sort();
         let mut s =
             format!("{} \nprojections: \n\t{} \nfilters: \n\t{}", self.kind.class_name(), projections.join("\n\t"), filters.join("\n\t"));
+        if let Some(ft) = &self.filter_tree {
+            if ft.custom() {
+                fn fmt_ft(ft: &crate::resolved::FilledTree, filters: &[Filtered]) -> String {
+                    match ft {
+                        crate::resolved::FilledTree::Leaf(fid) => {
+                            filters.iter().find(|f| f.fid() == *fid).map(|f| f.identity()).unwrap_or_else(|| "leaf".into())
+                        }
+                        crate::resolved::FilledTree::Group(op, kids) => {
+                            let parts: Vec<String> = kids.iter().map(|k| fmt_ft(k, filters)).collect();
+                            format!("{op}({})", parts.join(","))
+                        }
+                    }
+                }
+                s.push_str(&format!("\nfilter_tree: {}", fmt_ft(ft, &self.filters)));
+            }
+        }
+        if !self.extra_where.is_empty() {
+            let mut ew: Vec<String> = self.extra_where.iter().map(|w| w.sql.clone()).collect();
+            ew.sort();
+            s.push_str("\nextra_where: \n\t");
+            s.push_str(&ew.join("\n\t"));
+        }
+        if let Some(t) = &self.transform {
+            if matches!(self.purpose, Some("lod_entity" | "lod_shifted" | "lod_include_inner")) {
+                s.push_str(&format!("\ntransform: {t}"));
+            }
+        }
+        if let Some(rf) = &self.rank_filter {
+            let pid_id = |pid: usize| -> String {
+                self.plain_inputs().first().and_then(|&inp| graph.nodes[inp].projected(pid)).map(|p| p.identity()).unwrap_or_default()
+            };
+            let parts: Vec<String> = rf.partition_pids.iter().map(|&pid| pid_id(pid)).collect();
+            s.push_str(&format!(
+                "\nrank_filter: [{}]:{}:{}:{}:{}:{}",
+                parts.join(","),
+                pid_id(rf.ranked_dim_pid),
+                pid_id(rf.metric_pid),
+                rf.direction.sql(),
+                rf.with_ties,
+                rf.limit
+            ));
+        }
         if let Some(o) = &self.owner {
             s.push_str(&o.identity);
         }

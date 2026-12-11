@@ -8,21 +8,32 @@ use crate::universe::Subtree;
 use crate::{Error, Result};
 use std::rc::Rc;
 use zsql_semantic::{Expression, Field, SemanticModel};
+use zsql_spec::CalcKind;
 
-pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, _q: &ResolvedQuery<'a>) -> Result<()> {
+pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Result<()> {
     for id in graph.post_order() {
         match graph.nodes[id].kind {
-            NodeKind::Query | NodeKind::Aggregation => visit_query_node(graph, id, semantic)?,
-            NodeKind::Merge => visit_merge_node(graph, id, semantic)?,
+            NodeKind::Query | NodeKind::Aggregation => visit_query_node(graph, id, semantic, q)?,
+            NodeKind::Merge => visit_merge_node(graph, id, semantic, q)?,
         }
     }
     Ok(())
 }
 
-fn visit_query_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel) -> Result<()> {
+fn visit_query_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Result<()> {
     let fields: Vec<&Field> = {
         let n = &graph.nodes[id];
-        n.dimensions().into_iter().chain(n.measures()).collect()
+        let mut fs: Vec<&Field> = n.dimensions().into_iter().chain(n.measures()).collect();
+        if (n.purpose.is_none() || n.purpose == Some("temporal")) && n.owner.is_none() {
+            if let Some(u) = &n.universe {
+                for d in crate::resolver::stage_tree_fields(&q.stage1_alias_filters, zsql_semantic::FieldKind::Dimension) {
+                    if u.has_field(d.id) && !fs.iter().any(|x| x.id == d.id) {
+                        fs.push(d);
+                    }
+                }
+            }
+        }
+        fs
     };
 
     for field in fields {
@@ -42,8 +53,22 @@ fn visit_query_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
         if graph.nodes[id].field_refs.contains_key(&RefKey::Proj(calc.pid)) {
             continue;
         }
+        let is_postagg = calc.def.calc_kind == Some(CalcKind::PostAgg);
         let mut sources = Vec::new();
         for rf in calc.field_refs.clone() {
+            // In an inlined `PostAgg` calculation, a dimension projected with a
+            // decorator (e.g. `month(Date)`) resolves to the decorated
+            // projection SQL rather than the raw column so SELECT matches GROUP BY.
+            if is_postagg && rf.is_dimension() {
+                if let Some(dp) = graph.nodes[id]
+                    .projections
+                    .iter()
+                    .find(|p| !p.is_calculation() && p.field().map(|f| f.id == rf.id).unwrap_or(false) && !p.decorators().is_empty())
+                {
+                    sources.push(Reference::Proj { proj: dp.proj.clone(), by_field: true });
+                    continue;
+                }
+            }
             sources.push(create_reference(graph, id, semantic, rf)?);
         }
         append_projection_references(graph, id, &calc, &mut sources)?;
@@ -65,7 +90,9 @@ fn only_carried(graph: &Graph, id: NodeId, field: &Field) -> bool {
     let n = &graph.nodes[id];
     let projs: Vec<_> =
         n.projections.iter().filter(|p| !p.is_calculation() && p.field().map(|f| f.id == field.id).unwrap_or(false)).collect();
-    !projs.is_empty() && projs.iter().all(|p| p.proj.is_carried()) && !n.filters.iter().any(|f| f.reads(field.id))
+    !projs.is_empty()
+        && projs.iter().all(|p| p.proj.is_carried() || n.field_refs.contains_key(&RefKey::Proj(p.proj.pid)))
+        && !n.filters.iter().any(|f| f.reads(field.id))
 }
 
 /// Rails `create_reference`: the field's expression on the cheapest path
@@ -146,15 +173,17 @@ fn append_projection_references<'a>(
     sources: &mut Vec<Reference<'a>>,
 ) -> Result<()> {
     for alias in calc.def.projection_refs.clone() {
-        let local = graph.nodes[id].projections.iter().find(|p| p.proj.match_alias(&alias)).map(|p| p.proj.clone());
-        let local = local.filter(|p| p.pid != calc.pid);
+        let local =
+            graph.nodes[id].projections.iter().find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias)).map(|p| p.proj.clone());
         if let Some(pj) = local {
-            sources.push(Reference::Proj { proj: pj });
+            sources.push(Reference::Proj { proj: pj, by_field: false });
             continue;
         }
         let mut found = None;
         for input in graph.nodes[id].inputs.clone() {
-            if let Some(pj) = graph.nodes[input].projections.iter().find(|p| p.proj.match_alias(&alias)).map(|p| p.proj.clone()) {
+            if let Some(pj) =
+                graph.nodes[input].projections.iter().find(|p| p.proj.pid != calc.pid && p.proj.match_alias(&alias)).map(|p| p.proj.clone())
+            {
                 found = Some((pj, input));
                 break;
             }
@@ -182,17 +211,30 @@ fn build_out_multi_source_reference<'a>(graph: &mut Graph<'a>, id: NodeId, seman
     let full = graph.nodes[id].join_type == "full";
     let mut sources = Vec::new();
     for field in fields {
-        let source_refs: Vec<Reference<'a>> = inputs
-            .iter()
-            .filter_map(|i| {
-                graph.nodes[*i]
-                    .projections
-                    .iter()
-                    .find(|p| p.field().map(|f| f.id == field.id).unwrap_or(false))
-                    .map(|p| Reference::Node { entity: Entity::Proj(p.proj.clone()), node: *i })
-            })
-            .collect();
-        let Some(first) = source_refs.first().cloned() else { continue };
+        let pick_proj = |i: &NodeId, unconstrained_only: bool| -> Option<Reference<'a>> {
+            graph.nodes[*i]
+                .projections
+                .iter()
+                .find(|p| {
+                    p.field().map(|f| f.id == field.id).unwrap_or(false)
+                        && (!unconstrained_only
+                            || (!p.proj.is_filtered()
+                                && !p.proj.has_lod()
+                                && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
+                })
+                .map(|p| Reference::Node { entity: Entity::Proj(p.proj.clone()), node: *i })
+        };
+        let mut source_refs: Vec<Reference<'a>> =
+            if field.is_measure() { inputs.iter().filter_map(|i| pick_proj(i, true)).collect() } else { vec![] };
+        if source_refs.is_empty() {
+            source_refs = inputs.iter().filter_map(|i| pick_proj(i, false)).collect();
+        }
+        let Some(first) = source_refs.first().cloned() else {
+            if let Some(prebound) = graph.nodes[id].field_refs.get(&RefKey::Field(field.id)).cloned() {
+                sources.push(prebound);
+            }
+            continue;
+        };
         if field.is_dimension() && source_refs.len() > 1 && full {
             let first_entity = first.entity().cloned().expect("node ref entity");
             sources.push(Reference::Multi { entity: first_entity, expression: None, sources: source_refs });
@@ -267,7 +309,7 @@ fn create_greedy_filter_ref<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a
 }
 
 /// Rails `set_field_reference_by_input_nodes` for a merge.
-fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel) -> Result<()> {
+fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Result<()> {
     let inputs = graph.nodes[id].inputs.clone();
     let projections: Vec<_> = graph.nodes[id].projections.iter().map(|p| p.proj.clone()).collect();
 
@@ -291,9 +333,10 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
     }
 
     // Unconstrained copies bind first, so the field-keyed fallback always
-    // belongs to an unsegmented copy when one exists.
-    let (plain, constrained): (Vec<_>, Vec<_>) =
-        projections.into_iter().partition(|p| !(p.is_measure() && !crate::visitors::segmentation::component_links(p).is_empty()));
+    // belongs to an unsegmented, unfiltered copy when one exists.
+    let (plain, constrained): (Vec<_>, Vec<_>) = projections.into_iter().partition(|p| {
+        !(p.is_measure() && (!crate::visitors::segmentation::component_links(p).is_empty() || p.is_filtered() || p.has_lod()))
+    });
     let projections: Vec<_> = plain.into_iter().chain(constrained).collect();
     for p in projections {
         build_out_multi_source_reference(graph, id, semantic, RefKey::Proj(p.pid))?;
@@ -338,9 +381,19 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
             }
         }
     }
-    // Every field a filter reads, a comparison's other side included: the
-    // two measures of one may come from different inputs.
-    let fields: Vec<&'a Field> = graph.nodes[id].filters.iter().flat_map(|f| f.fields().collect::<Vec<_>>()).collect();
+    // Every field a filter reads (including Stage-2/3 mixed ORs on root Merge):
+    // the two measures of one may come from different inputs.
+    let mut fields: Vec<&'a Field> = graph.nodes[id].filters.iter().flat_map(|f| f.fields().collect::<Vec<_>>()).collect();
+    if graph.nodes[id].is_root() {
+        for m in crate::resolver::stage_tree_fields(&q.stage2_filters, zsql_semantic::FieldKind::Measure)
+            .into_iter()
+            .chain(crate::resolver::stage_tree_fields(&q.stage3_filters, zsql_semantic::FieldKind::Measure))
+        {
+            if !fields.iter().any(|x| x.id == m.id) {
+                fields.push(m);
+            }
+        }
+    }
     for field in fields {
         build_out_multi_source_reference(graph, id, semantic, RefKey::Field(field.id))?;
         if graph.nodes[id].field_refs.contains_key(&RefKey::Field(field.id)) {
@@ -349,7 +402,21 @@ fn visit_merge_node<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a Semanti
         let source = inputs
             .iter()
             .copied()
-            .find(|i| graph.nodes[*i].projections.iter().any(|p| p.field().map(|x| x.id == field.id).unwrap_or(false)));
+            .find(|i| {
+                graph.nodes[*i].projections.iter().any(|p| {
+                    p.field().map(|x| x.id == field.id).unwrap_or(false)
+                        && (!field.is_measure()
+                            || (!p.proj.is_filtered()
+                                && !p.proj.has_lod()
+                                && crate::visitors::segmentation::component_links(&p.proj).is_empty()))
+                })
+            })
+            .or_else(|| {
+                inputs
+                    .iter()
+                    .copied()
+                    .find(|i| graph.nodes[*i].projections.iter().any(|p| p.field().map(|x| x.id == field.id).unwrap_or(false)))
+            });
         let Some(source) = source else {
             return Err(Error::Resolution(format!(
                 "The filter on {} cannot be applied at the final pass: no input outputs that column. Filter a projected copy of the field, or remove the filter.",

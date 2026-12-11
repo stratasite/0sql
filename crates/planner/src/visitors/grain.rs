@@ -30,31 +30,31 @@ pub fn dimensionally_equivalent(node: &Node, dims: &[Projected], filters: &[Filt
     local == target && local_f == target_f
 }
 
-/// The first aggregation node at this grain holding the measure, under the same segment signature.
+/// The first aggregation node at this grain holding the measure, under the same slice signature.
 pub fn find_equivalent_agg(
     graph: &Graph,
     dims: &[Projected],
     filters: &[Filtered],
     measure: &Field,
-    signature: &crate::visitors::segmentation::Signature,
+    signature: &crate::visitors::segmentation::SliceSignature,
 ) -> Option<NodeId> {
     graph
         .live()
         .find(|n| {
             n.kind == NodeKind::Aggregation
                 && dimensionally_equivalent(n, dims, filters)
-                && crate::visitors::segmentation::node_signature(n) == *signature
+                && crate::visitors::segmentation::node_slice_signature(n) == *signature
                 && n.universe.as_ref().map(|u| u.has_measure(measure.id)).unwrap_or(false)
         })
         .map(|n| n.id)
 }
 
-/// The signature of the node's projection of the measure.
-pub fn measure_signature(node: &Node, measure: &Field) -> crate::visitors::segmentation::Signature {
+/// The slice signature of the node's projection of the measure.
+pub fn measure_signature(node: &Node, measure: &Field) -> crate::visitors::segmentation::SliceSignature {
     node.projections
         .iter()
         .find(|p| p.field().map(|f| f.id == measure.id).unwrap_or(false))
-        .map(|p| crate::visitors::segmentation::signature(&p.proj))
+        .map(|p| crate::visitors::segmentation::slice_signature(&p.proj))
         .unwrap_or_default()
 }
 

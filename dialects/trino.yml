@@ -45,6 +45,7 @@ upper_case: "UPPER(@exp)"
 if_null: "COALESCE(@exp, @when_null)"
 null_if: "NULLIF(@exp, @target)"
 null_if_zero: "NULLIF(@exp, 0)"
+timestamp_sentinel: ""
 
 # Relevant db capabilities for query gen
 supports_array_functions: true 

@@ -3,6 +3,7 @@
 //! queries that would need the others.
 
 pub mod alias;
+pub mod auto_include;
 pub mod comparison;
 pub mod complex_measure;
 pub mod contribution;
@@ -10,6 +11,7 @@ pub mod exclusion;
 pub mod final_query;
 pub mod grain;
 pub mod inclusion;
+pub mod lod;
 pub mod reference;
 pub mod security;
 pub mod segment;

@@ -26,7 +26,8 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
     if measures.is_empty() {
         return Ok(());
     }
-    let has_dates = q.filters.iter().any(|f| f.is_date()) || q.projections.iter().any(|p| p.field.map(|f| f.is_date()).unwrap_or(false));
+    let has_dates = q.filters.iter().any(|f| f.is_date())
+        || q.projections.iter().any(|p| p.field.map(|f| f.is_date()).unwrap_or(false) || p.filters.iter().any(|f| f.is_date()));
     if !has_dates {
         return Ok(());
     }
@@ -68,13 +69,57 @@ fn digest(name: &str, t: &Decorator) -> String {
 fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>, mp: &Projected<'a>) -> Result<()> {
     let t = temporalizer(mp);
     let field = mp.field().expect("measure field");
+    // Support `temporalize` over `lod: include` (`re_agg` Merge with purpose `lod_include`):
+    // clone & shift the inner sub-graph back one period and push projected dates forward.
+    let root = graph.root();
+    if let Some(Reference::Node { entity: crate::dag::Entity::Proj(re_calc), node: re_agg }) =
+        graph.nodes[root].field_refs.get(&crate::dag::RefKey::Proj(mp.proj.pid)).cloned()
+    {
+        if graph.nodes[re_agg].purpose == Some("lod_include") {
+            let prior_alias = digest(&format!("{}|lod_inc", mp.alias), &t);
+            let (shifted, shifted_calc) = shifted_lod_include(graph, semantic, q, re_agg, &t, &prior_alias)?;
+            graph.add_edge(shifted, root);
+            let sql = if t.bool("percent_change", false) {
+                format!(
+                    "( ([{}]) - ([{}]) ) /\n\t\t({})",
+                    re_calc.alias(),
+                    prior_alias,
+                    graph.dialect.null_if_zero(&format!("[{}]*1.00", prior_alias))?
+                )
+            } else {
+                format!("[{}]", prior_alias)
+            };
+            let mut final_calc = (*q.static_calc(semantic, &mp.alias, &sql)).clone_shallow();
+            final_calc.set_source(Some(mp.proj.clone()));
+            final_calc.def.decorators = mp.decorators().into_iter().filter(|d| d.kind != DecoratorKind::Temporalize).cloned().collect();
+            final_calc.def.order_by = mp.proj.def.order_by;
+            let final_calc = Rc::new(final_calc);
+            let mut sources = vec![Reference::Node { entity: crate::dag::Entity::Proj(shifted_calc), node: shifted }];
+            if t.bool("percent_change", false) {
+                sources.push(Reference::Node { entity: crate::dag::Entity::Proj(re_calc), node: re_agg });
+            } else {
+                destroy_with_orphans(graph, re_agg);
+            }
+            graph.nodes[root].field_refs.insert(
+                crate::dag::RefKey::Proj(final_calc.pid),
+                Reference::Multi {
+                    entity: crate::dag::Entity::Proj(final_calc.clone()),
+                    expression: Some(MultiExpr::Calc(final_calc.clone())),
+                    sources,
+                },
+            );
+            graph.nodes[root].replace_projection(mp.proj.pid, final_calc);
+            return Ok(());
+        }
+    }
     let agg = graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_proj(mp.proj.pid)).map(|n| n.id);
     let agg = agg.ok_or_else(|| Error::Resolution(format!("No aggregation node holds {}", mp.identity())))?;
     let calc = transformed_calculation(graph, semantic, q, field, &t, Some(agg), Some(mp))?;
     let sql = if t.bool("percent_change", false) {
+        let current_ref = if mp.proj.is_filtered() { format!("[{}]", mp.alias) } else { format!("[{}]@m", field.name) };
         format!(
-            "( ([{}]@m) - ([{}]) ) /\n\t\t({})",
-            field.name,
+            "( ({}) - ([{}]) ) /\n\t\t({})",
+            current_ref,
             calc.alias(),
             graph.dialect.null_if_zero(&format!("[{}]*1.00", calc.alias()))?
         )
@@ -148,7 +193,12 @@ fn update_transformed_projection_refs<'a>(
     let Some(pj) = graph.nodes[merge].projections.iter().find(|p| p.proj.match_alias(alias)).cloned() else { return Ok(sql.to_string()) };
     let mut out = sql.to_string();
     if !pj.is_calculation() && pj.is_measure() && pj.proj.pid != parent.pid {
-        let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, None, None)?;
+        let pj_agg = if pj.proj.is_filtered() {
+            graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_proj(pj.proj.pid)).map(|n| n.id)
+        } else {
+            None
+        };
+        let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, pj_agg, None)?;
         out = entity_gsub(&out, &pj.proj.alias(), &format!("[{}]", tf.alias()));
     } else if pj.is_calculation() && pj.proj.pid != parent.pid {
         // A referenced calculation is inlined with its own measures moved to
@@ -177,7 +227,12 @@ fn transformed_formula<'a>(
     for r in calc.def.projection_refs.clone() {
         let Some(pj) = graph.nodes[merge].projections.iter().find(|p| p.proj.match_alias(&r)).cloned() else { continue };
         if !pj.is_calculation() && pj.is_measure() {
-            let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, None, None)?;
+            let pj_agg = if pj.proj.is_filtered() {
+                graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_proj(pj.proj.pid)).map(|n| n.id)
+            } else {
+                None
+            };
+            let tf = transformed_calculation(graph, semantic, q, pj.field().expect("field"), t, pj_agg, None)?;
             out = entity_gsub(&out, &pj.proj.alias(), &format!("[{}]", tf.alias()));
         } else if pj.is_calculation() {
             if seen.contains(&pj.proj.pid) {
@@ -236,12 +291,21 @@ fn transformed_calculation<'a>(
         Some(a) => a,
         None => graph
             .live()
-            .find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_field(measure.id))
+            .find(|n| {
+                n.purpose.is_none()
+                    && n.kind == NodeKind::Aggregation
+                    && n.has_field(measure.id)
+                    && crate::visitors::segmentation::node_slice_signature(n).is_empty()
+            })
+            .or_else(|| graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_field(measure.id)))
             .map(|n| n.id)
             .ok_or_else(|| Error::Resolution(format!("No aggregation node holds {}", measure.name)))?,
     };
+    let slice_sig = crate::visitors::segmentation::node_slice_signature(&graph.nodes[agg]);
     let transformed = find_or_create_transformed_node(graph, semantic, q, measure, t, agg)?;
-    let alias = digest(&measure.name, t);
+    let digest_key =
+        if slice_sig.filter_key.is_empty() { measure.name.clone() } else { format!("{}|{}", measure.name, slice_sig.filter_key) };
+    let alias = digest(&digest_key, t);
     let calc = match graph.nodes[transformed].projections.iter().find(|p| p.is_calculation() && p.proj.match_alias(&alias)) {
         Some(p) => p.proj.clone(),
         None => {
@@ -308,7 +372,7 @@ fn find_or_create_transformed_node<'a>(
 ) -> Result<NodeId> {
     let transform = t.str("transform").unwrap_or("").to_string();
     let agg_dims: HashSet<String> = graph.nodes[agg].projections.iter().filter(|p| p.is_dimension()).map(grain_key).collect();
-    let signature = crate::visitors::segmentation::node_signature(&graph.nodes[agg]);
+    let slice_sig = crate::visitors::segmentation::node_slice_signature(&graph.nodes[agg]);
     let found = graph
         .live()
         .find(|n| {
@@ -317,7 +381,7 @@ fn find_or_create_transformed_node<'a>(
                 && n.kind == NodeKind::Aggregation
                 && n.universe.as_ref().map(|u| u.has_measure(measure.id)).unwrap_or(false)
                 && n.projections.iter().filter(|p| p.is_dimension()).map(grain_key).collect::<HashSet<_>>() == agg_dims
-                && crate::visitors::segmentation::node_signature(n) == signature
+                && crate::visitors::segmentation::node_slice_signature(n) == slice_sig
                 && n.transform.as_deref() == Some(transform.as_str())
         })
         .map(|n| n.id);
@@ -329,15 +393,70 @@ fn find_or_create_transformed_node<'a>(
     let mut filters: Vec<Filtered<'a>> = graph.nodes[agg].filters.iter().filter(|f| !f.is_date()).cloned().collect();
     // Date filters will be shifted, so they get uncoupled copies.
     filters.extend(graph.nodes[agg].filters.iter().filter(|f| f.is_date()).map(|f| Filtered::new(f.filter.clone())));
+    let agg_filter_tree = graph.nodes[agg].filter_tree.clone();
+    let agg_extra_where = graph.nodes[agg].extra_where.clone();
     let base = graph.nodes[agg].universe.clone().expect("agg universe");
     let root = graph.root();
     let id = create_agg_node(graph, semantic, q, base, projections, vec![])?;
     graph.nodes[id].filters = filters;
+    graph.nodes[id].filter_tree = agg_filter_tree;
+    graph.nodes[id].extra_where = agg_extra_where;
     // Subtrees were set without the filters; rebuild with them.
     crate::resolver::set_subtrees(graph, id, semantic, q)?;
+    // Copy pre-bound lod entity refs from `agg` onto `id`.
+    copy_node_entity_refs(graph, agg, id);
     graph.add_edge(id, root);
-    for input in graph.nodes[agg].inputs.clone() {
-        match graph.nodes[agg].strategies.iter().find(|s| s.node == input).cloned() {
+    clone_inputs_and_strategies(graph, semantic, q, agg, id, t, false)?;
+    graph.nodes[id].purpose = Some("temporal");
+    graph.nodes[id].transform = Some(transform);
+    transform_date_projections(graph, id, t, q)?;
+    transform_date_filters(graph, id, t, q)?;
+    Ok(id)
+}
+
+/// Destroys `nid` and recursively cleans up any input (plain or strategy, such
+/// as a snapshot as-of node) that becomes orphaned with no remaining outputs.
+fn destroy_with_orphans(graph: &mut Graph, nid: NodeId) {
+    if graph.nodes[nid].removed {
+        return;
+    }
+    let inputs = graph.nodes[nid].inputs.clone();
+    graph.destroy_node(nid);
+    for inp in inputs {
+        if !graph.nodes[inp].removed && graph.nodes[inp].outputs.is_empty() {
+            destroy_with_orphans(graph, inp);
+        }
+    }
+}
+
+/// Copies pre-bound `RefKey::Proj -> Reference::Node` entity-join references from `src` to `dst`.
+fn copy_node_entity_refs<'a>(graph: &mut Graph<'a>, src: NodeId, dst: NodeId) {
+    for (k, v) in graph.nodes[src].field_refs.clone() {
+        if matches!(k, crate::dag::RefKey::Proj(_)) && matches!(v, Reference::Node { .. }) {
+            graph.nodes[dst].field_refs.insert(k, v);
+        }
+    }
+}
+
+/// Mirrors `src`'s inputs and strategies onto a temporally shifted clone `dst`:
+/// - snapshot strategies with date filters are shifted via `shifted_snapshot`;
+/// - `LodEntityJoin` strategies with `query_filters: Apply` and date filters are
+///   recursively shifted via `shifted_lod_entity`, rebinding `dst.field_refs`;
+/// - all other strategies (including `top_n` `SegmentByJoinKeys` and date-less
+///   snapshot/entity strategies) are reattached directly;
+/// - plain inputs are either recursively shifted (`recurse_plain = true`, used
+///   for `Merge` nodes inside LOD sub-graphs) or reattached as-is.
+fn clone_inputs_and_strategies<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    src: NodeId,
+    dst: NodeId,
+    t: &Decorator,
+    recurse_plain: bool,
+) -> Result<()> {
+    for input in graph.nodes[src].inputs.clone() {
+        match graph.nodes[src].strategies.iter().find(|s| s.node == input).cloned() {
             // A snapshot measure's as-of dates come from a node filtered
             // like the measure. The comparison period needs its own,
             // filtered back as far as the measure is; sharing the current
@@ -345,17 +464,35 @@ fn find_or_create_transformed_node<'a>(
             // the first period compared with nothing.
             Some(s) if graph.nodes[s.node].purpose == Some("snapshot") && graph.nodes[s.node].filters.iter().any(|f| f.is_date()) => {
                 let snap = shifted_snapshot(graph, semantic, q, s.node, t)?;
-                graph.add_strategy_edge(crate::dag::Strategy { node: snap, kind: s.kind.clone() }, id);
+                graph.add_strategy_edge(crate::dag::Strategy { node: snap, kind: s.kind.clone() }, dst);
             }
-            Some(s) => graph.add_strategy_edge(s, id),
-            None => graph.add_edge(input, id),
+            Some(s)
+                if matches!(s.kind, crate::dag::StrategyKind::LodEntityJoin { query_filters: zsql_spec::LodQueryFilters::Apply, .. })
+                    && subtree_has_date_filters(graph, s.node) =>
+            {
+                let shifted_cte = shifted_lod_entity(graph, semantic, q, s.node, t)?;
+                graph.add_strategy_edge(crate::dag::Strategy { node: shifted_cte, kind: s.kind.clone() }, dst);
+                // Rebind any RefKey::Proj on `dst` pointing to `s.node` so it reads from `shifted_cte`.
+                for r in graph.nodes[dst].field_refs.values_mut() {
+                    if let Reference::Node { node, .. } = r {
+                        if *node == s.node {
+                            *node = shifted_cte;
+                        }
+                    }
+                }
+            }
+            Some(s) => graph.add_strategy_edge(s, dst),
+            None => {
+                if recurse_plain {
+                    let child = shifted_lod_entity(graph, semantic, q, input, t)?;
+                    graph.add_edge(child, dst);
+                } else {
+                    graph.add_edge(input, dst);
+                }
+            }
         }
     }
-    graph.nodes[id].purpose = Some("temporal");
-    graph.nodes[id].transform = Some(transform);
-    transform_date_projections(graph, id, t, q)?;
-    transform_date_filters(graph, id, t, q)?;
-    Ok(id)
+    Ok(())
 }
 
 /// A copy of a snapshot node with its date filters moved back one period
@@ -372,13 +509,145 @@ fn shifted_snapshot<'a>(
     let projections: Vec<Rc<ResolvedProjection<'a>>> = graph.nodes[snap].projections.iter().map(|p| p.proj.clone()).collect();
     let mut filters: Vec<Filtered<'a>> = graph.nodes[snap].filters.iter().filter(|f| !f.is_date()).cloned().collect();
     filters.extend(graph.nodes[snap].filters.iter().filter(|f| f.is_date()).map(|f| Filtered::new(f.filter.clone())));
+    let snap_filter_tree = graph.nodes[snap].filter_tree.clone();
+    let snap_extra_where = graph.nodes[snap].extra_where.clone();
     let base = graph.nodes[snap].universe.clone().expect("snapshot universe");
     let id = create_agg_node(graph, semantic, q, base, projections, vec![])?;
     graph.nodes[id].filters = filters;
+    graph.nodes[id].filter_tree = snap_filter_tree;
+    graph.nodes[id].extra_where = snap_extra_where;
     crate::resolver::set_subtrees(graph, id, semantic, q)?;
     graph.nodes[id].purpose = Some("snapshot");
     transform_date_filters(graph, id, t, q)?;
     Ok(id)
+}
+
+fn subtree_has_date_filters(graph: &Graph, nid: NodeId) -> bool {
+    if graph.nodes[nid].filters.iter().any(|f| f.is_date()) {
+        return true;
+    }
+    graph.nodes[nid].inputs.iter().any(|&c| subtree_has_date_filters(graph, c))
+}
+
+/// Clones a `lod: fixed` entity CTE or `lod: include` inner graph (which may be a
+/// single `Aggregation` or a cross-fact `Merge` over child `Aggregation`s) with its
+/// date filters and snapshot/entity/top_n strategies shifted or reattached for the
+/// comparison period.
+fn shifted_lod_entity<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    nid: NodeId,
+    t: &Decorator,
+) -> Result<NodeId> {
+    if graph.nodes[nid].is_merge() {
+        let projs: Vec<Rc<ResolvedProjection<'a>>> = graph.nodes[nid].projections.iter().map(|p| p.proj.clone()).collect();
+        let filters: Vec<Rc<crate::resolved::ResolvedFilter<'a>>> = graph.nodes[nid].filters.iter().map(|f| f.filter.clone()).collect();
+        let join_type = graph.nodes[nid].join_type.clone();
+        let should_gb = graph.nodes[nid].should_group_by;
+        let merge = crate::dag::Node::merge(projs, filters, join_type);
+        let new_id = graph.add_node(merge);
+        graph.nodes[new_id].should_group_by = should_gb;
+        graph.nodes[new_id].purpose = graph.nodes[nid].purpose;
+        graph.nodes[new_id].transform = t.str("transform").map(str::to_string);
+        copy_node_entity_refs(graph, nid, new_id);
+        clone_inputs_and_strategies(graph, semantic, q, nid, new_id, t, true)?;
+        return Ok(new_id);
+    }
+    let projections: Vec<Rc<ResolvedProjection<'a>>> = graph.nodes[nid].projections.iter().map(|p| p.proj.clone()).collect();
+    let mut filters: Vec<Filtered<'a>> = graph.nodes[nid].filters.iter().filter(|f| !f.is_date()).cloned().collect();
+    filters.extend(graph.nodes[nid].filters.iter().filter(|f| f.is_date()).map(|f| Filtered::new(f.filter.clone())));
+    let ft = graph.nodes[nid].filter_tree.clone();
+    let ew = graph.nodes[nid].extra_where.clone();
+    let purpose = graph.nodes[nid].purpose;
+    let base = graph.nodes[nid].universe.clone().expect("lod entity universe");
+    let id = create_agg_node(graph, semantic, q, base, projections, vec![])?;
+    graph.nodes[id].filters = filters;
+    graph.nodes[id].filter_tree = ft;
+    graph.nodes[id].extra_where = ew;
+    crate::resolver::set_subtrees(graph, id, semantic, q)?;
+    copy_node_entity_refs(graph, nid, id);
+    clone_inputs_and_strategies(graph, semantic, q, nid, id, t, false)?;
+    graph.nodes[id].purpose = purpose.or(Some("lod_shifted"));
+    graph.nodes[id].transform = t.str("transform").map(str::to_string);
+    transform_date_filters(graph, id, t, q)?;
+    Ok(id)
+}
+
+/// Clones a `lod: include` `re_agg` Merge + its inner sub-graph with date filters
+/// shifted back one period and projected dates pushed forward one period.
+fn shifted_lod_include<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    re_agg: NodeId,
+    t: &Decorator,
+    prior_alias: &str,
+) -> Result<(NodeId, Rc<ResolvedProjection<'a>>)> {
+    let orig_inner =
+        graph.nodes[re_agg].plain_inputs().first().copied().ok_or_else(|| Error::Resolution("lod_include has no inner node".into()))?;
+    let shifted_inner = shifted_lod_entity(graph, semantic, q, orig_inner, t)?;
+    // Push projected date dimensions forward on the shifted inner leaf agg nodes.
+    fn push_dates<'a>(graph: &mut Graph<'a>, nid: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
+        if graph.nodes[nid].is_merge() {
+            for c in graph.nodes[nid].plain_inputs() {
+                push_dates(graph, c, t, q)?;
+            }
+        } else {
+            transform_date_projections(graph, nid, t, q)?;
+        }
+        Ok(())
+    }
+    push_dates(graph, shifted_inner, t, q)?;
+
+    let orig_calc = graph.nodes[re_agg]
+        .projections
+        .iter()
+        .find(|p| p.is_calculation())
+        .map(|p| p.proj.clone())
+        .ok_or_else(|| Error::Resolution("lod_include has no calculation".into()))?;
+    let new_calc_raw = ResolvedProjection::for_calc_typed(
+        orig_calc.def.sql.clone().unwrap_or_default(),
+        prior_alias.to_string(),
+        orig_calc.def.ordinal,
+        orig_calc.field_refs.iter().copied().filter(|f| f.is_measure()).collect(),
+        orig_calc.field_refs.iter().copied().filter(|f| f.is_dimension()).collect(),
+        orig_calc.def.calc_kind,
+        false,
+    );
+    let new_calc = Rc::new(new_calc_raw);
+
+    let mut projs: Vec<Rc<ResolvedProjection<'a>>> =
+        graph.nodes[re_agg].projections.iter().filter(|p| p.is_dimension()).map(|p| p.proj.clone()).collect();
+    projs.push(new_calc.clone());
+
+    let join_type = graph.nodes[re_agg].join_type.clone();
+    let should_gb = graph.nodes[re_agg].should_group_by;
+    let mut merge = crate::dag::Node::merge(projs, vec![], join_type);
+    merge.should_group_by = should_gb;
+    merge.purpose = Some("temporal");
+    merge.transform = t.str("transform").map(str::to_string);
+    let shifted_re_agg = graph.add_node(merge);
+    graph.add_edge(shifted_inner, shifted_re_agg);
+
+    if let Some(Reference::Multi { sources, .. }) = graph.nodes[re_agg].field_refs.get(&crate::dag::RefKey::Proj(orig_calc.pid)).cloned() {
+        let rebound: Vec<Reference<'a>> = sources
+            .into_iter()
+            .map(|r| match r {
+                Reference::Node { entity, .. } => Reference::Node { entity, node: shifted_inner },
+                other => other,
+            })
+            .collect();
+        graph.nodes[shifted_re_agg].field_refs.insert(
+            crate::dag::RefKey::Proj(new_calc.pid),
+            Reference::Multi {
+                entity: crate::dag::Entity::Proj(new_calc.clone()),
+                expression: Some(MultiExpr::Calc(new_calc.clone())),
+                sources: rebound,
+            },
+        );
+    }
+    Ok((shifted_re_agg, new_calc))
 }
 
 /// Push projected dates forward one period so the comparison rows join.

@@ -45,6 +45,7 @@ current_time:      "now()"
 if_null:     "ifNull(@exp, @when_null)"
 null_if:     "nullIf(@exp, @target)"
 null_if_zero: "nullIf(@exp, 0)"
+text_type:   "Nullable(String)"
 
 # Array operations — ClickHouse uses hasAny / NOT hasAny
 array_in_list:     "hasAny(@exp, [@list])"
@@ -115,8 +116,6 @@ extra_aggregate_functions:
   - simplelinearregression
   - stochasticlinearregression
   - stochasticlogisticregression
-  - categoricaldistancefunctions
-  - any
   - anylast
   - anyheavy
   - first_value

@@ -288,10 +288,11 @@ fn a_calculation_needing_a_dropped_dimension_is_absent_and_one_aggregating_it_li
         {"calculation": true, "alias": "Classes", "sql": "count(distinct [Item Class]@d)"},
     ]}));
     let p = plan(s).unwrap();
-    // A measure beside the dropped dimension cannot be planned without it;
-    // an aggregate of the dimension alone lifts into a measure and can.
-    assert_eq!(p.totals[1].absent, vec!["Per Class".to_string(), "Tagged".to_string()]);
-    assert_eq!(columns(&p.totals[1].columns), vec!["Store Sales Price", "Classes"]);
+    // `Tagged` reads dropped `Item Class` outside an aggregate (PostAgg), so it is absent.
+    // `Per Class` aggregates `Item Class` inside `count(distinct ...)` and `Classes` lifts it,
+    // so both survive at the grand total level.
+    assert_eq!(p.totals[1].absent, vec!["Tagged".to_string()]);
+    assert_eq!(columns(&p.totals[1].columns), vec!["Store Sales Price", "Per Class", "Classes"]);
     assert!(p.totals[1].sql.to_lowercase().contains("count(distinct"), "{}", p.totals[1].sql);
 }
 

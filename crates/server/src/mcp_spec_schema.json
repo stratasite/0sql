@@ -50,6 +50,13 @@
       "items": {
         "$ref": "#/$defs/segment"
       }
+    },
+    "order_by": {
+      "type": "array",
+      "description": "Optional top-level sort order decoupling sort priority from projection display order. Each entry references a projected column by alias, field name, or uid.",
+      "items": {
+        "$ref": "#/$defs/order_by_item"
+      }
     }
   },
   "$defs": {
@@ -102,6 +109,28 @@
             "bigint"
           ],
           "description": "A calculation's result type; decimal when absent."
+        },
+        "filters": {
+          "description": "Projection-scoped dimension filters on a measure or aggregate calculation. Requires an explicit alias.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/filter"
+              }
+            },
+            {
+              "$ref": "#/$defs/filter_tree"
+            }
+          ]
+        },
+        "override_filters": {
+          "type": "boolean",
+          "description": "When true alongside projection filters, replaces query-level filters on the same field(s) instead of intersecting with them (false when absent)."
+        },
+        "lod": {
+          "$ref": "#/$defs/lod",
+          "description": "Explicit Level-of-Detail: \"row\" for per-fact-row evaluation, or {include}, {exclude}, or {fixed} with optional query_filters. Requires an explicit alias."
         }
       }
     },
@@ -219,18 +248,32 @@
           "items": {
             "type": "string"
           },
-          "description": "window and contribute: uids of projected dimensions to partition by (PARTITION BY for a window; the group whose total is the share's denominator for contribute). Names and aliases are not accepted and are dropped silently, which turns a share within a group into a share of the whole."
+          "description": "window and contribute: uids, names, or aliases of projected dimensions (or dimension-kind calculations for windows) to partition by (PARTITION BY for a window; the group whose total is the share's denominator for contribute)."
         },
         "order_by": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string",
-            "enum": [
-              "asc",
-              "desc"
-            ]
-          },
-          "description": "window: the row order the function runs over, as a map from a projected dimension's uid to asc or desc. Keys must be uids of projected dimensions, never names or aliases: any other key is dropped silently and the window runs unordered. Absent, the first projected date ascending."
+          "description": "window: the row order the function runs over. Accepts an ordered array of {field, dir, nulls} targeting any projected dimension, measure, or calculation alias, or a legacy map from uid/alias to asc or desc. Absent, defaults to the first projected date ascending (or the measure descending for rank functions).",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/order_by_item"
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "enum": [
+                  "asc",
+                  "desc"
+                ]
+              }
+            }
+          ]
+        },
+        "frame": {
+          "$ref": "#/$defs/window_frame",
+          "description": "window: optional explicit SQL window frame overriding mode/size (e.g. centered moving average or custom bounds)."
         },
         "ignore_partition_filters": {
           "type": "boolean",
@@ -252,7 +295,16 @@
       "properties": {
         "field": {
           "type": "string",
-          "description": "The field to filter, best given as its uid. A measure here filters the aggregate (HAVING)."
+          "description": "The field or projected alias to filter. A measure filters the aggregate (HAVING); an alias filters at its natural SQL stage (pre-agg for Dimension calcs/fixed LOD dims, post-agg pre-window for measures/PostAgg calcs/temporalize/contribute, post-window for window functions)."
+        },
+        "field_type": {
+          "type": "string",
+          "enum": [
+            "dimension",
+            "measure",
+            "alias"
+          ],
+          "description": "Optional disambiguator: use \"alias\" when a projection alias shares an exact name or synonym with a model field."
         },
         "predicate": {
           "type": "string",
@@ -295,7 +347,26 @@
         },
         "top_n_measure": {
           "type": "string",
-          "description": "top_n: the measure to rank by; row count when absent."
+          "description": "top_n: the measure or projected calculation alias to rank by; row count when absent."
+        },
+        "partition_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "top_n: dimension(s) to rank within (e.g. top 3 Brands per Category). Ranks at grain partition_by U {field}, keeping all rows for winning dimension values."
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "desc",
+            "asc"
+          ],
+          "description": "top_n: \"desc\" for Top-N (default) or \"asc\" for Bottom-N."
+        },
+        "with_ties": {
+          "type": "boolean",
+          "description": "top_n: when true uses RANK() to keep ties at rank N; when false (default) uses ROW_NUMBER() with a deterministic tiebreak on the ranked dimension."
         },
         "value_field": {
           "type": "string",
@@ -430,6 +501,159 @@
           "description": "expanding segments only."
         }
       }
+    },
+    "order_by_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "field"
+      ],
+      "properties": {
+        "field": {
+          "type": "string",
+          "description": "Projected column alias, field name, or uid."
+        },
+        "dir": {
+          "type": "string",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "description": "Sort direction (asc when absent)."
+        },
+        "nulls": {
+          "type": "string",
+          "enum": [
+            "first",
+            "last"
+          ],
+          "description": "Explicit NULL ordering, translated per dialect."
+        }
+      }
+    },
+    "window_frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unit",
+        "start",
+        "end"
+      ],
+      "properties": {
+        "unit": {
+          "type": "string",
+          "enum": [
+            "rows",
+            "range"
+          ],
+          "description": "Frame unit: \"rows\" or \"range\"."
+        },
+        "start": {
+          "description": "Start bound: \"unbounded_preceding\", \"current_row\", or an integer offset (negative = preceding, positive = following).",
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "unbounded_preceding",
+                "current_row"
+              ]
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "end": {
+          "description": "End bound: \"unbounded_following\", \"current_row\", or an integer offset (negative = preceding, positive = following).",
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "unbounded_following",
+                "current_row"
+              ]
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      }
+    },
+    "lod_dim": {
+      "anyOf": [
+        {
+          "type": "string",
+          "description": "A dimension name, uid, or synonym."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "field"
+          ],
+          "properties": {
+            "field": {
+              "type": "string"
+            },
+            "decorators": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/decorator"
+              },
+              "description": "Optional dimension decorators (e.g. truncate or extract) defining the LOD grain."
+            }
+          }
+        }
+      ]
+    },
+    "lod": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "row"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "include": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/lod_dim"
+              },
+              "description": "Aggregate at projected dimensions U include, then re-aggregate to the query grain."
+            },
+            "exclude": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/lod_dim"
+              },
+              "description": "Aggregate at projected dimensions \\ exclude and join back to every matching row."
+            },
+            "fixed": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/lod_dim"
+              },
+              "description": "Aggregate at exact grain fixed (empty array [] for grand total)."
+            },
+            "query_filters": {
+              "type": "string",
+              "enum": [
+                "apply",
+                "ignore",
+                "ignore_excluded"
+              ],
+              "description": "How query-level dimension filters apply inside the LOD subquery (defaults to \"apply\" for all modes: include, exclude, and fixed)."
+            }
+          }
+        }
+      ]
     }
   }
 }

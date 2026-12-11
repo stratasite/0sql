@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zsql_dialect::Dialects;
 use zsql_semantic::{Field, FieldKind, Id, SemanticModel};
+use zsql_spec::{CalcKind, DecoratorKind};
 
 fn uniq_fields(fields: Vec<&Field>) -> Vec<&Field> {
     let mut out: Vec<&Field> = Vec::new();
@@ -21,6 +22,28 @@ fn uniq_fields(fields: Vec<&Field>) -> Vec<&Field> {
     out
 }
 
+pub fn stage_tree_fields<'a>(trees: &[crate::resolved::StageTree<'a>], kind: FieldKind) -> Vec<&'a Field> {
+    fn walk<'a>(t: &crate::resolved::StageTree<'a>, kind: FieldKind, out: &mut Vec<&'a Field>) {
+        match t {
+            crate::resolved::StageTree::Group(_, kids) => kids.iter().for_each(|k| walk(k, kind, out)),
+            crate::resolved::StageTree::Leaf(sf) => {
+                for leaf in std::iter::once(&sf.target).chain(sf.others.iter()) {
+                    if let crate::resolved::StageLeaf::Field(f) = leaf {
+                        if f.kind == kind && !out.iter().any(|x| x.id == f.id) {
+                            out.push(*f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for t in trees {
+        walk(t, kind, &mut out);
+    }
+    out
+}
+
 pub fn measures<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Vec<&'a Field> {
     let mut uids: Vec<&str> = Vec::new();
     for p in q.projections.iter().filter(|p| !p.is_calculation() && p.is_measure()) {
@@ -28,6 +51,11 @@ pub fn measures<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Vec<&
     }
     for f in &q.filters {
         uids.extend(f.fields().filter(|x| x.is_measure()).map(|x| x.uid.as_str()));
+    }
+    for m in
+        stage_tree_fields(&q.stage2_filters, FieldKind::Measure).into_iter().chain(stage_tree_fields(&q.stage3_filters, FieldKind::Measure))
+    {
+        uids.push(m.uid.as_str());
     }
     for p in q.projections.iter().filter(|p| p.is_calculation()) {
         for u in &p.def.measure_refs {
@@ -46,6 +74,9 @@ pub fn dimensions<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>) -> Vec
     }
     for f in &q.filters {
         uids.extend(f.fields().filter(|x| x.is_dimension()).map(|x| x.uid.as_str()));
+    }
+    for d in stage_tree_fields(&q.stage1_alias_filters, FieldKind::Dimension) {
+        uids.push(d.uid.as_str());
     }
     for p in q.projections.iter().filter(|p| p.is_calculation()) {
         for u in &p.def.dimension_refs {
@@ -66,11 +97,14 @@ pub struct Options<'a> {
     pub required_dims: Vec<&'a Field>,
     /// Fold the query-level segments' key dimensions into universe selection.
     pub segment_keys: bool,
+    /// True when the query carries Rule 4c auto-include sub-plans that will
+    /// attach to a root `Merge`.
+    pub has_auto_includes: bool,
 }
 
 impl<'a> Default for Options<'a> {
     fn default() -> Self {
-        Options { auto_level_dims: false, datasource: None, required_dims: vec![], segment_keys: true }
+        Options { auto_level_dims: false, datasource: None, required_dims: vec![], segment_keys: true, has_auto_includes: false }
     }
 }
 
@@ -201,13 +235,21 @@ fn resolve_inner<'a>(
         .with_overrides(week_start.iter().map(|w| ("week_start_day", w)).chain(q.def.db_settings.iter().map(|(k, v)| (k.as_str(), v))));
     let mut graph = Graph::new(datasource, dialect);
 
-    if chosen.len() == 1 && !calculations_depend_on_measures(q) {
+    if chosen.len() == 1 && can_inline_single_universe(q, semantic, &chosen[0], &measures, opts.has_auto_includes) {
         let kind = if q.has_measures() || q.calculations_with_measures() { NodeKind::Aggregation } else { NodeKind::Query };
         let u = &chosen[0];
         let (projections, filters) = if opts.auto_level_dims {
             // Level the node to the universe: what it cannot reach drops out.
             (
-                q.projections.iter().filter(|p| p.field.map(|f| u.has_field(f.id)).unwrap_or(false) || p.is_carried()).cloned().collect(),
+                q.projections
+                    .iter()
+                    .filter(|p| {
+                        p.field.map(|f| u.has_field(f.id)).unwrap_or(false)
+                            || p.is_carried()
+                            || (p.is_calculation() && p.field_refs.iter().all(|f| u.has_field(f.id)))
+                    })
+                    .cloned()
+                    .collect(),
                 leveled_filters(u, q)?,
             )
         } else {
@@ -218,13 +260,10 @@ fn resolve_inner<'a>(
         set_subtrees(&mut graph, id, semantic, q)?;
     } else {
         let merge_filters = q.filters.iter().filter(|f| f.is_measure() && graph.dialect.final_measure_filter()).cloned().collect();
-        let mut merge = Node::merge(q.projections.clone(), merge_filters, graph.dialect.final_pass_measure_join_type().to_string());
-        if q.projections.iter().any(|p| p.is_calculation() && p.is_measure()) {
-            merge.should_group_by = Some(true);
-        }
+        let merge = Node::merge(q.output_projections(), merge_filters, graph.dialect.final_pass_measure_join_type().to_string());
         let to = graph.add_node(merge);
 
-        let pushdown: Vec<Rc<ResolvedProjection<'a>>> = q.projections.iter().filter(|c| pushable(c, q)).cloned().collect();
+        let pushdown: Vec<Rc<ResolvedProjection<'a>>> = q.projections.iter().filter(|c| pushable(c)).cloned().collect();
         let mut pushed: Vec<usize> = Vec::new();
 
         // A synthetic measure, one the planner laid over the model for this
@@ -278,20 +317,38 @@ fn resolve_inner<'a>(
             let calc_measures = calculation_fields(semantic, q, FieldKind::Measure);
             let calc_dimensions = calculation_fields(semantic, q, FieldKind::Dimension);
             for f in calc_measures.iter().chain(calc_dimensions.iter()) {
-                if ref_uids.contains(&f.uid.as_str()) && u.has_field(f.id) && !projections.iter().any(|p| p.field_id() == Some(f.id)) {
+                if ref_uids.contains(&f.uid.as_str())
+                    && u.has_field(f.id)
+                    && !projections.iter().any(|p| p.field_id() == Some(f.id) && !p.is_filtered() && !p.has_lod())
+                {
                     let mut rp = ResolvedProjection::for_field(f);
                     rp.def.ordinal = Some((projections.len() as i64 - 1).max(0));
                     projections.push(Rc::new(rp));
                 }
             }
-            // Measure filters not cleanly projected get a column in the child.
+            // Measure filters (including Stage-2/3 mixed ORs) not cleanly projected get a column in the child.
             // A comparison of two measures reads both, from whichever
             // universes hold them, at the merge.
             for f in q.filters.iter().filter(|f| f.is_measure()) {
                 for m in f.fields().filter(|m| m.is_measure() && u.has_field(m.id)) {
-                    let clean = |p: &Rc<ResolvedProjection<'a>>| p.field_id() == Some(m.id) && p.def.decorators.is_empty();
+                    let clean = |p: &Rc<ResolvedProjection<'a>>| {
+                        p.field_id() == Some(m.id) && p.def.decorators.is_empty() && !p.is_filtered() && !p.has_lod()
+                    };
                     let projected = q.projections.iter().any(clean) || (f.is_comparison() && projections.iter().any(clean));
                     if !projected {
+                        projections.push(Rc::new(ResolvedProjection::for_field(m)));
+                    }
+                }
+            }
+            for m in stage_tree_fields(&q.stage2_filters, FieldKind::Measure)
+                .into_iter()
+                .chain(stage_tree_fields(&q.stage3_filters, FieldKind::Measure))
+            {
+                if u.has_field(m.id) {
+                    let clean = |p: &Rc<ResolvedProjection<'a>>| {
+                        p.field_id() == Some(m.id) && p.def.decorators.is_empty() && !p.is_filtered() && !p.has_lod()
+                    };
+                    if !projections.iter().any(clean) {
                         projections.push(Rc::new(ResolvedProjection::for_field(m)));
                     }
                 }
@@ -352,33 +409,90 @@ fn calculation_fields<'a>(semantic: &'a SemanticModel, q: &ResolvedQuery<'a>, ki
     uniq_fields(uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(kind))).collect())
 }
 
-/// Rails `pushable?`: a calculation standing only on dimensions.
-fn pushable<'a>(c: &Rc<ResolvedProjection<'a>>, q: &ResolvedQuery<'a>) -> bool {
-    if !c.is_calculation() || !c.is_dimension() || c.measure_dependent(&q.projections) {
-        return false;
-    }
-    c.def
-        .projection_refs
-        .iter()
-        .all(|r| q.projections.iter().find(|p| p.match_alias(r)).map(|t| !t.is_calculation() && t.is_dimension()).unwrap_or(false))
+/// A `CalcKind::Dimension` calculation pushes into child query/aggregation nodes.
+fn pushable(c: &Rc<ResolvedProjection<'_>>) -> bool {
+    c.is_calculation() && c.is_dimension()
 }
 
-/// Rails `resolvable_in?`: the universe reaches every field the calculation reads.
+/// The universe reaches every field the calculation reads (transitively through
+/// peer `CalcKind::Dimension` calculations).
 fn resolvable_in<'a>(u: &Arc<Base<'a>>, c: &Rc<ResolvedProjection<'a>>, q: &ResolvedQuery<'a>) -> bool {
-    let mut fields: Vec<&Field> = c.field_refs.clone();
-    for r in &c.def.projection_refs {
-        if let Some(f) = q.projections.iter().find(|p| p.match_alias(r)).and_then(|p| p.field) {
-            fields.push(f);
+    fn collect<'a>(c: &ResolvedProjection<'a>, q: &ResolvedQuery<'a>, out: &mut Vec<&'a Field>, seen: &mut Vec<usize>) {
+        if seen.contains(&c.pid) {
+            return;
+        }
+        seen.push(c.pid);
+        out.extend(c.field_refs.iter().copied());
+        for r in &c.def.projection_refs {
+            if let Some(peer) = q.projections.iter().find(|p| p.pid != c.pid && p.match_alias(r)) {
+                if let Some(f) = peer.field {
+                    out.push(f);
+                } else if peer.is_calculation() {
+                    collect(peer, q, out, seen);
+                }
+            }
         }
     }
+    let mut fields = Vec::new();
+    let mut seen = Vec::new();
+    collect(c, q, &mut fields, &mut seen);
     fields.iter().all(|f| u.has_field(f.id))
 }
 
-fn calculations_depend_on_measures(q: &ResolvedQuery) -> bool {
-    q.projections.iter().filter(|p| p.is_calculation()).any(|c| {
-        !c.def.measure_refs.is_empty()
-            || c.def.projection_refs.iter().any(|a| q.projections.iter().any(|p| p.match_alias(a) && p.is_measure()))
-    })
+/// Whether a single-universe query can inline its `PostAgg` calculations directly
+/// into the single `SELECT` (avoiding a redundant `Merge` CTE).
+///
+/// Queries without `PostAgg` calculations always take the single-node path (and
+/// grain/decorator visitors introduce a `Merge` on demand). Queries with a
+/// `PostAgg` calculation inline when no visitor or window requires a `Merge`.
+fn can_inline_single_universe<'a>(
+    q: &ResolvedQuery<'a>,
+    semantic: &'a SemanticModel,
+    u: &Arc<Base<'a>>,
+    measures: &[&'a Field],
+    has_auto_includes: bool,
+) -> bool {
+    if !q.stage2_filters.is_empty() || !q.stage3_filters.is_empty() {
+        return false;
+    }
+    let has_postagg = q.projections.iter().any(|p| p.is_calculation() && p.def.calc_kind == Some(CalcKind::PostAgg));
+    if !has_postagg {
+        return true;
+    }
+    if has_auto_includes {
+        return false;
+    }
+    // Any OVER (...) window inside a calculation requires a Merge.
+    for p in q.projections.iter().filter(|p| p.is_calculation()) {
+        if let Some(sql) = p.def.sql.as_deref() {
+            if zsql_spec::expr::analyze_aggregates(sql, &[], "\"@exp\"").1 {
+                return false;
+            }
+        }
+    }
+    // Any post-aggregation decorator, measure-level segment link, or projection-level
+    // filter requires a Merge (so segment_fork can fork cleanly).
+    for p in &q.projections {
+        if !p.links.is_empty() || p.is_filtered() || p.has_lod() {
+            return false;
+        }
+        if p.def.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Window | DecoratorKind::Contribute | DecoratorKind::Temporalize))
+        {
+            return false;
+        }
+    }
+    // Any measure with semantic grain rules or compound measure references requires a Merge.
+    for m in measures {
+        if m.exclusion_type.is_some() || !m.exclusions.is_empty() || m.inclusions.is_some() || m.snapshot.is_some() {
+            return false;
+        }
+        if let Some(exp) = semantic.expression_for(u.root.id, m.id) {
+            if !exp.measure_ref_ids.is_empty() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Rails `Dag.set_subtrees_and_tables`.
@@ -387,7 +501,14 @@ pub fn set_subtrees<'a>(graph: &mut Graph<'a>, id: usize, semantic: &'a Semantic
     let node = &graph.nodes[id];
     let base = node.universe.clone().expect("query node has a universe");
     let measures = node.measures();
-    let dimensions = node.dimensions();
+    let mut dimensions = node.dimensions();
+    if (node.purpose.is_none() || node.purpose == Some("temporal")) && node.owner.is_none() {
+        for d in stage_tree_fields(&q.stage1_alias_filters, FieldKind::Dimension) {
+            if base.has_field(d.id) && !dimensions.iter().any(|x| x.id == d.id) {
+                dimensions.push(d);
+            }
+        }
+    }
     let sorted = sort_paths_for_max_hints_and_dims(semantic, base, &measures, &dimensions, &q.hints);
     graph.nodes[id].subtrees = prune_to_minimum(sorted, &measures, &dimensions)?;
     Ok(())

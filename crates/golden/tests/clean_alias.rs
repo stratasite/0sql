@@ -16,8 +16,11 @@ fn bigquery_gets_column_names_it_accepts() {
         .unwrap()
         .into_values()
         .flatten()
-        .find(|c| c.variant == Variant::Main && matches!(&c.expected, Expected::Sql { sql } if sql.contains("\"Month(Date)\"")))
-        .expect("a golden case that truncates Date to month");
+        .find(|c| {
+            c.variant == Variant::Main
+                && matches!(&c.expected, Expected::Sql { sql } if sql.contains("\"Month(Date)\"") && !sql.contains("FULL OUTER JOIN"))
+        })
+        .expect("a single-fact golden case that truncates Date to month");
 
     let mut snapshot = fx.snapshot(&case.universe).unwrap();
     for ds in &mut snapshot.datasources {

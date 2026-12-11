@@ -48,6 +48,9 @@ cross_join: "JOIN @relation ON 1=1"
 
 # null handling
 if_null: "NVL(@exp, @when_null)"
+date_sentinel: ""
+order_by_nulls_first: "CASE WHEN @exp IS NULL THEN 0 ELSE 1 END, @exp @dir"
+order_by_nulls_last: "CASE WHEN @exp IS NULL THEN 1 ELSE 0 END, @exp @dir"
 
 # sql output behavior
 temp_table_type: "subquery" # options cte, subquery, temp

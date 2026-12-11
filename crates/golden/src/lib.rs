@@ -181,6 +181,162 @@ impl Fixtures {
 
 // ------------------------------------------------------------- comparison
 
+/// Reversible normalization for the approved Phase 0 NULL-safe join ON clause:
+/// rewrites the exact two-equality form
+/// `COALESCE(L_wrap, c) = COALESCE(R_wrap, c) AND (L IS NULL) = (R IS NULL)`
+/// back to `L = R` strictly on `JOIN ... ON` / continuation `AND` lines (never
+/// inside `WHERE`/`HAVING`), validating both sentinel literals and text-cast types.
+pub fn normalize_null_safe_on(sql: &str) -> String {
+    let mut in_join_on = false;
+    let mut out = Vec::new();
+    for line in sql.lines() {
+        let trimmed = line.trim_start();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.contains("JOIN ") || upper.starts_with("ON ") {
+            in_join_on = true;
+            if upper.starts_with("ON ") {
+                out.push(normalize_null_safe_line(line));
+            } else {
+                out.push(line.to_string());
+            }
+            continue;
+        }
+        if upper.starts_with("WHERE")
+            || upper.starts_with("GROUP BY")
+            || upper.starts_with("HAVING")
+            || upper.starts_with("ORDER BY")
+            || upper.starts_with("SELECT")
+            || upper.starts_with("FROM")
+            || upper.starts_with("LIMIT")
+            || trimmed.starts_with(')')
+        {
+            in_join_on = false;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_join_on {
+            out.push(normalize_null_safe_line(line));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out.join("\n")
+}
+
+fn is_valid_sentinel(s: &str) -> bool {
+    let u = s.trim().to_ascii_uppercase();
+    matches!(u.as_str(), "''" | "0" | "FALSE") || u.contains("1970-01-01")
+}
+
+fn normalize_null_safe_line(line: &str) -> String {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+    let (prefix, body) = if let Some(rest) = trimmed.strip_prefix("ON ") {
+        ("ON ", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("AND ") {
+        ("AND ", rest)
+    } else {
+        return line.to_string();
+    };
+    let (body_no_trailing, trailing) = match body.strip_suffix(" AND") {
+        Some(b) => (b, " AND"),
+        None => (body, ""),
+    };
+    if let Some(plain) = strip_two_equality(body_no_trailing) {
+        format!("{indent}{prefix}{plain}{trailing}")
+    } else {
+        line.to_string()
+    }
+}
+
+fn strip_two_equality(expr: &str) -> Option<String> {
+    let (first, second) = expr.split_once(" AND ")?;
+    let (l_flag, r_flag) = second.split_once(" = ")?;
+    let l = unwrap_is_null_flag(l_flag.trim())?;
+    let r = unwrap_is_null_flag(r_flag.trim())?;
+    let (l_coal, r_coal) = first.split_once(" = ")?;
+    let (l_inner, c1) = split_coalesce_last(l_coal.trim())?;
+    let (r_inner, c2) = split_coalesce_last(r_coal.trim())?;
+    if c1 != c2 || !is_valid_sentinel(c1) {
+        return None;
+    }
+    if !matches_wrapped(l_inner, l) || !matches_wrapped_right(r_inner, r) {
+        return None;
+    }
+    Some(format!("{l} = {r}"))
+}
+
+fn unwrap_is_null_flag(s: &str) -> Option<&str> {
+    if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(" IS NULL)")) {
+        return Some(inner.trim());
+    }
+    if let Some(inner) = s.strip_prefix("CASE WHEN ").and_then(|x| x.strip_suffix(" IS NULL THEN 1 ELSE 0 END")) {
+        return Some(inner.trim());
+    }
+    None
+}
+
+/// Splits `COALESCE(args..., last)` at the top-level last comma.
+fn split_coalesce_last(s: &str) -> Option<(&str, &str)> {
+    let inner = s.strip_prefix("COALESCE(")?.strip_suffix(')')?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut last_comma = None;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                if in_str && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = !in_str;
+            }
+            b'(' if !in_str => depth += 1,
+            b')' if !in_str => depth -= 1,
+            b',' if !in_str && depth == 0 => last_comma = Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    let pos = last_comma?;
+    Some((inner[..pos].trim(), inner[pos + 1..].trim()))
+}
+
+fn strip_text_cast(s: &str) -> Option<&str> {
+    let is_text_ty = |ty: &str| {
+        matches!(ty.trim().to_ascii_uppercase().as_str(), "VARCHAR" | "TEXT" | "STRING" | "CHAR" | "NVARCHAR(MAX)" | "NULLABLE(STRING)")
+    };
+    if let Some(rest) = s.strip_prefix("CAST(").and_then(|x| x.strip_suffix(')')) {
+        if let Some((inner, ty)) = rest.rsplit_once(" AS ") {
+            if is_text_ty(ty) {
+                return Some(inner.trim());
+            }
+        }
+    }
+    if let Some((inner, ty)) = s.rsplit_once("::") {
+        if is_text_ty(ty) {
+            return Some(inner.trim());
+        }
+    }
+    None
+}
+
+fn matches_wrapped(inner: &str, expr: &str) -> bool {
+    inner == expr || strip_text_cast(inner) == Some(expr)
+}
+
+fn matches_wrapped_right(inner: &str, expr: &str) -> bool {
+    if matches_wrapped(inner, expr) {
+        return true;
+    }
+    if let Some(args) = expr.strip_prefix("COALESCE(").and_then(|x| x.strip_suffix(')')) {
+        return inner == args.trim();
+    }
+    false
+}
+
 /// CTE names carry a hash of node identity, which this planner derives from
 /// table uids where Rails uses join row ids. Parity is checked with every
 /// such name replaced by its order of first appearance.
@@ -449,11 +605,12 @@ pub fn run_case_on(planner: &Planner<'_>, dialects: &Dialects, case: &Case) -> R
     Ok(match (&case.expected, plan_case(planner, dialects, case)) {
         (_, Err((class, msg))) if class == "Unimplemented" => Outcome::Unimplemented(msg),
         (Expected::Sql { sql }, Ok(p)) => {
-            if p.sql.trim() == sql.trim() {
+            let got = normalize_null_safe_on(&p.sql);
+            if got.trim() == sql.trim() {
                 Outcome::Pass
-            } else if normalize_cte_names(&p.sql) == normalize_cte_names(sql) {
+            } else if normalize_cte_names(&got) == normalize_cte_names(sql) {
                 Outcome::PassRenamed
-            } else if structural_form(&p.sql) == structural_form(sql) {
+            } else if structural_form(&got) == structural_form(sql) {
                 Outcome::PassReordered
             } else {
                 Outcome::SqlMismatch { got: p.sql }
@@ -484,6 +641,16 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
         snapped the start to its Monday (docs/time-resolution.md 7.2, 7.4)";
     const LIKE_FOR_LIKE: &str = "the prior range is the query's own moved back a year, so a month the query cuts short \
         is cut short a year earlier too; Rails widened the end to the whole month (docs/time-resolution.md 7.2)";
+    const ROW_PUSHDOWN: &str = "Phase 1: max([Net Paid]@m) pushes down to row-grain max(ss_net_paid) instead of \
+        running max() over a 1-row-per-group sum on a grouping Merge (docs/calculations-redesign.md §5)";
+    const ISOLATED_4C: &str = "Phase 1: Rule 4c plans Actives in an isolated 2-stage sub-CTE, removing GROUP BY and \
+        max() wrappers from sibling measures on the root Merge (docs/calculations-redesign.md §5)";
+    const SINGLE_PASS: &str = "Phase 1: single-universe PostAgg calculation without OVER or post-agg decorators inlines \
+        directly into a single SELECT instead of a redundant CTE + Merge (docs/calculations-redesign.md §6)";
+    const NO_GROUPING_MERGE: &str = "Phase 1: identity sum([M]@m) collapses directly to [M]@m and pure-dimension \
+        aggregates lift into child aggregations, removing root Merge GROUP BY and max() hacks (docs/calculations-redesign.md §3.2, §5)";
+    const TOP_N_NULLS_LAST: &str = "Phase 4: global top_n ranking by a nullable aggregate emits explicit NULLS LAST \
+        so NULL-valued dimension groups never steal slot #1 on Postgres/DuckDB/Snowflake (docs/calculations-redesign.md §8.2, §8.3)";
     &[
         ("TemporalizerTest#test_yoy_calc_local_ref#1", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
         ("TemporalizerTest#test_yoy_calc_local_ref#1@dev", "\"d_date\" BETWEEN '2001-01-01'::DATE AND '2001-02-15'::DATE", LIKE_FOR_LIKE),
@@ -493,6 +660,174 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
         ("TemporalizerTest#test_projection_and_date_filter_compound_measure#1@dev", "\"d_date\" >= '2001-12-01'::DATE", SHIFTED),
         ("TemporalizerTest#test_projection_and_date_filter_lower_unit#1", "\"d_date\" >= '2002-04-06'::DATE", SHIFTED),
         ("TemporalizerTest#test_projection_and_date_filter_lower_unit#1@dev", "\"d_date\" >= '2002-04-06'::DATE", SHIFTED),
+        // Phase 1 — Category A: Semantic row-grain pushdown (2 base cases)
+        ("CalculatedQueriesTest#test_aggregation_functions_wrapping_projection_refs#1", "max(T0.\"ss_net_paid\")", ROW_PUSHDOWN),
+        ("CalculatedQueriesTest#test_aggregation_functions_wrapping_projection_refs#1@dev", "max(T0.\"ss_net_paid\")", ROW_PUSHDOWN),
+        (
+            "DecoratedQueriesTest#test_a_windowed_measure_re-aggregates_inside_the_window_when_a_measure_calc_groups_the_merge#1",
+            "max(T0.\"ss_net_paid\")",
+            ROW_PUSHDOWN,
+        ),
+        (
+            "DecoratedQueriesTest#test_a_windowed_measure_re-aggregates_inside_the_window_when_a_measure_calc_groups_the_merge#1@dev",
+            "max(T0.\"ss_net_paid\")",
+            ROW_PUSHDOWN,
+        ),
+        // Phase 1 — Category B: Isolated Rule 4c sub-CTE (1 base case)
+        (
+            "CalculatedQueriesTest#test_a_shared_dimension_in_a_final-pass_calculation_coalesces_across_the_blend#1",
+            ".msr8a51bb0 AS \"Net Paid\"",
+            ISOLATED_4C,
+        ),
+        (
+            "CalculatedQueriesTest#test_a_shared_dimension_in_a_final-pass_calculation_coalesces_across_the_blend#1@dev",
+            ".msr8a51bb0 AS \"Net Paid\"",
+            ISOLATED_4C,
+        ),
+        // Phase 1 — Category C: Single-pass inlined PostAgg (3 base cases)
+        ("CalculatedQueriesTest#test_test_single_query_calculation#1", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_test_single_query_calculation#1@dev", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_measure_calc_only#1", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        ("CalculatedQueriesTest#test_measure_calc_only#1@dev", "sum(T0.\"ws_net_paid\")*2 AS \"2x WPaid\"", SINGLE_PASS),
+        (
+            "CalculatedQueriesTest#test_case_insensitive_projection_reference#1",
+            "sum(T0.\"ws_net_paid\") AS \"Lower Case Ref\"",
+            SINGLE_PASS,
+        ),
+        (
+            "CalculatedQueriesTest#test_case_insensitive_projection_reference#1@dev",
+            "sum(T0.\"ws_net_paid\") AS \"Lower Case Ref\"",
+            SINGLE_PASS,
+        ),
+        // Phase 1 — Category D: Grouping merge & max() hacks removed (10 base cases)
+        (
+            "CalculatedQueriesTest#test_a_window_calculation_over_a_measure_alias_stays_out_of_GROUP_BY#1",
+            "count(distinct T0.\"i_category\")",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "CalculatedQueriesTest#test_a_window_calculation_over_a_measure_alias_stays_out_of_GROUP_BY#1@dev",
+            "count(distinct T0.\"i_category\")",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "CalculatedQueriesTest#test_measure_filter_on_a_grouping_merge_is_aggregated_in_having#1",
+            ".msr501e4a8 AS \"Total WNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "CalculatedQueriesTest#test_measure_filter_on_a_grouping_merge_is_aggregated_in_having#1@dev",
+            ".msr501e4a8 AS \"Total WNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "CalculatedQueriesTest#test_ordering_by_a_measure_on_a_grouping_merge_aggregates_it#1",
+            ".msr49085d0 AS \"Total NP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "CalculatedQueriesTest#test_ordering_by_a_measure_on_a_grouping_merge_aggregates_it#1@dev",
+            ".msr49085d0 AS \"Total NP\"",
+            NO_GROUPING_MERGE,
+        ),
+        ("ContributorTest#test_calculation_with_local_alias_refs#1", ".msr94f25b8 AS \"Local WNP\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_calculation_with_local_alias_refs#1@dev", ".msr94f25b8 AS \"Local WNP\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_contribution_on_calculation#1", ".msr501e4a8 AS \"Web Net Paid\"", NO_GROUPING_MERGE),
+        ("ContributorTest#test_contribution_on_calculation#1@dev", ".msr501e4a8 AS \"Web Net Paid\"", NO_GROUPING_MERGE),
+        (
+            "ContributorTest#test_contribution_total_*_statics_are_not_max-wrapped_under_re-agg#1",
+            ".msrfca1eca*2 AS \"2x WNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "ContributorTest#test_contribution_total_*_statics_are_not_max-wrapped_under_re-agg#1@dev",
+            ".msrfca1eca*2 AS \"2x WNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "ContributorTest#test_exclusion_measure_with_contribution_and_measure_calc_under_re-agg#1",
+            ".msre6c39c4 AS \"Grand Total Sales\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "ContributorTest#test_exclusion_measure_with_contribution_and_measure_calc_under_re-agg#1@dev",
+            ".msre6c39c4 AS \"Grand Total Sales\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "DecoratedQueriesTest#test_windowing_a_measure_calculation_on_a_grouped_merge_does_not_re-aggregate_its_argument#1",
+            "sum(A0.msr8a51bb0 * 2) OVER",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "DecoratedQueriesTest#test_windowing_a_measure_calculation_on_a_grouped_merge_does_not_re-aggregate_its_argument#1@dev",
+            "sum(A0.msr8a51bb0 * 2) OVER",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "SegmentTest#test_expressions_read_the_unsegmented_copy_when_a_twin_is_segmented#1",
+            ".msr0df3d28 * 2 AS \"DoubleNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "SegmentTest#test_expressions_read_the_unsegmented_copy_when_a_twin_is_segmented#1@dev",
+            ".msr0df3d28 * 2 AS \"DoubleNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "TemporalizerTest#test_yoy_measure_is_max-wrapped_when_peer_measure_calc_forces_re-agg#1",
+            ".msref303c1*2 AS \"2x WNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        (
+            "TemporalizerTest#test_yoy_measure_is_max-wrapped_when_peer_measure_calc_forces_re-agg#1@dev",
+            ".msref303c1*2 AS \"2x WNP\"",
+            NO_GROUPING_MERGE,
+        ),
+        // Phase 4 — Global top_n NULLS LAST on nullable aggregates (6 base cases / 11 with @dev)
+        ("TopNTest#test_top_n_with_measure_specified#1", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        ("TopNTest#test_top_n_with_measure_specified#1@dev", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        (
+            "TopNTest#test_top_n_on_product_name_by_store_net_profit_across_multiple_fact_tables#1",
+            "sum(T0.\"ss_net_profit\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
+        (
+            "TopNTest#test_top_n_on_product_name_by_store_net_profit_across_multiple_fact_tables#1@dev",
+            "sum(T0.\"ss_net_profit\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
+        (
+            "SegmentTest#test_a_segment_and_a_foreign-dimension_ranking_intersect_independently#1",
+            "sum(T0.\"ws_net_paid\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
+        (
+            "SegmentTest#test_a_segment_and_a_foreign-dimension_ranking_intersect_independently#1@dev",
+            "sum(T0.\"ws_net_paid\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
+        (
+            "SegmentTest#test_top_n_criteria_inside_a_segment_rank_its_population#1",
+            "sum(T0.\"ws_net_paid\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
+        (
+            "SegmentTest#test_top_n_criteria_inside_a_segment_rank_its_population#1@dev",
+            "sum(T0.\"ws_net_paid\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
+        ("SegmentTest#test_top_n_ranks_globally_and_intersects_the_segment#1", "sum(T0.\"ws_net_paid\") desc NULLS LAST", TOP_N_NULLS_LAST),
+        (
+            "SegmentTest#test_top_n_ranks_globally_and_intersects_the_segment#1@dev",
+            "sum(T0.\"ws_net_paid\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
+        (
+            "ZsqlRegressionsTest#test_snapshot_top_n_ranks_at_the_snapshot#1",
+            "sum(T0.\"inv_quantity_on_hand\") desc NULLS LAST",
+            TOP_N_NULLS_LAST,
+        ),
     ]
 };
 
@@ -682,5 +1017,38 @@ mod known_tests {
         assert!(matches!(known(id, Outcome::Pass), Outcome::NoLongerDiffers), "matching the golden again fails");
         assert!(!Outcome::NoLongerDiffers.passed());
         assert!(matches!(known("not-listed", Outcome::Pass), Outcome::Pass));
+    }
+
+    #[test]
+    fn null_safe_on_normalization_rewrites_only_exact_two_equality_shape() {
+        assert_eq!(
+            normalize_null_safe_on(
+                "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"
+            ),
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON A1.dim = A0.dim"
+        );
+        assert_eq!(
+            normalize_null_safe_on(
+                "\tFULL OUTER JOIN ag2 A2\n\t\tAND COALESCE(A2.dim, '1970-01-01'::DATE) = COALESCE(A0.dim, A1.dim, '1970-01-01'::DATE) AND (A2.dim IS NULL) = (COALESCE(A0.dim, A1.dim) IS NULL)"
+            ),
+            "\tFULL OUTER JOIN ag2 A2\n\t\tAND A2.dim = COALESCE(A0.dim, A1.dim)"
+        );
+        assert_eq!(
+            normalize_null_safe_on(
+                "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim::VARCHAR, '') = COALESCE(A0.dim::VARCHAR, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)"
+            ),
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON A1.dim = A0.dim"
+        );
+        // Mismatched sentinels, unknown sentinels, bogus casts, and WHERE lines must not normalize.
+        let bad = "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim, '') = COALESCE(A0.dim, 'x') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(bad), bad);
+        let bad_sentinel =
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(A1.dim, 'bogus') = COALESCE(A0.dim, 'bogus') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(bad_sentinel), bad_sentinel);
+        let bad_cast =
+            "\tFULL OUTER JOIN ag1 A1\n\t\tON COALESCE(CAST(A1.dim AS INT), '') = COALESCE(CAST(A0.dim AS INT), '') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(bad_cast), bad_cast);
+        let in_where = "WHERE\n\t1 = 1\n\tAND COALESCE(A1.dim, '') = COALESCE(A0.dim, '') AND (A1.dim IS NULL) = (A0.dim IS NULL)";
+        assert_eq!(normalize_null_safe_on(in_where), in_where);
     }
 }

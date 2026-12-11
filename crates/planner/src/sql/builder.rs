@@ -7,7 +7,7 @@ pub struct Builder {
     pub groupings: Vec<String>,
     pub where_clauses: Vec<String>,
     pub having_clauses: Vec<String>,
-    pub order_by: Vec<(String, String)>,
+    pub order_by: Vec<String>,
     pub from: Vec<String>,
 }
 
@@ -42,7 +42,12 @@ impl Builder {
     }
 
     pub fn order(&mut self, column: String, direction: &str) -> &mut Self {
-        self.order_by.push((column, direction.to_string()));
+        self.order_by.push(format!("{column} {direction}"));
+        self
+    }
+
+    pub fn order_raw(&mut self, term: String) -> &mut Self {
+        self.order_by.push(term);
         self
     }
 
@@ -61,7 +66,7 @@ impl Builder {
         }
         if !self.order_by.is_empty() {
             q.push_str("\nORDER BY");
-            let parts: Vec<String> = self.order_by.iter().map(|(c, d)| format!("\n\t{c} {d}")).collect();
+            let parts: Vec<String> = self.order_by.iter().map(|t| format!("\n\t{t}")).collect();
             q.push_str(&parts.join(", "));
         }
         q

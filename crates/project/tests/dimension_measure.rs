@@ -105,7 +105,7 @@ fn a_segment_applies_to_a_dimension_measure_by_its_alias() {
 }
 
 #[test]
-fn a_grouping_merge_reads_a_hosted_dimension_measure_as_a_column() {
+fn a_multi_fact_ratio_keeps_hosted_dimension_measure_unwrapped_without_grouping_merge() {
     let sql = plan(serde_json::json!({
         "projections": [
             {"field": "item category"},
@@ -116,14 +116,13 @@ fn a_grouping_merge_reads_a_hosted_dimension_measure_as_a_column() {
         ]
     }))
     .unwrap();
-    // One node counts the customers, grouped by the category alone; the
-    // merge joins on the category alone and re-reads the count under its
-    // own GROUP BY.
+    // One node counts the customers, grouped by the category alone; identity
+    // `sum([M])` collapses so the merge is non-grouping with zero `max(...)` hacks.
     assert_eq!(sql.matches("count(distinct").count(), 1, "{sql}");
     assert!(!sql.contains("c_customer_id\" AS"), "the customer is never a column:\n{sql}");
     let merge = sql.rsplit("\n)\nSELECT").next().unwrap();
-    assert!(merge.lines().any(|l| l.trim_start().starts_with("max(") && l.contains("AS \"Customers\"")), "{sql}");
-    assert!(merge.contains("GROUP BY"), "{sql}");
+    assert!(!merge.contains("max("), "no max() hack on root merge:\n{sql}");
+    assert!(!merge.contains("GROUP BY"), "no GROUP BY on root merge:\n{sql}");
 }
 
 #[test]
@@ -201,9 +200,9 @@ fn a_window_over_a_dimension_measure_runs_over_its_column_at_the_merge() {
 }
 
 #[test]
-fn a_dimension_used_beside_a_measure_stays_a_final_pass_calculation() {
-    // The dimension is read row by row next to a measure, so this is not
-    // a dimension measure and the planner still evaluates it at the merge.
+fn a_cross_fact_entity_count_plans_in_an_isolated_auto_include_cte() {
+    // Rule 4c isolates the cross-fact predicate over [Item Category] in its own
+    // re-aggregation CTE so sibling measures on the root Merge are never max()-wrapped.
     let sql = plan(serde_json::json!({
         "projections": [
             {"field": "item category"},
@@ -214,66 +213,58 @@ fn a_dimension_used_beside_a_measure_stays_a_final_pass_calculation() {
         ]
     }))
     .unwrap();
+    assert!(sql.contains("count(distinct case when"), "{sql}");
     let merge = sql.rsplit("\n)\nSELECT").next().unwrap();
-    assert!(merge.contains("count(distinct case when"), "{sql}");
+    assert!(!merge.contains("max("), "sibling measures are not max-wrapped:\n{sql}");
+    assert!(!merge.contains("GROUP BY"), "root merge is non-grouping:\n{sql}");
 }
 
 #[test]
-fn a_measure_inside_an_aggregate_over_an_unprojected_dimension_is_refused() {
-    // The measure would have to be totalled per customer before the count,
-    // and nothing plans that; the old plan folded the customer into every
-    // node and took a max of the measures beside it.
-    let err = plan(serde_json::json!({
+fn a_measure_inside_an_aggregate_over_an_unprojected_dimension_auto_includes_entity_grain() {
+    // Rule 4c: measure in predicate with entity dim [Customer ID] in target
+    // auto-plans an isolated 2-stage CTE at (query_dims ∪ Customer ID).
+    let sql = plan(serde_json::json!({
         "projections": [
             {"field": "store net paid"},
             {"calculation": true, "alias": "Big spenders", "data_type": "integer",
              "sql": "count(distinct case when [Store Net Paid]@m > 100 then [Customer ID]@d end)"}
         ]
     }))
-    .unwrap_err();
-    assert!(
-        err.contains("\"Big spenders\"") && err.contains("Store Net Paid") && err.contains("inside an aggregate over Customer ID"),
-        "{err}"
-    );
-    assert!(err.contains("segment keyed on Customer ID"), "{err}");
+    .unwrap();
+    assert!(sql.contains("GROUP BY\n\tT1.\"c_customer_id\""), "inner CTE groups by Customer ID:\n{sql}");
+    assert!(sql.contains("count(distinct case when") || sql.contains("count(distinct CASE WHEN"), "{sql}");
+    let root = sql.rsplit("\n)\nSELECT").next().unwrap();
+    assert!(!root.contains("max("), "sibling Store Net Paid is not max-wrapped:\n{sql}");
 }
 
 #[test]
-fn the_same_refusal_reaches_a_measure_read_by_its_alias() {
-    let err = plan(serde_json::json!({
+fn auto_include_also_works_when_measure_is_read_by_its_alias() {
+    let sql = plan(serde_json::json!({
         "projections": [
             {"field": "store net paid", "alias": "Paid"},
             {"calculation": true, "alias": "Big spenders", "data_type": "integer",
              "sql": "count(distinct case when [Paid] > 100 then [Customer ID]@d end)"}
         ]
     }))
-    .unwrap_err();
-    assert!(err.contains("inside an aggregate over Customer ID"), "{err}");
+    .unwrap();
+    assert!(sql.contains("GROUP BY\n\tT1.\"c_customer_id\""), "{sql}");
+    assert!(sql.contains("AS \"Big spenders\""), "{sql}");
 }
 
 #[test]
-fn a_measure_beside_an_aggregate_over_an_unprojected_dimension_is_refused_with_the_way_to_write_it() {
-    let err = plan(serde_json::json!({
+fn a_measure_beside_an_aggregate_over_an_unprojected_dimension_decomposes_per_call() {
+    // Per-call decomposition lifts `count(distinct [Customer ID]@d)` and
+    // collapses `sum([Store Net Paid]@m)` directly in one query.
+    let sql = plan(serde_json::json!({
         "projections": [
             {"field": "store net paid"},
             {"calculation": true, "alias": "Per customer", "sql": "sum([Store Net Paid]@m) / count(distinct [Customer ID]@d)"}
         ]
     }))
-    .unwrap_err();
-    assert!(err.contains("\"Per customer\"") && err.contains("a calculation of its own") && err.contains("by its alias"), "{err}");
-
-    // What the message says to write plans, and keeps the measure a sum.
-    let sql = plan(serde_json::json!({
-        "projections": [
-            {"field": "item category"},
-            {"field": "store net paid"},
-            customers(),
-            {"calculation": true, "alias": "Per customer", "sql": "sum([Store Net Paid]@m) / sum([Customers])"}
-        ]
-    }))
     .unwrap();
-    assert!(!sql.contains("c_customer_id\" AS"), "the customer is never a column:\n{sql}");
-    assert!(sql.lines().any(|l| l.contains(" / ") && l.contains("AS \"Per customer\"")), "{sql}");
+    assert!(sql.contains("count(distinct T1.\"c_customer_id\")"), "{sql}");
+    assert!(sql.contains("AS \"Per customer\""), "{sql}");
+    assert!(!sql.contains("GROUP BY"), "{sql}");
 }
 
 #[test]
@@ -362,18 +353,19 @@ fn a_dimension_projected_only_truncated_is_still_aggregated_as_a_measure() {
 }
 
 #[test]
-fn a_measure_inside_an_aggregate_over_a_truncated_dimension_is_refused_but_a_window_order_is_not() {
+fn a_measure_inside_an_aggregate_over_a_truncated_dimension_auto_includes_raw_date() {
     let month = serde_json::json!({"field": "date", "decorators": [{"type": "truncate", "grain": "month"}]});
-    let err = plan(serde_json::json!({
+    let sql = plan(serde_json::json!({
         "projections": [
-            month,
+            month.clone(),
             {"field": "store net paid"},
             {"calculation": true, "alias": "Good days", "data_type": "integer",
              "sql": "count(distinct case when [Store Net Paid]@m > 0 then [Date]@d end)"}
         ]
     }))
-    .unwrap_err();
-    assert!(err.contains("inside an aggregate over Date"), "{err}");
+    .unwrap();
+    assert!(sql.contains("AS \"Good days\""), "{sql}");
+    assert!(sql.contains("T1.\"d_date\""), "inner CTE includes raw Date grain:\n{sql}");
 
     // Outside an aggregate the reference is the projected column's value.
     let sql = plan(serde_json::json!({
@@ -386,6 +378,7 @@ fn a_measure_inside_an_aggregate_over_a_truncated_dimension_is_refused_but_a_win
     }))
     .unwrap();
     assert!(sql.contains("AS \"Change\""), "{sql}");
+    assert!(sql.contains("max(T0.\"ss_net_paid\")"), "max([Store Net Paid]) pushes down:\n{sql}");
 }
 
 /// What explore offers for the spec, as (dimension uids, measure uids).

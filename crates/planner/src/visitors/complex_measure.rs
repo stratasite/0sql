@@ -40,7 +40,7 @@ pub fn run<'a>(
     Ok(())
 }
 
-use crate::visitors::segmentation::{component_links, node_signature, signature, Signature};
+use crate::visitors::segmentation::{component_links, signature, Signature};
 use std::collections::HashMap;
 
 /// One field must never aggregate under two segment signatures.
@@ -199,7 +199,9 @@ fn setup_merge_node<'a>(
     let exp = graph.nodes[id].expression(semantic, component.field())?;
     let key = match component {
         Component::Filter(f) => RefKey::Field(f.field.id),
-        Component::Proj(p) if !p.is_calculation() => RefKey::Field(p.field.expect("field").id),
+        Component::Proj(p) if !p.is_calculation() && !p.is_filtered() && component_links(p).is_empty() => {
+            RefKey::Field(p.field.expect("field").id)
+        }
         Component::Proj(p) => RefKey::Proj(p.pid),
     };
     graph.nodes[merge].field_refs.insert(
@@ -231,7 +233,7 @@ fn has_clean_projected_measure(node: &Node, measure_id: i64) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn create_non_local_measure_graph<'a>(
     graph: &mut Graph<'a>,
-    _id: NodeId,
+    id: NodeId,
     merge: NodeId,
     semantic: &'a SemanticModel,
     universes: &Universes<'a>,
@@ -240,10 +242,15 @@ fn create_non_local_measure_graph<'a>(
     component: &Component<'a>,
     measures: Vec<&'a Field>,
 ) -> Result<()> {
+    let node_sliced = !crate::visitors::segmentation::node_slice_signature(&graph.nodes[id]).is_empty();
     let mut stack: Vec<&'a Field> = Vec::new();
     for m in measures {
-        if let Some(agg) = build_from_existing_agg(graph, m) {
-            graph.add_edge(agg, merge);
+        if node_sliced {
+            stack.push(m);
+        } else if let Some(agg) = build_from_existing_agg(graph, m) {
+            if !graph.nodes[merge].inputs.contains(&agg) {
+                graph.add_edge(agg, merge);
+            }
         } else {
             stack.push(m);
         }
@@ -253,36 +260,61 @@ fn create_non_local_measure_graph<'a>(
     }
 
     // The sub-query: the main query's dimensions (same records) plus the
-    // missing measures, with the main query's dimension filters and any
-    // filter on the component's own field lent to it.
+    // missing measures, inheriting the slice's dimension filters / filter_tree / extra_where
+    // when the source node was forked for a filtered measure.
     let mut projections: Vec<Rc<ResolvedProjection<'a>>> = q.all_projections().into_iter().filter(|p| p.is_dimension()).collect();
     for m in stack {
         let mut rp = ResolvedProjection::for_field(m);
         rp.def.ordinal = Some(projections.len() as i64);
         projections.push(Rc::new(rp));
     }
-    let filters: Vec<Rc<ResolvedFilter<'a>>> = q
-        .filters
-        .iter()
-        .filter(|f| f.is_dimension())
-        .chain(q.filters.iter().filter(|f| f.field.id == component.field().id && !f.is_comparison()))
-        .cloned()
-        .collect();
+    let (filters, tree, extra_where) = if node_sliced {
+        let fs: Vec<Rc<ResolvedFilter<'a>>> =
+            graph.nodes[id].filters.iter().filter(|f| f.is_dimension()).map(|f| f.filter.clone()).collect();
+        let fids: Vec<usize> = fs.iter().map(|f| f.fid).collect();
+        let tr = graph.nodes[id]
+            .filter_tree
+            .clone()
+            .unwrap_or_else(|| FilledTree::Group("and".into(), fids.iter().map(|&fid| FilledTree::Leaf(fid)).collect()));
+        (fs, tr, graph.nodes[id].extra_where.clone())
+    } else {
+        let fs: Vec<Rc<ResolvedFilter<'a>>> = q
+            .filters
+            .iter()
+            .filter(|f| f.is_dimension())
+            .chain(q.filters.iter().filter(|f| f.field.id == component.field().id && !f.is_comparison()))
+            .cloned()
+            .collect();
+        let tr = FilledTree::Group("and".into(), fs.iter().map(|f| FilledTree::Leaf(f.fid)).collect());
+        (fs, tr, vec![])
+    };
     let name = format!("{}-subgraph", q.def.name.clone().unwrap_or_default());
     let sub = ResolvedQuery {
         def: zsql_spec::Query::planner_sub(name),
         projections,
         filters: filters.clone(),
         hints: vec![],
-        tree: FilledTree::Group("and".into(), filters.iter().map(|f| FilledTree::Leaf(f.fid)).collect()),
+        tree: tree.clone(),
         extras: Default::default(),
         internal: Default::default(),
         segments: vec![],
+        stage1_alias_filters: vec![],
+        stage2_filters: vec![],
+        stage3_filters: vec![],
     };
     let opts = Options { auto_level_dims: true, datasource: Some(graph.datasource), ..Default::default() };
     let mut sub_graph = resolver::resolve_with(semantic, universes, dialects, &sub, &opts)?;
     // Sub-plans carry no db settings, but render inside the main graph.
     sub_graph.dialect = graph.dialect.clone();
+    if node_sliced {
+        for sid in sub_graph.post_order() {
+            if sub_graph.nodes[sid].kind == NodeKind::Aggregation {
+                sub_graph.nodes[sid].filter_tree = Some(tree.clone());
+                sub_graph.nodes[sid].extra_where.extend(extra_where.clone());
+                crate::resolver::set_subtrees(&mut sub_graph, sid, semantic, &sub)?;
+            }
+        }
+    }
     run(&mut sub_graph, semantic, universes, dialects, &sub)?;
     let sub_root = graph.import(sub_graph);
     graph.add_edge(sub_root, merge);
@@ -327,6 +359,9 @@ fn create_segmented_component_graph<'a>(
         extras: Default::default(),
         internal: Default::default(),
         segments: vec![],
+        stage1_alias_filters: vec![],
+        stage2_filters: vec![],
+        stage3_filters: vec![],
     };
     let mut required: Vec<&Field> = q.query_level_key_dimensions();
     for (sid, _) in component_links(component) {
@@ -366,7 +401,7 @@ fn build_from_existing_agg<'a>(graph: &mut Graph<'a>, measure: &'a Field) -> Opt
         .live()
         .find(|n| {
             !(n.id == root && n.is_merge())
-                && node_signature(n).is_empty()
+                && crate::visitors::segmentation::node_slice_signature(n).is_empty()
                 && (n.projections.iter().any(|p| p.field().map(|f| f.id == measure.id).unwrap_or(false) && p.decorators().is_empty())
                     || (n.is_agg() && n.universe.as_ref().map(|u| u.has_measure(measure.id)).unwrap_or(false)))
         })?

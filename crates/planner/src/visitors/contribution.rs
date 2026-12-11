@@ -2,7 +2,7 @@
 //! divides itself by the same measure aggregated over the partition the
 //! decorator names, computed in a sibling node.
 
-use crate::dag::{Filtered, Graph, MultiExpr, NodeId, NodeKind, Projected, Reference};
+use crate::dag::{Entity, Filtered, Graph, MultiExpr, NodeId, NodeKind, Projected, Reference};
 use crate::resolved::{ResolvedFilter, ResolvedProjection, ResolvedQuery};
 use crate::sql::expr::entity_gsub;
 use crate::visitors::alias::SKIP_ALIAS_PREFIX;
@@ -29,6 +29,12 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
     }
     for mp in measures {
         let r = graph.nodes[node].get_ref(mp.proj.pid, mp.proj.field_id()).cloned();
+        if let Some(Reference::Node { entity: Entity::Proj(re_calc), node: re_agg }) = r.clone() {
+            if graph.nodes[re_agg].purpose == Some("lod_include") {
+                process_lod_include(graph, semantic, q, &mp, re_agg, re_calc)?;
+                continue;
+            }
+        }
         if mp.is_calculation() {
             process_calculation(graph, semantic, q, &mp)?;
         } else if let Some(Reference::Multi { expression: Some(MultiExpr::Semantic(exp)), .. }) = r {
@@ -64,14 +70,75 @@ fn process_table<'a>(
         graph.add_edge(agg, merge);
     }
     let field = mp.field().expect("measure field");
-    let total = total_calculation(graph, semantic, q, field, &c)?;
-    let sql = format!("[{}]@m / ([{}]*1.00)", field.name, total.alias());
+    let total = total_calculation(graph, semantic, q, field, &c, Some(agg))?;
+    let sql = if mp.proj.is_filtered() {
+        format!("[{}] / ([{}]*1.00)", mp.alias, total.alias())
+    } else {
+        format!("[{}]@m / ([{}]*1.00)", field.name, total.alias())
+    };
     let mut final_calc = (*q.static_calc(semantic, &mp.alias, &sql)).clone_shallow();
     final_calc.set_source(Some(mp.proj.clone()));
     final_calc.def.decorators = other_decorators(mp);
     final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
+    Ok(())
+}
+
+/// Share-of-total (`contribute`) over a `lod: include` or Rule 4c `auto_include` projection:
+/// sums the rolled-up `lod_include` output across `denominator_dimensions` in a sibling Merge CTE.
+fn process_lod_include<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    mp: &Projected<'a>,
+    re_agg: NodeId,
+    re_calc: Rc<ResolvedProjection<'a>>,
+) -> Result<()> {
+    let c = contributor(mp);
+    let root = graph.root();
+    let denom_dims = denominator_dimensions(&c, q);
+    let denom_alias = format!("__contrib_{}", mp.proj.def.reference);
+    let denom_sql = format!("sum([{}])", re_calc.alias());
+    let mut denom_calc = (*q.static_calc(semantic, &denom_alias, &denom_sql)).clone_shallow();
+    denom_calc.def.calculation_data_type = Some("decimal".into());
+    let denom_calc = Rc::new(denom_calc);
+
+    let mut denom_projs = denom_dims.clone();
+    denom_projs.push(denom_calc.clone());
+    let mut denom_node = crate::dag::Node::merge(denom_projs, vec![], graph.dialect.final_pass_measure_join_type().to_string());
+    denom_node.should_group_by = Some(!denom_dims.is_empty());
+    denom_node.purpose = Some("lod_contrib_denom");
+    let denom_id = graph.add_node(denom_node);
+    graph.add_edge(re_agg, denom_id);
+    graph.nodes[denom_id].field_refs.insert(
+        crate::dag::RefKey::Proj(denom_calc.pid),
+        Reference::Multi {
+            entity: Entity::Proj(denom_calc.clone()),
+            expression: Some(MultiExpr::Calc(denom_calc.clone())),
+            sources: vec![Reference::Node { entity: Entity::Proj(re_calc.clone()), node: re_agg }],
+        },
+    );
+    graph.add_edge(denom_id, root);
+
+    let ratio_sql = format!("[{}] / ([{}]*1.00)", re_calc.alias(), denom_alias);
+    let mut final_calc = (*q.static_calc(semantic, &mp.alias, &ratio_sql)).clone_shallow();
+    final_calc.set_source(Some(mp.proj.clone()));
+    final_calc.def.decorators = other_decorators(mp);
+    final_calc.def.order_by = mp.proj.def.order_by;
+    let final_calc = Rc::new(final_calc);
+    graph.nodes[root].field_refs.insert(
+        crate::dag::RefKey::Proj(final_calc.pid),
+        Reference::Multi {
+            entity: Entity::Proj(final_calc.clone()),
+            expression: Some(MultiExpr::Calc(final_calc.clone())),
+            sources: vec![
+                Reference::Node { entity: Entity::Proj(re_calc), node: re_agg },
+                Reference::Node { entity: Entity::Proj(denom_calc), node: denom_id },
+            ],
+        },
+    );
+    graph.nodes[root].replace_projection(mp.proj.pid, final_calc);
     Ok(())
 }
 
@@ -92,7 +159,7 @@ fn process_compound<'a>(
     }
     let mut denominator = numerator.clone();
     for m in refs.iter().filter(|f| f.is_measure()) {
-        let total = total_calculation(graph, semantic, q, m, &c)?;
+        let total = total_calculation(graph, semantic, q, m, &c, None)?;
         denominator = entity_gsub(&denominator, &m.name, &format!("[{}]", total.alias()));
     }
     let sql = format!("({}) / \n\t\t({})*1.00", numerator, denominator);
@@ -135,7 +202,12 @@ fn update_denominator_projection_refs<'a>(
     let Some(pj) = graph.nodes[merge].projections.iter().find(|p| p.proj.match_alias(alias)).cloned() else { return Ok(sql.to_string()) };
     let mut out = sql.to_string();
     if !pj.is_calculation() && pj.is_measure() && pj.proj.pid != parent.pid {
-        let total = total_calculation(graph, semantic, q, pj.field().expect("field"), c)?;
+        let pj_agg = if pj.proj.is_filtered() {
+            graph.live().find(|n| n.kind == NodeKind::Aggregation && n.has_proj(pj.proj.pid) && n.purpose.is_none()).map(|n| n.id)
+        } else {
+            None
+        };
+        let total = total_calculation(graph, semantic, q, pj.field().expect("field"), c, pj_agg)?;
         out = entity_gsub(&out, &pj.proj.alias(), &format!("[{}]", total.alias()));
     } else if pj.is_calculation() && pj.proj.pid != parent.pid {
         // The referenced calculation's own formula, totalled, goes in for
@@ -162,7 +234,7 @@ fn update_denominator_fields<'a>(
 ) -> Result<String> {
     let mut out = sql.to_string();
     for m in calc.field_refs.iter().filter(|f| f.is_measure()) {
-        let total = total_calculation(graph, semantic, q, m, c)?;
+        let total = total_calculation(graph, semantic, q, m, c, None)?;
         out = entity_gsub(&out, &m.name, &format!("[{}]", total.alias()));
     }
     Ok(out)
@@ -179,11 +251,26 @@ fn total_calculation<'a>(
     q: &ResolvedQuery<'a>,
     measure: &'a Field,
     c: &Decorator,
+    agg: Option<NodeId>,
 ) -> Result<Rc<ResolvedProjection<'a>>> {
-    let agg = graph.live().find(|n| n.kind == NodeKind::Aggregation && n.has_field(measure.id)).map(|n| n.id);
-    let agg = agg.ok_or_else(|| Error::Resolution(format!("No aggregation node holds {}", measure.name)))?;
+    let agg = match agg {
+        Some(a) => a,
+        None => graph
+            .live()
+            .find(|n| {
+                n.kind == NodeKind::Aggregation
+                    && n.has_field(measure.id)
+                    && crate::visitors::segmentation::node_slice_signature(n).is_empty()
+            })
+            .or_else(|| graph.live().find(|n| n.kind == NodeKind::Aggregation && n.has_field(measure.id)))
+            .map(|n| n.id)
+            .ok_or_else(|| Error::Resolution(format!("No aggregation node holds {}", measure.name)))?,
+    };
+    let slice_sig = crate::visitors::segmentation::node_slice_signature(&graph.nodes[agg]);
     let total_node = find_or_create_total_node(graph, semantic, q, measure, c, agg)?;
-    let alias = digest(&measure.name, "total_");
+    let digest_key =
+        if slice_sig.filter_key.is_empty() { measure.name.clone() } else { format!("{}|{}", measure.name, slice_sig.filter_key) };
+    let alias = digest(&digest_key, "total_");
     if let Some(existing) = graph.nodes[total_node].projections.iter().find(|p| p.is_calculation() && p.proj.match_alias(&alias)) {
         return Ok(existing.proj.clone());
     }
@@ -205,10 +292,37 @@ fn find_or_create_total_node<'a>(
     agg: NodeId,
 ) -> Result<NodeId> {
     let dims: Vec<Rc<ResolvedProjection<'a>>> = denominator_dimensions(c, q);
-    let filters: Vec<Rc<ResolvedFilter<'a>>> = denominator_filters(c, q, measure);
+    let q_denom_filters: Vec<Rc<ResolvedFilter<'a>>> = denominator_filters(c, q, measure);
     let dims_w: Vec<Projected<'a>> = dims.iter().cloned().map(Projected::new).collect();
-    let filters_w: Vec<Filtered<'a>> = filters.iter().cloned().map(Filtered::new).collect();
-    let signature = crate::visitors::segmentation::node_signature(&graph.nodes[agg]);
+    let slice_sig = crate::visitors::segmentation::node_slice_signature(&graph.nodes[agg]);
+    let slice_f = if slice_sig.has_filters() {
+        graph.nodes[agg]
+            .projections
+            .iter()
+            .filter(|p| p.is_measure())
+            .find_map(|p| crate::visitors::segmentation::component_filters(&p.proj))
+    } else {
+        None
+    };
+
+    let (filters, filters_w, eff_tree, eff_extra_where) = match &slice_f {
+        Some(sf) => {
+            let q_dim_w: Vec<Filtered<'a>> = q_denom_filters.iter().filter(|f| f.is_dimension()).cloned().map(Filtered::new).collect();
+            let q_msr_w: Vec<Filtered<'a>> = q_denom_filters.iter().filter(|f| f.is_measure()).cloned().map(Filtered::new).collect();
+            let q_dim_fids: Vec<usize> = q_dim_w.iter().map(|f| f.fid()).collect();
+            let q_dim_tree = crate::visitors::segment_fork::prune_filled_tree(&q.tree, &q_dim_fids)
+                .unwrap_or_else(|| crate::resolved::FilledTree::Group("and".into(), vec![]));
+            let (mut eff_w, eff_t, eff_ew) = crate::visitors::segment_fork::build_effective_slice_filters(&q_dim_w, &q_dim_tree, sf);
+            eff_w.extend(q_msr_w);
+            let eff_r: Vec<Rc<ResolvedFilter<'a>>> = eff_w.iter().map(|f| f.filter.clone()).collect();
+            (eff_r, eff_w, eff_t, eff_ew)
+        }
+        None => {
+            let fw: Vec<Filtered<'a>> = q_denom_filters.iter().cloned().map(Filtered::new).collect();
+            (q_denom_filters, fw, None, vec![])
+        }
+    };
+
     let found = graph
         .live()
         .find(|n| {
@@ -216,7 +330,7 @@ fn find_or_create_total_node<'a>(
                 && n.kind == NodeKind::Aggregation
                 && n.universe.as_ref().map(|u| u.has_measure(measure.id)).unwrap_or(false)
                 && dimensionally_equivalent(n, &dims_w, &filters_w)
-                && crate::visitors::segmentation::node_signature(n) == signature
+                && crate::visitors::segmentation::node_slice_signature(n) == slice_sig
                 && n.purpose.is_none()
         })
         .map(|n| n.id);
@@ -226,12 +340,29 @@ fn find_or_create_total_node<'a>(
     let base = graph.nodes[agg].universe.clone().expect("agg universe");
     let root = graph.root();
     let total = create_agg_node(graph, semantic, q, base, dims, filters)?;
+    if eff_tree.is_some() || !eff_extra_where.is_empty() {
+        graph.nodes[total].filter_tree = eff_tree;
+        graph.nodes[total].extra_where.extend(eff_extra_where);
+        crate::resolver::set_subtrees(graph, total, semantic, q)?;
+    }
     graph.add_edge(total, root);
     for input in graph.nodes[agg].inputs.clone() {
         match graph.nodes[agg].strategies.iter().find(|s| s.node == input).cloned() {
             Some(s) => graph.add_strategy_edge(s, total),
             None => graph.add_edge(input, total),
         }
+    }
+    // Preserve `lod: fixed` entity-join `field_refs` (e.g. `Spend Tier`) when the
+    // denominator groups by a `LodEntityJoin` dimension.
+    let strat_nodes: Vec<NodeId> = graph.nodes[agg].strategies.iter().map(|s| s.node).collect();
+    let entity_refs: Vec<(crate::dag::RefKey, Reference<'a>)> = graph.nodes[agg]
+        .field_refs
+        .iter()
+        .filter(|(_, r)| matches!(r, Reference::Node { node, .. } if strat_nodes.contains(node)))
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    for (k, v) in entity_refs {
+        graph.nodes[total].field_refs.insert(k, v);
     }
     Ok(total)
 }
@@ -242,7 +373,18 @@ fn denominator_dimensions<'a>(c: &Decorator, q: &ResolvedQuery<'a>) -> Vec<Rc<Re
     let refs = c.strs("partition_refs");
     let auto = c.is_null("partition_refs") || refs.iter().any(|r| r == "-1");
     if !auto {
-        return dims.into_iter().filter(|p| p.def.field_uid.as_ref().map(|u| refs.contains(u)).unwrap_or(false)).collect();
+        return dims
+            .into_iter()
+            .filter(|p| {
+                refs.iter().any(|r| {
+                    if let Some(pref) = r.strip_prefix("proj:") {
+                        p.def.reference == pref
+                    } else {
+                        p.def.field_uid.as_deref() == Some(r.as_str())
+                    }
+                })
+            })
+            .collect();
     }
     let date = dims.iter().find(|p| p.field.map(|f| f.is_date()).unwrap_or(false)).cloned();
     let partitioning: Vec<Rc<ResolvedProjection<'a>>> =

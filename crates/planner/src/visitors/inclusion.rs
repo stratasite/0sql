@@ -68,6 +68,13 @@ fn process<'a>(
         return Err(Error::Unimplemented("inclusion sub-plan outside the node's universe"));
     }
     let extended = create_agg_node(graph, semantic, q, base, projections, filters.iter().map(|f| f.filter.clone()).collect())?;
+    if graph.nodes[id].filter_tree.is_some() || !graph.nodes[id].extra_where.is_empty() {
+        let kept_fids: Vec<usize> = filters.iter().map(|f| f.fid()).collect();
+        graph.nodes[extended].filter_tree =
+            graph.nodes[id].filter_tree.as_ref().and_then(|t| crate::visitors::segment_fork::prune_filled_tree(t, &kept_fids));
+        graph.nodes[extended].extra_where = graph.nodes[id].extra_where.clone();
+        crate::resolver::set_subtrees(graph, extended, semantic, q)?;
+    }
     visited.push(extended);
 
     // The merge at the query dimensionality.

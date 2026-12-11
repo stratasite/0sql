@@ -47,6 +47,13 @@ fn process<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel, q
     let mut projections = measure_projections.clone();
     projections.extend(dims.iter().map(|d| d.proj.clone()));
     let target = create_agg_node(graph, semantic, q, base, projections, filters.iter().map(|f| f.filter.clone()).collect())?;
+    if graph.nodes[id].filter_tree.is_some() || !graph.nodes[id].extra_where.is_empty() {
+        let kept_fids: Vec<usize> = filters.iter().map(|f| f.fid()).collect();
+        graph.nodes[target].filter_tree =
+            graph.nodes[id].filter_tree.as_ref().and_then(|t| crate::visitors::segment_fork::prune_filled_tree(t, &kept_fids));
+        graph.nodes[target].extra_where = graph.nodes[id].extra_where.clone();
+        crate::resolver::set_subtrees(graph, target, semantic, q)?;
+    }
 
     if graph.nodes[id].is_root() {
         merge = create_merge_node(graph, q);

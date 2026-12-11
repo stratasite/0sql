@@ -77,9 +77,11 @@ fn a_bare_reference_takes_a_projection_of_this_query() {
         }),
     )
     .expect("plans");
-    // One aggregate, read twice: the calculation reuses the projection
-    // rather than computing the measure again.
-    assert_eq!(sql.matches("sum(").count(), 1, "{sql}");
+    // Single-universe PostAgg inlines directly into one SELECT (no redundant CTE)
+    // and resolves `[M]` to the projected measure's SQL.
+    assert!(!sql.contains("WITH"), "single-universe PostAgg inlines:\n{sql}");
+    assert!(sql.contains("sum(T0.\"amount\") AS \"M\""), "{sql}");
+    assert!(sql.contains("sum(T0.\"amount\") * 2 AS \"D\""), "{sql}");
 }
 
 /// The case that did not: nothing in the query is called `M`, so the
