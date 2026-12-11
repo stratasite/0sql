@@ -181,17 +181,27 @@ impl Model {
         }
         // Through the planner, like any other query: the dimension, a
         // count as a calculation, descending, two rows more than the
-        // size, and the lookup tables as hints. The dimension is
-        // projected quoted, so a name that holds a keyword or a comma
-        // reads as the one field it is.
-        let lookups: Vec<String> = s
-            .expressions
-            .iter()
-            .filter(|e| e.field_id == field.id && e.lookup)
-            .filter_map(|e| s.tables.iter().find(|t| t.id == e.table_id).map(|t| t.uid.clone()))
-            .collect();
+        // size, and the field's own tables as hints: its lookup tables
+        // when it has any, else every table it is on. The count names
+        // no field, so without hints a dimension that several facts
+        // reach is refused as ambiguous. The dimension is projected
+        // quoted, so a name that holds a keyword or a comma reads as
+        // the one field it is.
+        let own_tables = |lookup_only: bool| -> Vec<String> {
+            let mut uids: Vec<String> = Vec::new();
+            for e in s.expressions.iter().filter(|e| e.field_id == field.id && (e.lookup || !lookup_only)) {
+                if let Some(t) = s.tables.iter().find(|t| t.id == e.table_id) {
+                    if !uids.contains(&t.uid) {
+                        uids.push(t.uid.clone());
+                    }
+                }
+            }
+            uids
+        };
+        let lookups = own_tables(true);
+        let tables = if lookups.is_empty() { own_tables(false) } else { lookups };
         let dim = format!("\"{}\"", field.name.replace('"', "\"\""));
-        let hints = if lookups.is_empty() { String::new() } else { format!(", hints ({})", lookups.join(", ")) };
+        let hints = if tables.is_empty() { String::new() } else { format!(", hints ({})", tables.join(", ")) };
         let line = format!("{dim}, calc(count(*), integer) as n desc, limit {}{hints}", rows_read(size as usize));
         // A policy needs a context to plan under; a sample is read
         // under an empty one.
