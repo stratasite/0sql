@@ -60,7 +60,7 @@ pub struct SqlResponse {
     pub spec: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<String>,
-    /// One statement per total level the spec asked for; see docs/totals.md.
+    /// One statement per total level the spec asked for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub totals: Vec<zsql_planner::LevelPlan>,
 }
@@ -80,7 +80,7 @@ pub struct ExplainResponse {
     pub spec: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<String>,
-    /// One statement per total level the spec asked for; see docs/totals.md.
+    /// One statement per total level the spec asked for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub totals: Vec<zsql_planner::LevelPlan>,
     pub timings: Timings,

@@ -1,9 +1,7 @@
 # Execution: the server runs what it plans
 
-The design agreed on 2026-11-24, on branch `exec-layer`. Nothing in it
-is built. `docs/exec-layer.md` is the groundwork it stands on (typed
-results, ADBC, the OAuth token, the log) and `docs/exec.md` is the
-earlier survey, which this replaces wherever the two disagree.
+The design agreed on 2026-11-24, on branch `exec-layer`. It builds on
+the typed results, ADBC, OAuth token, and logging groundwork.
 
 ## What it is
 
@@ -190,7 +188,7 @@ the job as, so a job ended otherwise stays as that left it.
 
 On the server's own disk, under `.cache/results/`. Clustered mode, which
 would keep results in an object store every server reads, is a later
-upgrade (`docs/clustering.md`); a server set up with `ZSQL_OBJECT_STORE`
+upgrade; a server set up with `ZSQL_OBJECT_STORE`
 refuses to start.
 
 **Local space.** Results may take `ZSQL_LOCAL_CACHE_MAX_PERCENT` of the
@@ -255,7 +253,7 @@ exposed on the old understanding.
 
 ## To verify before or while building
 
-- **Go inside a long-lived server**: `docs/exec-layer.md` has the note.
+- **Go inside a long-lived server**: verify ADBC Go runtime behavior under sustained load.
 - **The `object_store` crate's option names**, against its
   documentation, and reading a result's members from a store by range,
   without fetching all of it (`docs/cache-format.md`).

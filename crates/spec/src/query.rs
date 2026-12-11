@@ -539,8 +539,7 @@ pub struct Query {
     /// References that resolved to a field by near match rather than
     /// exactly; see [`crate::fuzzy`].
     pub corrections: Vec<crate::fuzzy::Correction>,
-    /// Total levels: the same question with some dimensions dropped. See
-    /// docs/totals.md.
+    /// Total levels: the same question with some dimensions dropped.
     pub totals: Vec<Level>,
     /// Top-level `order_by` list decoupling sort priority from projection display order.
     pub order_by: Vec<QueryOrderBy>,

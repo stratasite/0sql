@@ -4,3 +4,6 @@
 # Research write-ups kept beside the code, not in it.
 /reports/
 /research_notes/
+
+# Enterprise-only plans, deliberations, and parked ideas.
+/enterprise/

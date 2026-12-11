@@ -442,8 +442,7 @@ the server's own process, below.)
   .../datasources` names the secrets held and shows none.
 - **Send it over TLS.** A deploy now carries a secret through whatever
   is in front of the server.
-- **It is on one node.** A deploy reaches the node it was sent to; see
-  `docs/clustering.md`.
+- **It is on one node.** A deploy reaches the node it was sent to.
 
 ## Orgs
 

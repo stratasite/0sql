@@ -206,9 +206,7 @@ fn one_statement(p: &Planned) -> Result<(), ApiError> {
     if p.levels.is_empty() {
         Ok(())
     } else {
-        Err(invalid(
-            "totals are run by POST .../run; here a query is one statement: ask for each total as a query of its own (docs/totals.md)",
-        ))
+        Err(invalid("totals are run by POST .../run; here a query is one statement: ask for each total as a query of its own"))
     }
 }
 

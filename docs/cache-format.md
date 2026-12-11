@@ -1,7 +1,7 @@
 # The cache format: what a response sends, kept as it is sent
 
-November 2026, branch `cache-format-bench`. Replaces phase 2 of
-`docs/exec-layer.md` (results stored as Arrow).
+November 2026, branch `cache-format-bench`. Replaces the earlier plan of
+storing results as Arrow.
 
 ## Why
 
@@ -16,8 +16,8 @@ So a stored result becomes the bytes a response sends: JSON lines,
 gzipped, in gzip members of a fixed number of rows, with an index of
 where each member starts. A hit sends members as they lie on disk.
 
-Nothing has to stay compatible. Cubes are a separate system
-(`docs/exec.md`), so the cache does not need to be one. Filtering and
+Nothing has to stay compatible. Cubes are a separate system, so the
+cache does not need to be one. Filtering and
 pivoting a cached result without the warehouse may come later; see
 the last section.
 

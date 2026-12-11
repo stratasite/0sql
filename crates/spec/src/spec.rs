@@ -137,7 +137,7 @@ pub struct Spec {
     pub hints: Vec<String>,
     /// Total levels: `[[], ["Region"]]` lists the dimension projections
     /// each level keeps (`[]` is the grand total), or `"rollup"` for every
-    /// proper prefix of the dimension projections. See docs/totals.md.
+    /// proper prefix of the dimension projections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totals: Option<Value>,
     /// Optional top-level sort order decoupling sort priority from projection display order (§8.3).
