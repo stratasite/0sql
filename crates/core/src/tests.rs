@@ -576,6 +576,33 @@ fn a_datasource_names_where_its_weeks_start() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Every dimension on a table plans a sample: the count names no
+/// field, so it is hinted to the dimension's own tables, and one that
+/// several facts reach is not refused as ambiguous (0.7.10 refused it).
+#[test]
+fn every_dimension_on_a_table_plans_a_sample() {
+    let fx = Fixtures::open(Fixtures::default_root());
+    let hash = fx.snapshot_hashes().expect("hashes").into_iter().next().expect("a universe");
+    let mut snapshot = fx.snapshot(&hash).expect("snapshot");
+    snapshot.security_policies.clear();
+    let model = Model::build("p", "b", snapshot, dialects()).expect("universe");
+    let s = model.semantic().snapshot();
+    let mut failed = Vec::new();
+    let mut planned = 0;
+    for f in model.semantic().fields().iter().filter(|f| f.is_dimension() && f.sample_sql.is_none()) {
+        if !s.expressions.iter().any(|e| e.field_id == f.id) {
+            continue;
+        }
+        match model.sample_statement(f, Some(10)) {
+            Ok(_) => planned += 1,
+            Err(e) if e.message.contains("no field references") => failed.push(format!("{}: {}", f.name, e.message)),
+            Err(_) => {}
+        }
+    }
+    assert!(planned > 0, "no dimension planned a sample");
+    assert!(failed.is_empty(), "refused as ambiguous:\n{}", failed.join("\n"));
+}
+
 /// A dimension's sample statement is the planner's: grouped, with a
 /// count, two rows more than the size (one says the list was cut, one
 /// is the null group's), planned once for each size. A `sample_sql` is
