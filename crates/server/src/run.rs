@@ -227,6 +227,8 @@ pub struct Config {
     pub samples: crate::samples::SampleSettings,
     /// Idle work: refreshing stale samples and sampling ahead.
     pub idle: crate::idle::IdleSettings,
+    /// Per-request spec shape limits (projections, calculations, filters, values).
+    pub shape: crate::reads::ShapeLimits,
 }
 
 /// What bounds the statements a server runs.
@@ -288,6 +290,7 @@ impl Config {
             datasets: Some(zsql_prep::Settings::defaults(&data_dir)),
             samples: crate::samples::SampleSettings::default(),
             idle: crate::idle::IdleSettings::default(),
+            shape: crate::reads::ShapeLimits::default(),
             data_dir,
         }
     }
@@ -303,6 +306,15 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 /// port a bind of `:0` was given, which is what a caller that then
 /// talks to the server needs.
 pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + 'static) -> anyhow::Result<()> {
+    serve_with(config, move |addr, _, _| listening(addr)).await
+}
+
+/// [`serve`], also handing an in-process [`crate::ServerHandle`] and a
+/// shutdown receiver to `on_ready` once the HTTP listener is bound.
+pub async fn serve_with(
+    config: Config,
+    on_ready: impl FnOnce(SocketAddr, crate::ServerHandle, tokio::sync::watch::Receiver<bool>) + Send + 'static,
+) -> anyhow::Result<()> {
     // The default org's directory is always there, so what is deployed
     // with no org has somewhere to go, and so that renaming it to give
     // its projects to a named org leaves a default behind to deploy to.
@@ -342,6 +354,7 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
         prep,
         samples: crate::samples::Samples::new(config.samples.clone()),
         idle: crate::idle::Idle::new(config.idle.clone()),
+        shape: config.shape,
     });
     let (n, skipped) = reload(&app)?;
     // Jobs queued before a restart run once there is a model to open
@@ -368,11 +381,13 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
     // waits for before it returns. Nothing is resumed at the next start:
     // the application decides what to send again.
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown = {
         let signal = shutdown_signal();
         let prep = app.prep.clone();
         async move {
             signal.await;
+            let _ = shutdown_tx.send(true);
             match prep {
                 Some(prep) => {
                     tokio::task::spawn_blocking(move || {
@@ -399,7 +414,7 @@ pub async fn serve(config: Config, listening: impl FnOnce(SocketAddr) + Send + '
         let public = advertised.as_deref().unwrap_or("");
         let _ = lock.set_len(0).and_then(|()| lock.rewind()).and_then(|()| write!(lock, "{}\n{addr}\n{public}\n", std::process::id()));
     }
-    listening(addr);
+    on_ready(addr, crate::ServerHandle(app.clone()), shutdown_rx);
     axum::serve(listener, router).with_graceful_shutdown(shutdown).await?;
     let _ = stopped_rx.await;
     // Statements still running are told to stop: a semantic one that may
@@ -421,6 +436,14 @@ const RUN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// [`serve`] on a runtime of its own, for a caller that is not async.
 pub fn run_blocking(config: Config, listening: impl FnOnce(SocketAddr) + Send + 'static) -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(config, listening))
+}
+
+/// [`serve_with`] on a runtime of its own, for a caller that is not async.
+pub fn run_blocking_with(
+    config: Config,
+    on_ready: impl FnOnce(SocketAddr, crate::ServerHandle, tokio::sync::watch::Receiver<bool>) + Send + 'static,
+) -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve_with(config, on_ready))
 }
 
 /// Resolves on SIGTERM or ctrl-c. What is in flight finishes; nothing

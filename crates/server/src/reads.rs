@@ -30,34 +30,64 @@ pub(crate) mod shape {
     pub const SEARCH_TERM: usize = 200;
 }
 
+/// Configurable request-shape limits. Defaults match the OSS bounds
+/// (`100` projections, `50` calculations, `50` segments, `200` filters,
+/// `20_000` JSON values); embedding servers may raise them on [`crate::Config`].
+#[derive(Debug, Clone, Copy)]
+pub struct ShapeLimits {
+    pub expr: usize,
+    pub projections: usize,
+    pub calculations: usize,
+    pub segments: usize,
+    pub filters: usize,
+    pub filter_depth: usize,
+    pub values: usize,
+    pub depth: usize,
+    pub text: usize,
+    pub search_term: usize,
+}
+
+impl Default for ShapeLimits {
+    fn default() -> Self {
+        Self {
+            expr: shape::EXPR,
+            projections: shape::PROJECTIONS,
+            calculations: shape::CALCULATIONS,
+            segments: shape::SEGMENTS,
+            filters: shape::FILTERS,
+            filter_depth: shape::FILTER_DEPTH,
+            values: shape::VALUES,
+            depth: shape::DEPTH,
+            text: shape::TEXT,
+            search_term: shape::SEARCH_TERM,
+        }
+    }
+}
+
 pub(crate) fn too_big(what: &str, n: usize, limit: usize) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, "TooLarge", format!("this request has {n} {what}; the limit is {limit}"))
 }
 
 /// Counts a spec's parts and refuses one built to be expensive.
-fn check_shape(spec: &Value) -> Result<(), ApiError> {
-    for (part, limit) in [("projections", shape::PROJECTIONS), ("calculations", shape::CALCULATIONS), ("segments", shape::SEGMENTS)] {
+fn check_shape(limits: &ShapeLimits, spec: &Value) -> Result<(), ApiError> {
+    for (part, limit) in [("projections", limits.projections), ("calculations", limits.calculations), ("segments", limits.segments)] {
         let n = spec.get(part).and_then(Value::as_array).map(Vec::len).unwrap_or(0);
         if n > limit {
             return Err(too_big(part, n, limit));
         }
     }
-    // Filters are a flat list or an and/or tree; resolution walks it, so
-    // bound both how many there are and how deeply they nest.
-    fn walk(v: &Value, depth: usize, n: &mut usize) -> Result<(), ApiError> {
-        if depth > shape::FILTER_DEPTH {
-            return Err(too_big("levels of nested filters", depth, shape::FILTER_DEPTH));
+    fn walk(limits: &ShapeLimits, v: &Value, depth: usize, n: &mut usize) -> Result<(), ApiError> {
+        if depth > limits.filter_depth {
+            return Err(too_big("levels of nested filters", depth, limits.filter_depth));
         }
         match v {
-            // The list inside an `and` or an `or` is part of that level,
-            // not another one, so the count means what it says.
             Value::Array(items) => {
                 for i in items {
-                    walk(i, depth, n)?;
+                    walk(limits, i, depth, n)?;
                 }
             }
             Value::Object(o) => match o.get("and").or_else(|| o.get("or")) {
-                Some(inner) => walk(inner, depth + 1, n)?,
+                Some(inner) => walk(limits, inner, depth + 1, n)?,
                 None => *n += 1,
             },
             _ => *n += 1,
@@ -66,37 +96,36 @@ fn check_shape(spec: &Value) -> Result<(), ApiError> {
     }
     if let Some(filters) = spec.get("filters") {
         let mut n = 0;
-        walk(filters, 0, &mut n)?;
-        if n > shape::FILTERS {
-            return Err(too_big("filters", n, shape::FILTERS));
+        walk(limits, filters, 0, &mut n)?;
+        if n > limits.filters {
+            return Err(too_big("filters", n, limits.filters));
         }
     }
-    // Whatever else the document carries, bound the document.
-    fn measure(v: &Value, depth: usize, n: &mut usize) -> Result<(), ApiError> {
+    fn measure(limits: &ShapeLimits, v: &Value, depth: usize, n: &mut usize) -> Result<(), ApiError> {
         *n += 1;
-        if *n > shape::VALUES {
-            return Err(too_big("values in this spec", *n, shape::VALUES));
+        if *n > limits.values {
+            return Err(too_big("values in this spec", *n, limits.values));
         }
-        if depth > shape::DEPTH {
-            return Err(too_big("levels of nesting", depth, shape::DEPTH));
+        if depth > limits.depth {
+            return Err(too_big("levels of nesting", depth, limits.depth));
         }
         match v {
             Value::Array(items) => {
                 for i in items {
-                    measure(i, depth + 1, n)?;
+                    measure(limits, i, depth + 1, n)?;
                 }
             }
             Value::Object(o) => {
                 for (_, i) in o {
-                    measure(i, depth + 1, n)?;
+                    measure(limits, i, depth + 1, n)?;
                 }
             }
-            Value::String(text) if text.len() > shape::TEXT => return Err(too_big("characters in one value", text.len(), shape::TEXT)),
+            Value::String(text) if text.len() > limits.text => return Err(too_big("characters in one value", text.len(), limits.text)),
             _ => {}
         }
         Ok(())
     }
-    measure(spec, 0, &mut 0)
+    measure(limits, spec, 0, &mut 0)
 }
 
 /// A search term long enough to be slow to score against every field.
@@ -118,8 +147,8 @@ pub(crate) fn check_expr(expr: Option<&str>) -> Result<(), ApiError> {
 }
 
 /// The shape bound, as the service takes it.
-pub(crate) fn shape_check(v: &Value) -> Result<(), zsql_core::Error> {
-    check_shape(v).map_err(|ApiError(_, class, message)| zsql_core::Error::invalid(class, message))
+pub(crate) fn shape_check_for(limits: ShapeLimits) -> impl Fn(&Value) -> Result<(), zsql_core::Error> {
+    move |v: &Value| check_shape(&limits, v).map_err(|ApiError(_, class, message)| zsql_core::Error::invalid(class, message))
 }
 
 // The read handlers are each a thin wrapper over a plain function, so
@@ -140,7 +169,7 @@ pub(crate) async fn sql(
 pub(crate) fn sql_of(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlRequest) -> Result<SqlResponse, ApiError> {
     let d = app.model(org, uid, branch)?;
     check_expr(req.expr.as_deref())?;
-    Ok(d.sql(req, &shape_check)?)
+    Ok(d.sql(req, &shape_check_for(app.shape))?)
 }
 
 pub(crate) async fn explain(
@@ -155,7 +184,7 @@ pub(crate) async fn explain(
 pub(crate) fn explain_of(app: &Shared, org: &str, uid: &str, branch: &str, req: SqlRequest) -> Result<ExplainResponse, ApiError> {
     let d = app.model(org, uid, branch)?;
     check_expr(req.expr.as_deref())?;
-    Ok(d.explain(req, &shape_check)?)
+    Ok(d.explain(req, &shape_check_for(app.shape))?)
 }
 
 pub(crate) async fn explore(
@@ -173,7 +202,7 @@ pub(crate) fn explore_of(app: &Shared, org: &str, uid: &str, branch: &str, req: 
     if let Some(term) = &req.q {
         check_term(term)?;
     }
-    Ok(d.explore(req, &shape_check)?)
+    Ok(d.explore(req, &shape_check_for(app.shape))?)
 }
 
 #[derive(Deserialize)]

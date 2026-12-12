@@ -8,6 +8,10 @@ homepage.workspace = true
 publish = false
 description = "zsql: author a semantic model, plan SQL from it here or on a server, deploy it, and serve it"
 
+[lib]
+name = "zsql_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "zsql"
 path = "src/main.rs"

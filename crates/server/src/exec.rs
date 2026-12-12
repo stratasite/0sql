@@ -18,7 +18,7 @@
 
 use crate::error::{ApiError, Input, Org, Params, Search};
 use crate::probe::connection_of;
-use crate::reads::{check_expr, shape_check};
+use crate::reads::{check_expr, shape_check_for};
 use crate::{blocking, Shared};
 use axum::body::Body;
 use axum::extract::State;
@@ -49,37 +49,37 @@ const ARROW: &str = "application/vnd.apache.arrow.stream";
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunRequest {
     #[serde(default)]
-    spec: Option<Value>,
+    pub(crate) spec: Option<Value>,
     #[serde(default)]
-    expr: Option<String>,
+    pub(crate) expr: Option<String>,
     #[serde(default)]
-    context: Option<SecurityContext>,
+    pub(crate) context: Option<SecurityContext>,
     /// Where the datasource is and the secret that opens it, over what
     /// was deployed: the keys a probe takes.
     #[serde(default)]
-    connection: Map<String, Value>,
+    pub(crate) connection: Map<String, Value>,
     /// The same, for each datasource by its uid, over `connection`: what
     /// a statement that runs there is opened with. A client that cannot
     /// know where the planner sends a statement, a total's above all,
     /// sends one for each datasource it has a credential of its own for;
     /// an entry for a datasource nothing runs on is not used.
     #[serde(default)]
-    connections: Map<String, Value>,
+    pub(crate) connections: Map<String, Value>,
     /// Seconds to wait for the rows before answering with the id.
     #[serde(default)]
-    wait: Option<f64>,
+    pub(crate) wait: Option<f64>,
     /// Run even though a stored result would answer.
     #[serde(default)]
-    fresh: bool,
+    pub(crate) fresh: bool,
     /// How long this result answers, over the datasource's `cache_ttl`:
     /// seconds, or `10s`, `30m`, `1h`, `10d`; `0` keeps nothing and `-1`
     /// never expires. A stored result older than it does not answer.
     #[serde(default)]
-    cache_ttl: Option<Value>,
+    pub(crate) cache_ttl: Option<Value>,
     #[serde(default)]
-    offset: Option<u64>,
+    pub(crate) offset: Option<u64>,
     #[serde(default)]
-    limit: Option<u64>,
+    pub(crate) limit: Option<u64>,
 }
 
 /// The connection is never printed: it holds a secret.
@@ -168,7 +168,7 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
     let planned = model.plan_request(
         SqlRequest { spec: req.spec.clone(), expr: req.expr.clone(), context: req.context.clone() },
         false,
-        &shape_check,
+        &shape_check_for(app.shape),
     )?;
     let dialect = app.dialects.get(&planned.plan.adapter).map_err(zsql_core::Error::from)?;
     // The caller's limit, or the server's default when it was given one.
@@ -294,7 +294,7 @@ pub(crate) fn kept(sent: &Map<String, Value>) -> Option<Vec<u8>> {
     (!sent.is_empty()).then(|| serde_json::to_vec(sent).unwrap_or_default())
 }
 
-fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> Result<(Record, How, Duration), ApiError> {
+pub(crate) fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> Result<(Record, How, Duration), ApiError> {
     submit_for(app, (org, uid, branch), req, None)
 }
 
@@ -908,7 +908,7 @@ pub(crate) fn gzipped(bytes: &[u8]) -> zsql_exec::Result<Vec<u8>> {
 /// The result's columns as stored, each with what the plan said of the
 /// column at its place when the names agree: its field, its type in the
 /// model, and how it is shown.
-fn columns(record: &Record, lines: &zsql_exec::Lines) -> Vec<Value> {
+pub(crate) fn columns(record: &Record, lines: &zsql_exec::Lines) -> Vec<Value> {
     let planned = record.presentation.as_ref().and_then(Value::as_array);
     zsql_exec::json::columns(&lines.schema())
         .into_iter()
