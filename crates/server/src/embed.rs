@@ -146,12 +146,7 @@ impl ServerHandle {
         let app = self.0.clone();
         let req = zsql_core::SqlRequest { spec: Some(spec), expr: None, context };
         let resp = blocking(move || crate::reads::sql_of(&app, &org, &project, &branch, req)).await?;
-        Ok(PlannedSql {
-            sql: resp.sql,
-            datasource: resp.datasource,
-            datasource_uid: resp.datasource_uid,
-            adapter: resp.adapter,
-        })
+        Ok(PlannedSql { sql: resp.sql, datasource: resp.datasource, datasource_uid: resp.datasource_uid, adapter: resp.adapter })
     }
 
     /// Plans, runs (or reads from cache), waits up to `req.wait`, and
