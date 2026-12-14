@@ -3,14 +3,15 @@
 //! filters shifted back and its date projections pushed forward, so the
 //! two periods join on the same date column.
 
+use crate::dag::Warning;
 use crate::dag::{Filtered, Graph, MultiExpr, NodeId, NodeKind, Projected, Reference};
 use crate::resolved::{ResolvedProjection, ResolvedQuery};
-use crate::sql::dates::Shift;
+use crate::sql::dates::{self, Grain, Shift};
 use crate::sql::expr::entity_gsub;
 use crate::visitors::alias::SKIP_ALIAS_PREFIX;
 use crate::visitors::grain::{create_agg_node, create_merge_node, grain_key};
 use crate::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use zsql_semantic::{Field, Predicate, SemanticModel};
 use zsql_spec::{Decorator, DecoratorKind};
@@ -26,9 +27,21 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
     if measures.is_empty() {
         return Ok(());
     }
-    let has_dates = q.filters.iter().any(|f| f.is_date())
-        || q.projections.iter().any(|p| p.field.map(|f| f.is_date()).unwrap_or(false) || p.filters.iter().any(|f| f.is_date()));
-    if !has_dates {
+    let date_projected = first_date(q).is_some();
+    let date_filters = || q.filters.iter().chain(q.projections.iter().flat_map(|p| p.filters.iter())).filter(|f| f.is_date());
+    let has_dates = date_projected || date_filters().next().is_some();
+    // `previous_period` moves a date filter by its length, so only one
+    // with a length counts.
+    let movable =
+        date_projected || date_filters().any(|f| f.others.is_empty() && matches!(f.def.predicate, Predicate::Between | Predicate::Equals));
+    let (nulls, measures): (Vec<_>, Vec<_>) =
+        measures.into_iter().partition(|mp| !has_dates || (is_previous(&temporalizer(mp)) && !movable));
+    // A comparison with nothing to move is NULL where the measure stands,
+    // in the statement as it is.
+    for mp in &nulls {
+        null_comparison(graph, semantic, q, mp, &temporalizer(mp));
+    }
+    if measures.is_empty() {
         return Ok(());
     }
     if !graph.nodes[node].is_merge() {
@@ -50,6 +63,34 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
 
 fn temporalizer(mp: &Projected) -> Decorator {
     mp.decorators().into_iter().find(|d| d.kind == DecoratorKind::Temporalize).cloned().expect("temporalizer")
+}
+
+fn is_previous(t: &Decorator) -> bool {
+    t.str("transform") == Some("previous_period")
+}
+
+/// A comparison with nothing to move: no date filter and no date
+/// projected (for `previous_period`, no date filter with a length).
+/// The earlier value cannot be told apart from the current one, so it
+/// is NULL, and a warning says why.
+fn null_comparison<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>, mp: &Projected<'a>, t: &Decorator) {
+    let transform = t.str("transform").unwrap_or("");
+    let how = if is_previous(t) { "a date filter with a length (between or =)" } else { "a date filter or a projected date" };
+    graph.warn(
+        Warning::new(
+            "comparison_without_dates",
+            format!("{} has no earlier period to compare with: {transform} needs {how}. The column is NULL.", mp.alias),
+        )
+        .projection(mp.alias.clone()),
+    );
+    let mut calc = (*q.static_calc(semantic, &mp.alias, "NULL")).clone_shallow();
+    calc.set_source(Some(mp.proj.clone()));
+    calc.def.decorators = mp.decorators().into_iter().filter(|d| d.kind != DecoratorKind::Temporalize).cloned().collect();
+    calc.def.order_by = mp.proj.def.order_by;
+    let calc = Rc::new(calc);
+    for n in graph.nodes.iter_mut().filter(|n| !n.removed && n.has_proj(mp.proj.pid)) {
+        n.replace_projection(mp.proj.pid, calc.clone());
+    }
 }
 
 fn unit(t: &Decorator) -> String {
@@ -112,6 +153,13 @@ fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &Res
             return Ok(());
         }
     }
+    // `lod: exclude` or `lod: fixed` on a measure: the value comes from a
+    // coarser sub-graph, which is cloned with its date filters moved back.
+    if let Some(Reference::Node { entity: crate::dag::Entity::Proj(current), node: coarse }) =
+        graph.nodes[root].field_refs.get(&crate::dag::RefKey::Proj(mp.proj.pid)).cloned()
+    {
+        return process_coarse_lod(graph, semantic, q, mp, &t, current, coarse);
+    }
     let agg = graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_proj(mp.proj.pid)).map(|n| n.id);
     let agg = agg.ok_or_else(|| Error::Resolution(format!("No aggregation node holds {}", mp.identity())))?;
     let calc = transformed_calculation(graph, semantic, q, field, &t, Some(agg), Some(mp))?;
@@ -132,6 +180,76 @@ fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &Res
     final_calc.def.order_by = mp.proj.def.order_by;
     let root = graph.root();
     graph.nodes[root].replace_projection(mp.proj.pid, Rc::new(final_calc));
+    Ok(())
+}
+
+/// A measure under `lod: exclude` or `lod: fixed`, compared with its
+/// earlier period: the coarse node is cloned with its date filters moved
+/// back and any date it still projects pushed forward. An excluded date
+/// is not projected there, so the earlier value is one figure for the
+/// whole earlier period.
+fn process_coarse_lod<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    mp: &Projected<'a>,
+    t: &Decorator,
+    current: Rc<ResolvedProjection<'a>>,
+    coarse: NodeId,
+) -> Result<()> {
+    if !graph.nodes[coarse].is_agg() {
+        return Err(Error::Unimplemented("temporalize over an lod: exclude or lod: fixed measure read across facts"));
+    }
+    let field = mp.field().ok_or_else(|| Error::Resolution(format!("{} has no measure", mp.alias)))?;
+    let prior_alias = digest(&format!("{}|lod_coarse", mp.alias), t);
+    let shifted = shifted_lod_entity(graph, semantic, q, coarse, t)?;
+    transform_date_projections(graph, shifted, t, q)?;
+    let mut prior = ResolvedProjection::for_field(field);
+    prior.def.alias = Some(prior_alias.clone());
+    prior.def.ordinal = current.def.ordinal;
+    let prior = Rc::new(prior);
+    graph.nodes[shifted].replace_projection(current.pid, prior.clone());
+    let root = graph.root();
+    graph.add_edge(shifted, root);
+    let percent = t.bool("percent_change", false);
+    // The current value under an alias of its own: the output takes the
+    // projection's alias.
+    let current_alias = digest(&format!("{}|lod_coarse_current", mp.alias), t);
+    let sql = if percent {
+        format!(
+            "( ([{}]) - ([{}]) ) /\n\t\t({})",
+            current_alias,
+            prior_alias,
+            graph.dialect.null_if_zero(&format!("[{}]*1.00", prior_alias))?
+        )
+    } else {
+        format!("[{}]", prior_alias)
+    };
+    let mut final_calc = (*q.static_calc(semantic, &mp.alias, &sql)).clone_shallow();
+    final_calc.set_source(Some(mp.proj.clone()));
+    final_calc.def.decorators = mp.decorators().into_iter().filter(|d| d.kind != DecoratorKind::Temporalize).cloned().collect();
+    final_calc.def.order_by = mp.proj.def.order_by;
+    let final_calc = Rc::new(final_calc);
+    let mut sources = vec![Reference::Node { entity: crate::dag::Entity::Proj(prior), node: shifted }];
+    if percent {
+        let mut renamed = ResolvedProjection::for_field(field);
+        renamed.def.alias = Some(current_alias);
+        renamed.def.ordinal = current.def.ordinal;
+        let renamed = Rc::new(renamed);
+        graph.nodes[coarse].replace_projection(current.pid, renamed.clone());
+        sources.push(Reference::Node { entity: crate::dag::Entity::Proj(renamed), node: coarse });
+    } else {
+        destroy_with_orphans(graph, coarse);
+    }
+    graph.nodes[root].field_refs.insert(
+        crate::dag::RefKey::Proj(final_calc.pid),
+        Reference::Multi {
+            entity: crate::dag::Entity::Proj(final_calc.clone()),
+            expression: Some(MultiExpr::Calc(final_calc.clone())),
+            sources,
+        },
+    );
+    graph.nodes[root].replace_projection(mp.proj.pid, final_calc);
     Ok(())
 }
 
@@ -653,18 +771,31 @@ fn shifted_lod_include<'a>(
 /// Push projected dates forward one period so the comparison rows join.
 fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
     let u = unit(t);
-    // Forward by what the filters moved back: 364 days for a retail year.
-    let base_sql = match shift_of(&u, q) {
-        Shift::Days(364) => graph.dialect.date_add("day", 364, "@expression")?,
+    // Forward by what the filters moved back: whole weeks at a fine grain.
+    let shift = if is_previous(t) { previous_moves(graph, id, q).1 } else { shift_of(&u, q) };
+    let base_sql = match shift {
+        Shift::Days(n) if is_previous(t) || matches!(u.as_str(), "month" | "quarter" | "year") => {
+            graph.dialect.date_add("day", n, "@expression")?
+        }
+        Shift::Months(n) if is_previous(t) => graph.dialect.date_add("month", n as i64, "@expression")?,
+        Shift::Seconds(n) if n % 3600 == 0 => graph.dialect.date_add("hour", n / 3600, "@expression")?,
+        Shift::Seconds(n) => graph.dialect.date_add("second", n, "@expression")?,
         _ => graph.dialect.date_add(&u, 1, "@expression")?,
+    };
+    // Whole years, for a date extracted to its year.
+    let years = match (is_previous(t), shift) {
+        (false, _) if u == "year" => Some(1),
+        (true, Shift::Months(n)) if n % 12 == 0 => Some(n as i64 / 12),
+        _ => None,
     };
     let grain = projected_grain(q);
     for p in graph.nodes[id].projections.iter_mut().filter(|p| p.field().map(|f| f.is_date()).unwrap_or(false)) {
         let extract =
             p.proj.def.decorators.iter().find(|d| d.kind == DecoratorKind::Extract).and_then(|d| d.str("extract").map(str::to_string));
         let sql = match extract.as_deref() {
-            Some("year") => Some("@expression + 1".to_string()),
-            Some("year_month") if u == "year" => Some("@expression + 100".to_string()),
+            Some("year") if !is_previous(t) => Some("@expression + 1".to_string()),
+            Some("year") => years.map(|y| format!("@expression + {y}")),
+            Some("year_month") => years.map(|y| format!("@expression + {}", 100 * y)),
             Some(_) => None,
             None if grain.as_deref() == Some("week") => Some(graph.dialect.truncate_date("week", &base_sql)?),
             None => Some(base_sql.clone()),
@@ -685,6 +816,15 @@ fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorat
 /// (`docs/time-resolution.md` 7.1); nothing snaps to the projected grain,
 /// so a range the query cuts short stays cut short (7.2).
 fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
+    if is_previous(t) {
+        let (moves, _) = previous_moves(graph, id, q);
+        for f in graph.nodes[id].filters.iter_mut() {
+            if let Some(s) = moves.get(&f.fid()) {
+                f.shift = Some(*s);
+            }
+        }
+        return Ok(());
+    }
     let shift = shift_of(&unit(t), q);
     for f in graph.nodes[id].filters.iter_mut().filter(|f| f.is_date()) {
         // A date compared with another field moves with the rows.
@@ -717,27 +857,197 @@ fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, 
 /// One period of the comparison's unit. A year compared at week or day
 /// grain is 364 days, so each week or day meets the same weekday a year
 /// earlier, as retail calendars count (7.4).
+///
+/// At a fine grain (`retail_grain`) a month, quarter and year move whole
+/// weeks: 28, 91 and 364 days, so each week or day meets the same weekday
+/// (`docs/previous-period.md` section 1).
 fn shift_of(u: &str, q: &ResolvedQuery) -> Shift {
+    let fine = retail_grain(q);
     match u {
         "day" => Shift::Days(1),
         "week" => Shift::Days(7),
+        "month" if fine => Shift::Days(28),
         "month" => Shift::Months(1),
+        "quarter" if fine => Shift::Days(91),
         "quarter" => Shift::Months(3),
-        "year" if retail_year(q) => Shift::Days(364),
+        "year" if fine => Shift::Days(364),
         _ => Shift::Months(12),
     }
 }
 
-/// Whether the projected date is at week or day grain: truncated to one,
-/// or projected bare.
-fn retail_year(q: &ResolvedQuery) -> bool {
-    let Some(date) = q.projections.iter().find(|p| p.field.map(|f| f.is_date()).unwrap_or(false)) else { return false };
+/// The comparison date: the query's first projected date. Every period
+/// comparison reads its grain and pushes it forward; other projected
+/// dates are not consulted.
+fn first_date<'q, 'a>(q: &'q ResolvedQuery<'a>) -> Option<&'q Rc<ResolvedProjection<'a>>> {
+    q.projections.iter().find(|p| p.field.map(|f| f.is_date()).unwrap_or(false))
+}
+
+/// The comparison date's grain: its truncation, or for a bare date the
+/// field's finest declared grain (a day when it declares none). None
+/// when no date is projected or it is extracted to a part.
+fn comparison_grain(q: &ResolvedQuery) -> Option<Grain> {
+    let date = first_date(q)?;
     let decorators = &date.def.decorators;
     if decorators.iter().any(|d| d.kind == DecoratorKind::Extract) {
-        return false;
+        return None;
     }
     match decorators.iter().find(|d| d.kind == DecoratorKind::Truncate).and_then(|d| d.grain()) {
-        Some(g) => matches!(g, "week" | "day"),
-        None => true,
+        Some(g) => Grain::from_name(g),
+        None => Some(date.field.and_then(dates::field_grain).unwrap_or(Grain::Day)),
+    }
+}
+
+/// Whether the comparison date is at hour, day or week grain.
+fn retail_grain(q: &ResolvedQuery) -> bool {
+    matches!(comparison_grain(q), Some(Grain::Hour | Grain::Day | Grain::Week))
+}
+
+/// `previous_period` on one node: how far each of its date filters moves
+/// back, by filter id, and how far the comparison date moves forward
+/// (`docs/previous-period.md` section 2). What it cannot move as written
+/// it says in a warning.
+fn previous_moves(graph: &mut Graph, id: NodeId, q: &ResolvedQuery) -> (HashMap<usize, Shift>, Shift) {
+    let grain = comparison_grain(q);
+    let fine = retail_grain(q);
+    let projected = first_date(q).and_then(|p| p.field).map(|f| f.id);
+    let dialect = graph.dialect.clone();
+    let mut warnings = Vec::new();
+    // Per field: each filter's move and the range's length.
+    let mut by_field: Vec<(&Field, Vec<(usize, dates::PeriodMove)>)> = Vec::new();
+    for f in graph.nodes[id].filters.iter().filter(|f| f.is_date() && f.filter.others.is_empty()) {
+        if matches!(f.predicate, Predicate::IsNull | Predicate::IsNotNull) {
+            continue;
+        }
+        let value = f.filter_value.as_deref().unwrap_or("");
+        let m = dates::previous_period_move(&dialect, f.field(), f.predicate, value, f.filter_value_end.as_deref()).ok().flatten();
+        let Some(m) = m else {
+            warnings.push(
+                Warning::new(
+                    "comparison_filter_not_moved",
+                    format!(
+                        "previous_period cannot move the filter on {} that uses {}: it has no length, so it applies to both periods. Use between.",
+                        f.field().name,
+                        f.predicate.name()
+                    ),
+                )
+                .field(f.field().uid.clone()),
+            );
+            continue;
+        };
+        match by_field.iter_mut().find(|(fld, _)| fld.id == f.field().id) {
+            Some((_, v)) => v.push((f.fid(), m)),
+            None => by_field.push((f.field(), vec![(f.fid(), m)])),
+        }
+    }
+    let mut moves = HashMap::new();
+    let mut forward = None;
+    for (field, ms) in by_field {
+        // Ranges on one field that would move apart move by the longer.
+        let longest = *ms.iter().map(|(_, m)| m).max_by_key(|m| m.shift.approx_seconds()).expect("one move");
+        if ms.iter().any(|(_, m)| m.shift != longest.shift) {
+            warnings.push(
+                Warning::new(
+                    "comparison_filters_merged",
+                    format!("previous_period moves the filters on {} by the longest of their lengths, so both move together.", field.name),
+                )
+                .field(field.uid.clone()),
+            );
+        }
+        // A single month, quarter or year moves as its transform does.
+        let shift = match longest.shift {
+            Shift::Months(1) if fine => Shift::Days(28),
+            Shift::Months(3) if fine => Shift::Days(91),
+            Shift::Months(12) if fine => Shift::Days(364),
+            s => s,
+        };
+        let shift = match (Some(field.id) == projected, grain) {
+            (true, Some(g)) => {
+                let (aligned, code) = align(shift, longest.length, g);
+                if let Some(code) = code {
+                    warnings.push(
+                        Warning::new(
+                            code,
+                            format!(
+                                "previous_period cannot move the filter on {} by its own length and keep {} buckets in line; it moves {} instead.",
+                                field.name,
+                                grain_name(g),
+                                describe(aligned)
+                            ),
+                        )
+                        .field(field.uid.clone()),
+                    );
+                }
+                forward = Some(aligned);
+                aligned
+            }
+            _ => shift,
+        };
+        for (fid, _) in ms {
+            moves.insert(fid, shift);
+        }
+    }
+    for w in warnings {
+        graph.warn(w);
+    }
+    // With no filter on the comparison date, one of its buckets.
+    let forward = forward.unwrap_or(match grain {
+        Some(Grain::Hour) => Shift::Seconds(3600),
+        Some(Grain::Week) => Shift::Days(7),
+        Some(Grain::Month) => Shift::Months(1),
+        Some(Grain::Quarter) => Shift::Months(3),
+        Some(Grain::Year) => Shift::Months(12),
+        _ => Shift::Days(1),
+    });
+    (moves, forward)
+}
+
+/// A move that keeps the comparison date's buckets in line, and the
+/// warning code when it had to change.
+fn align(shift: Shift, length: chrono::Duration, grain: Grain) -> (Shift, Option<&'static str>) {
+    let days = (length.num_seconds() + 86_399) / 86_400;
+    let round = |n: i64, unit: i64| n.div_euclid(unit) * unit + if n.rem_euclid(unit) == 0 { 0 } else { unit };
+    let by_days = |unit: i64| (Shift::Days(round(days.max(1), unit)), Some("comparison_moved_by_days"));
+    let by_months =
+        |unit: i32, per: i64| (Shift::Months(unit * round(days.max(1), per) as i32 / per as i32), Some("comparison_moved_by_months"));
+    match (grain, shift) {
+        (Grain::Hour, Shift::Seconds(n)) if n % 3600 == 0 => (shift, None),
+        (Grain::Hour, Shift::Seconds(n)) => (Shift::Seconds(round(n, 3600)), Some("comparison_moved_by_days")),
+        (Grain::Hour | Grain::Day, Shift::Days(_)) => (shift, None),
+        (Grain::Hour | Grain::Day, _) => by_days(1),
+        (Grain::Week, Shift::Days(n)) if n % 7 == 0 => (shift, None),
+        (Grain::Week, _) => by_days(7),
+        (Grain::Month, Shift::Months(_)) => (shift, None),
+        (Grain::Month, _) => by_months(1, 31),
+        (Grain::Quarter, Shift::Months(n)) if n % 3 == 0 => (shift, None),
+        (Grain::Quarter, Shift::Months(n)) => (Shift::Months(round(n as i64, 3) as i32), Some("comparison_moved_by_months")),
+        (Grain::Quarter, _) => by_months(3, 92),
+        (Grain::Year, Shift::Months(n)) if n % 12 == 0 => (shift, None),
+        (Grain::Year, Shift::Months(n)) => (Shift::Months(round(n as i64, 12) as i32), Some("comparison_moved_by_months")),
+        (Grain::Year, _) => by_months(12, 366),
+    }
+}
+
+fn grain_name(g: Grain) -> &'static str {
+    match g {
+        Grain::Hour => "hour",
+        Grain::Day => "day",
+        Grain::Week => "week",
+        Grain::Month => "month",
+        Grain::Quarter => "quarter",
+        Grain::Year => "year",
+    }
+}
+
+fn describe(s: Shift) -> String {
+    let (n, unit) = match s {
+        Shift::Days(n) => (n, "day"),
+        Shift::Months(n) => (n as i64, "month"),
+        Shift::Seconds(n) if n % 3600 == 0 => (n / 3600, "hour"),
+        Shift::Seconds(n) => (n, "second"),
+    };
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
     }
 }

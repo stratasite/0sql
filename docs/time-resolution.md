@@ -274,6 +274,11 @@ earlier, as retail calendars do. At month grain and above, or with no
 date projected, `yoy` shifts by 12 calendar months. `wow` is 7 days and
 `dod` 1 day as now.
 
+Extended 2026-12-14 (`docs/previous-period.md` section 1): hour grain
+counts as fine too, a bare date takes its field's declared grain, and
+at a fine grain `qoq` moves 91 days and `mom` 28. The grain is always
+that of the first projected date.
+
 ### 7.5 Equals under a comparison (decided)
 
 Today "an exact date is that date a period earlier, never snapped". With

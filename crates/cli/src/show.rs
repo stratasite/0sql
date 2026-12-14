@@ -57,6 +57,11 @@ pub fn corrections(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// One line per warning: what the plan did not apply as written.
+pub fn warnings(v: &Value) -> Vec<String> {
+    v["warnings"].as_array().into_iter().flatten().map(|w| format!("warning: {}", w["message"].as_str().unwrap_or(""))).collect()
+}
+
 /// The SQL answer as text: how the items were read, the corrections,
 /// the datasource line, the statement.
 pub fn print_sql(v: &Value, style: &dyn Fn(&str) -> String, emphasis: &dyn Fn(&str) -> String) {
@@ -65,6 +70,9 @@ pub fn print_sql(v: &Value, style: &dyn Fn(&str) -> String, emphasis: &dyn Fn(&s
     }
     for c in corrections(v) {
         println!("{}", style(&c));
+    }
+    for w in warnings(v) {
+        eprintln!("{w}");
     }
     println!("{}", style(&datasource_line(v)));
     println!("{}", emphasis(v["sql"].as_str().unwrap_or("")));
@@ -79,6 +87,9 @@ pub fn print_explain(v: &Value, style: &dyn Fn(&str) -> String, origin: &str) {
     }
     for c in corrections(v) {
         println!("{}", style(&c));
+    }
+    for w in warnings(v) {
+        eprintln!("{w}");
     }
     println!("{}", style(&datasource_line(v)));
     println!("{}", v["sql"].as_str().unwrap_or(""));

@@ -739,11 +739,53 @@ pub struct Graph<'a> {
     pub datasource: &'a Datasource,
     /// Shared with every sub-graph the visitors cut from this one.
     pub dialect: std::sync::Arc<Dialect>,
+    /// What the visitors did not apply as written; see [`Warning`].
+    pub warnings: Vec<Warning>,
+}
+
+/// Something in the spec the plan did not apply as written. The plan
+/// stands and the caller is told what was done instead: a part ignored,
+/// a fallback used, a value left NULL. A spec no sensible statement can
+/// answer is refused instead (`docs/previous-period.md` section 4).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Warning {
+    /// Stable, for programs.
+    pub code: String,
+    /// One sentence for people: what was done, and how to get what was meant.
+    pub message: String,
+    /// The projection's alias it concerns, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
+    /// The field's uid it concerns, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+impl Warning {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Warning { code: code.to_string(), message: message.into(), projection: None, field: None }
+    }
+    pub fn projection(mut self, alias: impl Into<String>) -> Self {
+        self.projection = Some(alias.into());
+        self
+    }
+    pub fn field(mut self, uid: impl Into<String>) -> Self {
+        self.field = Some(uid.into());
+        self
+    }
 }
 
 impl<'a> Graph<'a> {
     pub fn new(datasource: &'a Datasource, dialect: std::sync::Arc<Dialect>) -> Self {
-        Graph { nodes: vec![], datasource, dialect }
+        Graph { nodes: vec![], datasource, dialect, warnings: vec![] }
+    }
+
+    /// Records a warning once: the visitors may meet the same thing on
+    /// several nodes.
+    pub fn warn(&mut self, w: Warning) {
+        if !self.warnings.contains(&w) {
+            self.warnings.push(w);
+        }
     }
 
     pub fn add_node(&mut self, mut node: Node<'a>) -> NodeId {

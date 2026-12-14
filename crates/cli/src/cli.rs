@@ -777,6 +777,9 @@ impl QueryArgs {
             for c in show::corrections(&v) {
                 eprintln!("{c}");
             }
+            for w in show::warnings(&v) {
+                eprintln!("{w}");
+            }
             println!("{}", show::datasource_line(&v));
             println!("{}", v["sql"].as_str().unwrap_or(""));
             for level in v["totals"].as_array().into_iter().flatten() {

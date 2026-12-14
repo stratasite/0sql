@@ -123,6 +123,16 @@ fn same_lod_dim(p: &ResolvedProjection, ld: &LodDim) -> bool {
         && p.def.decorators.iter().map(zsql_spec::Decorator::column_key).eq(ld.decorators.iter().map(zsql_spec::Decorator::column_key))
 }
 
+/// An excluded dimension: written bare it is the field at whatever grain
+/// the query projects it, `date` excluding `day(date)`.
+fn excludes(p: &ResolvedProjection, ld: &LodDim) -> bool {
+    if ld.decorators.is_empty() {
+        !p.is_calculation() && p.def.field_uid.as_deref() == Some(ld.field_uid.as_str())
+    } else {
+        same_lod_dim(p, ld)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_and_import_sub_graph<'a>(
     graph: &mut Graph<'a>,
@@ -392,8 +402,22 @@ fn apply_coarse<'a>(
     let lod_dim_ids: Vec<Id> =
         lod_dims.iter().filter_map(|ld| semantic.field_by_uid(&ld.field_uid, Some(FieldKind::Dimension)).map(|f| f.id)).collect();
 
+    if is_exclude {
+        for ld in lod_dims.iter().filter(|ld| !outer_dims.iter().any(|p| excludes(p, ld))) {
+            let name =
+                semantic.field_by_uid(&ld.field_uid, Some(FieldKind::Dimension)).map(|f| f.name.clone()).unwrap_or(ld.field_uid.clone());
+            graph.warn(
+                crate::dag::Warning::new(
+                    "lod_dimension_not_projected",
+                    format!("{calc_alias} excludes {name} at a grain the query does not project, so nothing is excluded. Exclude it as projected, or bare."),
+                )
+                .projection(calc_alias.clone())
+                .field(ld.field_uid.clone()),
+            );
+        }
+    }
     let target_dims: Vec<Rc<ResolvedProjection<'a>>> = if is_exclude {
-        outer_dims.iter().filter(|p| !lod_dims.iter().any(|ld| same_lod_dim(p, ld))).cloned().collect()
+        outer_dims.iter().filter(|p| !lod_dims.iter().any(|ld| excludes(p, ld))).cloned().collect()
     } else {
         let mut kept = Vec::new();
         for ld in lod_dims {

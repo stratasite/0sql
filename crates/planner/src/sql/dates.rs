@@ -98,6 +98,20 @@ impl Period {
 pub enum Shift {
     Days(i64),
     Months(i32),
+    /// An exact length under a day, or not whole days: `previous_period`
+    /// over hours or `/now` instants.
+    Seconds(i64),
+}
+
+impl Shift {
+    /// Roughly how long, for choosing the longer of two moves.
+    pub fn approx_seconds(self) -> i64 {
+        match self {
+            Shift::Days(n) => n * 86_400,
+            Shift::Months(n) => n as i64 * 2_629_746,
+            Shift::Seconds(n) => n,
+        }
+    }
 }
 
 thread_local! {
@@ -205,6 +219,7 @@ fn shift_instant(at: NaiveDateTime, s: Shift) -> NaiveDateTime {
     match s {
         Shift::Days(n) => at - Duration::days(n),
         Shift::Months(n) => shift_months(at, -n),
+        Shift::Seconds(n) => at - Duration::seconds(n),
     }
 }
 
@@ -257,7 +272,7 @@ pub fn parse_fixed(value: &str) -> Option<NaiveDateTime> {
 
 /// The field's finest declared grain when it is coarser than a day: an
 /// `order_month` column holds month starts, so a bound rounds to months.
-fn field_grain(field: &Field) -> Option<Grain> {
+pub fn field_grain(field: &Field) -> Option<Grain> {
     let finest = field.grains.iter().filter_map(|g| Grain::from_name(g)).min()?;
     (finest > Grain::Day).then_some(finest)
 }
@@ -323,6 +338,80 @@ fn as_days(p: Period) -> Period {
     let end = floor(p.end, Grain::Day, WeekStart::Monday);
     let end = if end == p.end { end } else { step(end, Grain::Day, 1) };
     Period { start, end, grain: Some(p.grain.unwrap_or(Grain::Day).max(Grain::Day)) }
+}
+
+/// How `previous_period` moves one `between` or `=` date filter: back by
+/// the filter's own length, so the earlier range is as long and ends where
+/// this one starts (`docs/previous-period.md` section 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeriodMove {
+    pub shift: Shift,
+    /// The current range's length.
+    pub length: Duration,
+}
+
+/// The move for a filter, or None when it has no length: another
+/// predicate, an instant, or an empty range.
+///
+/// 1. Whole calendar months move back that many months.
+/// 2. A range from a relative value at week grain or coarser to a point
+///    inside a later period ("to date") moves back the fewest whole units
+///    of that grain that cover it: QTD moves one quarter.
+/// 3. Anything else moves back by its exact length.
+pub fn previous_period_move(
+    dialect: &Dialect,
+    field: &Field,
+    predicate: Predicate,
+    value: &str,
+    value_end: Option<&str>,
+) -> Result<Option<PeriodMove>, String> {
+    let week = WeekStart::of(dialect);
+    let date_column = !matches!(field.data_type, Some(DataType::DateTime));
+    let read = |v: &str| -> Result<Period, String> {
+        let p = resolve(dialect, field, v, None)?;
+        Ok(if date_column { as_days(p) } else { p })
+    };
+    let (start, end) = match predicate {
+        Predicate::Equals => {
+            let p = read(value)?;
+            if p.is_instant() {
+                return Ok(None);
+            }
+            (p.start, p.end)
+        }
+        Predicate::Between => {
+            let s = read(value)?;
+            let e = read(value_end.unwrap_or(""))?;
+            (s.start, if e.is_instant() { e.start } else { e.end })
+        }
+        _ => return Ok(None),
+    };
+    if end <= start {
+        return Ok(None);
+    }
+    let length = end - start;
+    let month_start = |t: NaiveDateTime| t.time() == NaiveTime::MIN && t.day() == 1;
+    if month_start(start) && month_start(end) {
+        let months = (end.year() * 12 + end.month() as i32) - (start.year() * 12 + start.month() as i32);
+        return Ok(Some(PeriodMove { shift: Shift::Months(months), length }));
+    }
+    if is_dynamic(value) {
+        if let Some(g) = period(value, week).and_then(|p| p.grain).filter(|g| *g >= Grain::Week) {
+            let mut n = 1;
+            while step(start, g, n) < end {
+                n += 1;
+            }
+            let shift = match g {
+                Grain::Week => Shift::Days(7 * n as i64),
+                Grain::Month => Shift::Months(n),
+                Grain::Quarter => Shift::Months(3 * n),
+                _ => Shift::Months(12 * n),
+            };
+            return Ok(Some(PeriodMove { shift, length }));
+        }
+    }
+    let shift = if length.num_seconds() % 86_400 == 0 { Shift::Days(length.num_days()) } else { Shift::Seconds(length.num_seconds()) };
+    Ok(Some(PeriodMove { shift, length }))
 }
 
 /// A date filter on `x` as SQL (`docs/time-resolution.md` section 3).
@@ -580,5 +669,37 @@ mod tests {
         f.grains = vec!["month".into(), "quarter".into(), "year".into()];
         let s = with_now(at(NOW), || filter_sql(&pg, &f, "x", Predicate::GreaterThanOrEqualTo, "30d", None, None).unwrap());
         assert_eq!(s.replace("::DATE", ""), "x >= '2026-11-01'");
+    }
+
+    /// `docs/previous-period.md` section 2, today 2026-12-14.
+    #[test]
+    fn previous_period_moves_each_filter_by_its_own_length() {
+        let dialects = zsql_dialect::Dialects::builtin();
+        let pg = dialects.get("postgres").unwrap();
+        let earlier = |pred: Predicate, v: &str, e: Option<&str>| -> String {
+            with_now(at("2026-12-14 09:00:00"), || {
+                let f = field(DataType::Date);
+                let m = previous_period_move(&pg, &f, pred, v, e).unwrap().expect("a move");
+                filter_sql(&pg, &f, "x", pred, v, e, Some(m.shift)).unwrap().replace("::DATE", "")
+            })
+        };
+        use Predicate::{Between as B, Equals as E};
+        assert_eq!(earlier(B, "28d", Some("1d")), "x BETWEEN '2026-10-19' AND '2026-11-15'");
+        assert_eq!(earlier(B, "2026-03-03", Some("2026-04-17")), "x BETWEEN '2026-01-16' AND '2026-03-02'");
+        assert_eq!(earlier(E, "0q", None), "x BETWEEN '2026-07-01' AND '2026-09-30'");
+        assert_eq!(earlier(E, "1m", None), "x BETWEEN '2026-10-01' AND '2026-10-31'");
+        assert_eq!(earlier(B, "12m", Some("1m")), "x BETWEEN '2024-12-01' AND '2025-11-30'");
+        assert_eq!(earlier(B, "0q", Some("0d")), "x BETWEEN '2026-07-01' AND '2026-09-14'");
+        assert_eq!(earlier(B, "0m", Some("0d")), "x BETWEEN '2026-11-01' AND '2026-11-14'");
+        assert_eq!(earlier(B, "2m", Some("0d")), "x BETWEEN '2026-07-01' AND '2026-09-14'");
+        assert_eq!(earlier(E, "2026-11-15", None), "x = '2026-11-14'");
+        assert_eq!(earlier(B, "2024-03-01", Some("2024-03-31")), "x BETWEEN '2024-02-01' AND '2024-02-29'");
+        assert_eq!(earlier(B, "2024-03-01", Some("2024-03-28")), "x BETWEEN '2024-02-02' AND '2024-02-29'");
+        // A fixed range keeps the length rule even when it starts a quarter.
+        assert_eq!(earlier(B, "2026-10-01", Some("2026-12-14")), "x BETWEEN '2026-07-18' AND '2026-09-30'");
+        let none = with_now(at("2026-12-14 09:00:00"), || {
+            previous_period_move(&pg, &field(DataType::Date), Predicate::GreaterThanOrEqualTo, "28d", None).unwrap()
+        });
+        assert!(none.is_none());
     }
 }

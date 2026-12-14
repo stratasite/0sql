@@ -55,6 +55,9 @@ pub struct SqlResponse {
     pub columns: Vec<zsql_planner::columns::Column>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<zsql_spec::fuzzy::Correction>,
+    /// What the plan did not apply as written: always present, empty
+    /// when there is nothing to say.
+    pub warnings: Vec<zsql_planner::Warning>,
     /// The spec a shorthand `expr` made, and how each item was read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec: Option<Value>,
@@ -76,6 +79,7 @@ pub struct ExplainResponse {
     pub columns: Vec<zsql_planner::columns::Column>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub corrections: Vec<zsql_spec::fuzzy::Correction>,
+    pub warnings: Vec<zsql_planner::Warning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spec: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

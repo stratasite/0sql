@@ -215,7 +215,8 @@ impl Decorator {
             DecoratorKind::Customize => Some(format!("Custom({field_name})")),
         }
     }
-    /// Rails `Temporalizer#transform_label`: `LY`, `LQ`, `LM`, `LW`, `D/D`, with `%` when percent change.
+    /// Rails `Temporalizer#transform_label`: `LY`, `LQ`, `LM`, `LW`, `D/D`,
+    /// and `LP` for `previous_period`, with `%` when percent change.
     pub fn transform_label(&self) -> String {
         let t = self.str("transform").unwrap_or("");
         if t.is_empty() {

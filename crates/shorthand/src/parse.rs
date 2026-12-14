@@ -185,7 +185,7 @@ pub const PARTS: [&str; 12] = [
     "month_name",
     "year_month",
 ];
-pub const TEMPORALS: [&str; 5] = ["yoy", "qoq", "mom", "wow", "dod"];
+pub const TEMPORALS: [&str; 6] = ["yoy", "qoq", "mom", "wow", "dod", "prev"];
 pub const FRAME_FUNCTIONS: [&str; 5] = ["sum", "avg", "min", "max", "count"];
 pub const RANK_FUNCTIONS: [&str; 10] =
     ["rank", "dense_rank", "row_number", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value"];
