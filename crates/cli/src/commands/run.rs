@@ -223,6 +223,9 @@ pub fn run(project: &Project, model: &Model, query: &Query, context: Option<&Val
         }
     }
     if !opts.quiet {
+        for w in &outcome.plan_warnings {
+            eprintln!("warning: {}", w.message);
+        }
         for w in &outcome.manifest.warnings {
             eprintln!("warning: {w}");
         }

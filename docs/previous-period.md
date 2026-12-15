@@ -203,7 +203,7 @@ was not applied as written. This is the general rule from now on:
   used, or a value is NULL because it could not be computed.
 
 Shape, alongside `corrections` in every plan answer (server `sql`/query
-endpoints, MCP tools, `zsql sql --json`):
+endpoints, MCP tools, `zsql sql --json`) and in a run's answer:
 
 ```json
 "warnings": [
@@ -241,9 +241,11 @@ Warnings this plan adds:
 Existing refusals stay as they are. Converting any of them to warnings is
 case by case, later.
 
-Not yet: `POST .../run` and its job records do not carry warnings; the
-`sql` and `explain` answers (server, MCP, CLI) do. A run's warnings need
-a place in the job record, which is a follow-up.
+A run (`POST .../run`, the MCP `run` tool) answers with its plan's
+warnings too, worked out when it is planned. They are not kept with the
+job: jobs are shared by SQL, and two specs that plan the same statement
+may warn differently, so `GET /results/{id}` has none
+(docs/operating.md).
 
 ## Decisions (2026-12-14)
 

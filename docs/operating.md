@@ -343,6 +343,15 @@ finished, worked out when the response is sent, so a client can show
 `GET /results/{id}` sends `cache_age_secs` too, and no `cache`: the
 result is read by its id, not looked up.
 
+A run answers with its plan's `warnings` (`/run`, the MCP `run` tool),
+as `sql` and `explain` do: always there, `[]` when empty, in the JSON
+answer and the first line of an NDJSON stream; a run with totals has
+them once, beside `detail`. They are the request's, worked out when it
+is planned, so a hit warns as a miss does; they are not kept with the
+job, since another spec may plan the same statement, and
+`GET /results/{id}` has none. A CSV answer has no place for them: ask
+`sql` first. `zsql run` prints them to stderr as `warning: …`.
+
 A rerun of the same question (`fresh: true`, or a miss because a
 request's TTL was shorter than the stored result's age) replaces what
 was stored. A result that never expired ends then: it is marked dirty,

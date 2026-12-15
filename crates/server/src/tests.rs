@@ -1544,6 +1544,39 @@ async fn a_run_answers_with_rows_and_is_found_again() {
 /// A request that will not wait is answered with the id at once, and
 /// the id is asked about until the rows are there. A run that fails is
 /// a record that says so, not a failed request.
+/// A run answers with what its plan warned of, always, as `sql` does.
+/// A result read again by its id carries none: the warnings are the
+/// request's, and another spec may have planned the same statement.
+#[tokio::test]
+async fn a_run_answers_with_its_plans_warnings() {
+    let s = server();
+    assert_eq!(s.deploy(CS, "main", archive(CS, "one")).await.status, StatusCode::OK);
+    let file = sales("warnings");
+    let run = format!("/projects/{CS}/branches/main/run");
+    let ask = |expr: &str| json!({ "expr": expr, "connection": { "file": file.to_str().unwrap() } });
+
+    let plain = s.post(&run, ask("category asc, revenue")).await;
+    assert_eq!((plain.status, &plain.body["warnings"]), (StatusCode::OK, &json!([])), "{}", plain.body);
+
+    // Nothing dated to move: the comparison is NULL, and the run says why.
+    let a = s.post(&run, ask("category asc, yoy(revenue)")).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    assert_eq!(a.body["warnings"][0]["code"], "comparison_without_dates", "{}", a.body);
+    assert_eq!(a.body["rows"][0][1], Value::Null, "{}", a.body["rows"]);
+    let again = s.post(&run, ask("category asc, yoy(revenue)")).await;
+    assert_eq!((&again.body["cache"], &again.body["warnings"]), (&json!("hit"), &a.body["warnings"]), "a hit warns as well");
+
+    let read = s.get(&format!("/results/{}", a.body["id"].as_str().unwrap())).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert!(read.body.get("warnings").is_none(), "{}", read.body);
+
+    // Each line of a stream is a row; the first is the head, and it warns.
+    let body = serde_json::to_vec(&ask("category asc, yoy(revenue)")).unwrap();
+    let streamed = s.send(Method::POST, &run, &[("accept", "application/x-ndjson")], Some(("application/json", body))).await;
+    let first: Value = serde_json::from_slice(streamed.raw.split(|&b| b == b'\n').next().unwrap()).unwrap();
+    assert_eq!(first["warnings"][0]["code"], "comparison_without_dates", "{first}");
+}
+
 #[tokio::test]
 async fn a_run_is_answered_by_its_id_and_a_failure_is_recorded() {
     let s = server();

@@ -29,4 +29,5 @@ pub use request::{
 pub use time::{now, utc_minute, utc_stamp};
 
 pub use sample::{LoadedSample, Match, SampleStatement, Shape, Stats};
+pub use zsql_planner::Warning;
 pub use zsql_project::{Loaded, ProjectTest};

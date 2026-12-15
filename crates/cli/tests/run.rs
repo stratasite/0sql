@@ -55,6 +55,13 @@ fn a_query_runs_is_kept_and_answers_again_from_the_store() {
     assert!(out.contains('∅'), "a null status is shown as such: {out}");
     assert!(err.contains("3 rows (complete)") && err.contains("local (sqlite)"), "the footer: {err}");
 
+    // What the plan warned of is said on stderr, a hit as well as a miss.
+    for _ in 0..2 {
+        let (ok, out, err) = run(zsql(&home, &project).args(["run", "--expr", "status, yoy(total)"]));
+        assert!(ok, "{out}{err}");
+        assert!(err.contains("warning: ") && err.contains("is NULL"), "{err}");
+    }
+
     // The log is not the output. Unasked, a command logs nothing; asked,
     // it says what happened on stderr and prints exactly what it printed.
     assert!(!err.contains("zsql: "), "nothing was logged: {err}");

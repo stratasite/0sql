@@ -156,7 +156,7 @@ impl ServerHandle {
         let run_req =
             crate::exec::RunRequest { spec: Some(spec), context, wait: Some(wait.as_secs_f64()), ..crate::exec::RunRequest::default() };
         let planning = self.0.clone();
-        let (record, _how, wait) = blocking(move || crate::exec::submit(&planning, &org, &project, &branch, run_req)).await?;
+        let (record, _how, wait, _warnings) = blocking(move || crate::exec::submit(&planning, &org, &project, &branch, run_req)).await?;
         let job_id = record.id.clone();
         if let Some(cb) = on_job_id {
             cb(job_id.clone());
