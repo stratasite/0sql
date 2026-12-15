@@ -40,7 +40,11 @@ pub struct Plan {
     pub explain: Option<Explain>,
     /// One plan per total level the query asked for; see docs/totals.md.
     pub totals: Vec<LevelPlan>,
+    /// What the plan did not apply as written.
+    pub warnings: Vec<Warning>,
 }
+
+pub use dag::Warning;
 
 /// A total level planned: a statement of its own. Like the detail's, its
 /// `sql` carries no limit; the detail's row limit is added to it with
@@ -521,6 +525,7 @@ fn run_plan<'a>(
     }
     let explain = explain.then(|| Explain { nodes: explain_nodes(&graph), phases, inferred_lods: inferred_lods.to_vec() });
     let columns = columns::of(&graph);
+    let warnings = std::mem::take(&mut graph.warnings);
 
     Ok(Plan {
         sql,
@@ -531,6 +536,7 @@ fn run_plan<'a>(
         adapter: graph.datasource.adapter.clone(),
         explain,
         totals: vec![],
+        warnings,
     })
 }
 

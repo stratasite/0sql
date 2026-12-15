@@ -1411,7 +1411,8 @@ const WINDOW_FUNCTIONS: [&str; 15] = [
     "first_value",
     "last_value",
 ];
-const TRANSFORMS: [&str; 5] = ["year_over_year", "quarter_over_quarter", "month_over_month", "week_over_week", "day_over_day"];
+const TRANSFORMS: [&str; 6] =
+    ["year_over_year", "quarter_over_quarter", "month_over_month", "week_over_week", "day_over_day", "previous_period"];
 /// `["a", "b", "c"]` read out as `a, b or c`: what an unknown enum value's
 /// message offers in place of the value it got.
 fn one_of(allowed: &[&str]) -> String {
@@ -1836,14 +1837,20 @@ fn validate_lods(cx: &Cx, projections: &[Projection], filters: &[Filter], filter
     for p in projections {
         let Some(lod) = &p.lod else { continue };
         let alias = display_alias(cx, p);
-        // v1 scope (§7): refuse contribute / temporalize on lod: exclude or lod: fixed measures.
-        if p.is_measure_like()
-            && matches!(lod.kind, crate::LodKind::Exclude(_) | crate::LodKind::Fixed(_))
-            && p.decorators.iter().any(|d| matches!(d.kind, DecoratorKind::Contribute | DecoratorKind::Temporalize))
-        {
-            return Err(record_invalid(format!(
-                "Projection '{alias}': `contribute` and `temporalize` are not supported on `lod: exclude` or `lod: fixed` measures yet"
-            )));
+        // v1 scope (§7): refuse contribute on lod: exclude or lod: fixed measures,
+        // and temporalize on such a calculation; temporalize on a plain
+        // measure is planned (docs/previous-period.md section 3).
+        if p.is_measure_like() && matches!(lod.kind, crate::LodKind::Exclude(_) | crate::LodKind::Fixed(_)) {
+            if p.decorators.iter().any(|d| d.kind == DecoratorKind::Contribute) {
+                return Err(record_invalid(format!(
+                    "Projection '{alias}': `contribute` is not supported on `lod: exclude` or `lod: fixed` measures yet"
+                )));
+            }
+            if p.is_calculation() && p.decorators.iter().any(|d| d.kind == DecoratorKind::Temporalize) {
+                return Err(record_invalid(format!(
+                    "Projection '{alias}': `temporalize` is not supported on an `lod: exclude` or `lod: fixed` calculation yet"
+                )));
+            }
         }
         match &lod.kind {
             crate::LodKind::Exclude(dims) => {
@@ -3585,7 +3592,7 @@ mod tests {
         );
         assert_eq!(
             dec("temporalize", "transform", json!("decade_over_decade")),
-            "Validation failed: unknown transform \"decade_over_decade\"; use year_over_year, quarter_over_quarter, month_over_month, week_over_week or day_over_day (temporalize on Contact Date)"
+            "Validation failed: unknown transform \"decade_over_decade\"; use year_over_year, quarter_over_quarter, month_over_month, week_over_week, day_over_day or previous_period (temporalize on Contact Date)"
         );
         // Absent keeps the wording Rails' own validations use.
         assert_eq!(dec("truncate", "grain", Value::Null), "Validation failed: Grain must be set (Contact Date)");

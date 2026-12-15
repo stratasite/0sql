@@ -649,6 +649,9 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
         directly into a single SELECT instead of a redundant CTE + Merge (docs/calculations-redesign.md §6)";
     const NO_GROUPING_MERGE: &str = "Phase 1: identity sum([M]@m) collapses directly to [M]@m and pure-dimension \
         aggregates lift into child aggregations, removing root Merge GROUP BY and max() hacks (docs/calculations-redesign.md §3.2, §5)";
+    const NULL_COMPARISON: &str = "a period comparison with no date filter and no date projected has no earlier period: \
+        the column is NULL with a comparison_without_dates warning; Rails skipped it and showed the current value, \
+        which reads as no change (docs/previous-period.md section 2, approved 2026-12-14)";
     const TOP_N_NULLS_LAST: &str = "Phase 4: global top_n ranking by a nullable aggregate emits explicit NULLS LAST \
         so NULL-valued dimension groups never steal slot #1 on Postgres/DuckDB/Snowflake (docs/calculations-redesign.md §8.2, §8.3)";
     &[
@@ -827,6 +830,19 @@ pub const KNOWN_DIFFERENCES: &[(&str, &str, &str)] = {
             "ZsqlRegressionsTest#test_snapshot_top_n_ranks_at_the_snapshot#1",
             "sum(T0.\"inv_quantity_on_hand\") desc NULLS LAST",
             TOP_N_NULLS_LAST,
+        ),
+        // A comparison with nothing to move is NULL (2 base cases / 4 with @dev)
+        ("TemporalizerTest#test_should_skip_yoy_calc_since_no_date_proj_or_filter#1", "NULL AS \"LY(Web Net Paid)\"", NULL_COMPARISON),
+        ("TemporalizerTest#test_should_skip_yoy_calc_since_no_date_proj_or_filter#1@dev", "NULL AS \"LY(Web Net Paid)\"", NULL_COMPARISON),
+        (
+            "SegmentTest#test_a_snapshot_segment_shared_by_two_nodes_renders_its_date_join#1",
+            "NULL AS \"LY(Web Net Paid)\"",
+            NULL_COMPARISON,
+        ),
+        (
+            "SegmentTest#test_a_snapshot_segment_shared_by_two_nodes_renders_its_date_join#1@dev",
+            "NULL AS \"LY(Web Net Paid)\"",
+            NULL_COMPARISON,
         ),
     ]
 };

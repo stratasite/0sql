@@ -206,6 +206,7 @@ fn decorator(func: &str, n: Option<i64>, by: &[Field], order: &[(Field, String)]
                 "qoq" => "quarter_over_quarter",
                 "mom" => "month_over_month",
                 "wow" => "week_over_week",
+                "prev" => "previous_period",
                 _ => "day_over_day",
             };
             let mut d = json!({ "type": "temporalize", "transform": transform });

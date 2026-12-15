@@ -136,7 +136,7 @@ Order       <- PField (SP Dir)?
 FName       <- Truncate / Temporal / Share / Window
 Truncate    <- ('raw' / 'millisecond' / 'second' / 'minute' / 'hour' / 'day' / 'week'
               / 'month' / 'quarter' / 'year')i WB
-Temporal    <- ('yoy' / 'qoq' / 'mom' / 'wow' / 'dod')i ('_pct'i)? WB
+Temporal    <- ('yoy' / 'qoq' / 'mom' / 'wow' / 'dod' / 'prev')i ('_pct'i)? WB
 Share       <- ('share_filtered' / 'share')i WB
 Window      <- (('running_' / 'moving_')i ('sum' / 'avg' / 'min' / 'max' / 'count')i
               / ('dense_rank' / 'rank' / 'row_number' / 'percent_rank' / 'cume_dist'
@@ -298,7 +298,7 @@ ntile(store net paid, 4)       lag(store net paid, 1)             custom('upper(
 |---|---|---|
 | truncate | `hour() day() week() month() quarter() year()`, also `raw() minute() second() millisecond()` | `truncate.grain` |
 | extract | `extract(part, x)` with part one of `minute hour day_of_month day_of_week day_of_year week_of_year month quarter year day_name month_name year_month` | `extract.extract` |
-| temporalize | `yoy() qoq() mom() wow() dod()` for the prior period's value, `yoy_pct()` and the rest for the relative change | `temporalize.transform`, `percent_change` |
+| temporalize | `yoy() qoq() mom() wow() dod()` for the prior period's value, `prev()` for the range of the same length just before, `yoy_pct()` and the rest for the relative change | `temporalize.transform`, `percent_change` |
 | contribute | `share(x)`, `share(x by a, b)`; `share_filtered(x by a)` keeps the query's filters in the total | `contribute.partition_refs`, `ignore_partition_filters: false` |
 | window, frame | `running_sum running_avg running_min running_max running_count`; `moving_sum(x, 7)` and the other four moving forms | `window.mode`, `function`, `size` |
 | window, rank | `rank dense_rank row_number percent_rank cume_dist first_value last_value`, `ntile(x, 4)`, `lag(x, 1)`, `lead(x, 1)` | `window` with `mode: running`, `buckets`, `offset` |
@@ -310,8 +310,16 @@ date filters moved back that period, each keeping its predicate:
 `2023-01-01` on, `<=` likewise, and `between` moves both ends. A
 relative value (`5q`, `1m`) moves as the whole period it names. Nothing
 is widened to the projected grain, so a range the query cuts short
-stays cut short. At week or day grain `yoy` moves 364 days, so a week
-meets the same weekday a year earlier.
+stays cut short. At hour, day or week grain `yoy` moves 364 days, `qoq`
+91 and `mom` 28, so a week meets the same weekday a period earlier. The
+grain is that of the first projected date; other projected dates are
+not consulted.
+
+`prev()` (`previous_period`) moves each `between` or `=` date filter
+back by its own length: `date between 28d and 1d` compares with the 28
+days before. Whole months move by calendar months, and a range to date
+(`between 0q and 0d`) moves as its unit does, so QTD meets `qoq`. See
+`docs/previous-period.md`.
 
 Relative dates are `<n><unit>` with unit `h d w m q y`: `1m` is last
 month, `0d` today. `=` and `between` take the whole period; `>`, `>=`,

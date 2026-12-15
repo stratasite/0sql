@@ -63,6 +63,9 @@ pub struct Outcome {
     pub cache: CacheStatus,
     /// Where it was written, when it was.
     pub stored: Option<PathBuf>,
+    /// What the plan warned of: this request's, never kept with the
+    /// result, since two specs can plan to one statement.
+    pub plan_warnings: Vec<zsql_core::Warning>,
 }
 
 pub struct Engine {
@@ -125,6 +128,7 @@ impl Engine {
                             stored: Some(stored.dir.clone()),
                             manifest: stored.manifest,
                             batches,
+                            plan_warnings: planned.plan.warnings.clone(),
                         });
                     }
                 }
@@ -261,7 +265,7 @@ impl Engine {
             (Some(store), true) => Some(store.write(&manifest, &batches)?.dir),
             _ => None,
         };
-        Ok(Outcome { manifest, batches, cache, stored })
+        Ok(Outcome { manifest, batches, cache, stored, plan_warnings: planned.plan.warnings.clone() })
     }
 }
 

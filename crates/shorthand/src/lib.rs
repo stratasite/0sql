@@ -72,7 +72,7 @@ Forms:
                truncate: hour day week month quarter year (also raw minute second millisecond)
                extract(part, x): minute hour day_of_month day_of_week day_of_year week_of_year month quarter year
                                  day_name month_name year_month
-               yoy qoq mom wow dod (prior period), yoy_pct ... (relative change)
+               yoy qoq mom wow dod prev (prior period), yoy_pct ... (relative change)
                share(x), share(x by region), share_filtered(x by region) (keeps the query's filters in the total)
                running_sum/avg/min/max/count(x by a order by b), moving_avg(x, 7 by a) (7 rows in the frame)
                rank dense_rank row_number percent_rank cume_dist first_value last_value, ntile(x, 4), lag(x, 1), lead(x, 1)

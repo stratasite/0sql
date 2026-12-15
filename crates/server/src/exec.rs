@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
-use zsql_core::SqlRequest;
+use zsql_core::{SqlRequest, Warning};
 use zsql_exec::{How, Kind, Record, Status, Submit};
 use zsql_spec::SecurityContext;
 
@@ -145,6 +145,9 @@ struct Planned {
     columns: Value,
     /// Each total level asked for, with the detail's row limit.
     levels: Vec<PlannedLevel>,
+    /// What the planner did in place of what was asked: the request's,
+    /// not its result's, so never kept with a job.
+    warnings: Vec<Warning>,
 }
 
 /// A total level planned: its statement, where it runs, and what it
@@ -178,6 +181,7 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
     let sql = planned.plan.sql_with_limit(row_limit, &dialect).map_err(zsql_core::Error::from)?;
     let datasource = planned.plan.datasource_uid.clone();
     let columns = to_json(&planned.plan.columns)?;
+    let warnings = planned.plan.warnings;
     // A level takes the detail's row limit, so a query of its own with
     // that limit plans to the same statement and shares its result.
     let levels = planned
@@ -197,7 +201,7 @@ fn plan(app: &Shared, (org, uid, branch): (&str, &str, &str), req: &RunRequest) 
             })
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
-    Ok(Planned { model, spec: planned.spec, sql, datasource, row_limit, columns, levels })
+    Ok(Planned { model, spec: planned.spec, sql, datasource, row_limit, columns, levels, warnings })
 }
 
 /// What runs one statement and cannot run a request's totals with it:
@@ -294,8 +298,15 @@ pub(crate) fn kept(sent: &Map<String, Value>) -> Option<Vec<u8>> {
     (!sent.is_empty()).then(|| serde_json::to_vec(sent).unwrap_or_default())
 }
 
-pub(crate) fn submit(app: &Shared, org: &str, uid: &str, branch: &str, req: RunRequest) -> Result<(Record, How, Duration), ApiError> {
-    submit_for(app, (org, uid, branch), req, None)
+/// A request run as `/run` runs it, with the warnings its plan carried.
+pub(crate) fn submit(
+    app: &Shared,
+    org: &str,
+    uid: &str,
+    branch: &str,
+    req: RunRequest,
+) -> Result<(Record, How, Duration, Vec<Warning>), ApiError> {
+    submit_warned(app, (org, uid, branch), req, None)
 }
 
 /// A prep job a pull is made for, and what is left of its deadline.
@@ -310,12 +321,22 @@ fn submit_for(
     req: RunRequest,
     parent: Option<Parent>,
 ) -> Result<(Record, How, Duration), ApiError> {
+    submit_warned(app, scope, req, parent).map(|(record, how, wait, _)| (record, how, wait))
+}
+
+fn submit_warned(
+    app: &Shared,
+    scope: (&str, &str, &str),
+    req: RunRequest,
+    parent: Option<Parent>,
+) -> Result<(Record, How, Duration, Vec<Warning>), ApiError> {
     let planned = plan(app, scope, &req)?;
     one_statement(&planned)?;
-    let Planned { model, spec, sql, datasource, row_limit, columns, .. } = planned;
+    let Planned { model, spec, sql, datasource, row_limit, columns, warnings, .. } = planned;
     let sent = sent_for(&req, &datasource, &datasource)?;
     let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit, sent };
-    submit_statement(app, scope, &model, statement, &req, parent)
+    let (record, how, wait) = submit_statement(app, scope, &model, statement, &req, parent)?;
+    Ok((record, how, wait, warnings))
 }
 
 /// One statement of a request, to hand to the runs.
@@ -402,8 +423,8 @@ fn submit_statement(
 /// What a request to run was answered by: one statement, or a group of
 /// them when it asked for totals.
 enum Submitted {
-    One(Box<Record>, How, Duration),
-    Group(Group, Duration),
+    One(Box<Record>, How, Duration, Vec<Warning>),
+    Group(Group, Duration, Vec<Warning>),
 }
 
 /// The statements one request with totals is answered by, the detail
@@ -451,13 +472,13 @@ fn submit_run(app: &Shared, (org, uid, branch): (&str, &str, &str), req: RunRequ
     let scope = (org, uid, branch);
     let planned = plan(app, scope, &req)?;
     if planned.levels.is_empty() {
-        let Planned { model, spec, sql, datasource, row_limit, columns, .. } = planned;
+        let Planned { model, spec, sql, datasource, row_limit, columns, warnings, .. } = planned;
         let sent = sent_for(&req, &datasource, &datasource)?;
         let statement = Statement { sql, datasource, columns, spec: spec.or(req.spec.clone()), expr: req.expr.clone(), row_limit, sent };
         let (record, how, wait) = submit_statement(app, scope, &model, statement, &req, None)?;
-        return Ok(Submitted::One(Box::new(record), how, wait));
+        return Ok(Submitted::One(Box::new(record), how, wait, warnings));
     }
-    let Planned { model, spec, sql, datasource, row_limit, columns, levels } = planned;
+    let Planned { model, spec, sql, datasource, row_limit, columns, levels, warnings } = planned;
     let at = datasource.clone();
     let sent = sent_for(&req, &at, &at)?;
     let detail =
@@ -482,7 +503,7 @@ fn submit_run(app: &Shared, (org, uid, branch): (&str, &str, &str), req: RunRequ
         .jobs()
         .put_group(&zsql_exec::Group { id: id.clone(), org_uid: org.into(), project_uid: uid.into(), branch: branch.into(), parts: kept })
         .map_err(internal)?;
-    Ok(Submitted::Group(Group { id, parts }, wait))
+    Ok(Submitted::Group(Group { id, parts }, wait, warnings))
 }
 
 /// A group of the org asking, with each of its jobs as it stands now.
@@ -524,14 +545,14 @@ fn limit_applied(record: &Record) -> Option<bool> {
 /// rows, and each level with its first page. 202 while any part has not
 /// ended. A part that failed says so in its own entry; the group's
 /// status is the detail's.
-async fn group_body(app: &Shared, group: Group, page: (u64, u64)) -> Result<(StatusCode, Value), ApiError> {
+async fn group_body(app: &Shared, group: Group, page: (u64, u64), warnings: Option<&[Warning]>) -> Result<(StatusCode, Value), ApiError> {
     let running = group.parts.iter().any(|p| !p.record.status.is_final());
     let mut detail = Value::Null;
     let mut totals = Vec::new();
     for Part { mut record, how, columns, level } in group.parts {
         record.presentation = Some(columns);
         let applied = limit_applied(&record);
-        let mut body = described(app, record, how, if level.is_none() { page } else { (0, PAGE) }).await?;
+        let mut body = described(app, record, how, if level.is_none() { page } else { (0, PAGE) }, None).await?;
         if let Some(applied) = applied {
             body["limit_applied"] = json!(applied);
         }
@@ -548,14 +569,24 @@ async fn group_body(app: &Shared, group: Group, page: (u64, u64)) -> Result<(Sta
     }
     let status = if running { json!("running") } else { detail["status"].clone() };
     let code = if running { StatusCode::ACCEPTED } else { StatusCode::OK };
-    Ok((code, json!({ "id": group.id, "status": status, "detail": detail, "totals": totals })))
+    let mut body = json!({ "id": group.id, "status": status, "detail": detail, "totals": totals });
+    if let Some(warnings) = warnings {
+        body["warnings"] = to_json(warnings)?;
+    }
+    Ok((code, body))
 }
 
 /// A group as an answer: JSON is the whole set; CSV and NDJSON stream
 /// the detail, with the group's id in a header.
-async fn group_answer(app: &Shared, group: Group, page: (u64, u64), headers: &HeaderMap) -> Result<Response, ApiError> {
+async fn group_answer(
+    app: &Shared,
+    group: Group,
+    page: (u64, u64),
+    headers: &HeaderMap,
+    warnings: Option<Vec<Warning>>,
+) -> Result<Response, ApiError> {
     if shape_of(headers)? == Shape::Json {
-        let (code, body) = group_body(app, group, page).await?;
+        let (code, body) = group_body(app, group, page, warnings.as_deref()).await?;
         let mut response = (code, Json(body)).into_response();
         response.headers_mut().insert(header::VARY, header::HeaderValue::from_static("accept"));
         return Ok(response);
@@ -564,7 +595,7 @@ async fn group_answer(app: &Shared, group: Group, page: (u64, u64), headers: &He
     let detail = group.parts.into_iter().next().ok_or_else(|| gone(&id))?;
     let mut record = detail.record;
     record.presentation = Some(detail.columns);
-    let mut response = answer(app, record, detail.how, page, headers).await?;
+    let mut response = answer(app, record, detail.how, page, headers, warnings).await?;
     if let Ok(v) = header::HeaderValue::from_str(&id) {
         response.headers_mut().insert(GROUP_HEADER, v);
     }
@@ -695,7 +726,7 @@ pub(crate) async fn sql_exec(
     let (record, wait) = blocking(move || submit_sql(&running, &org, &uid, &branch, req)).await?;
     let job = record.id.clone();
     let record = settled(&app, record, wait).await?;
-    met(answer(&app, record, None, page, &headers).await, "started", job)
+    met(answer(&app, record, None, page, &headers, None).await, "started", job)
 }
 
 /// A response with how its request was met, for the request log.
@@ -842,14 +873,24 @@ pub(crate) fn takes_gzip(headers: &HeaderMap) -> bool {
 /// The record as an answer: with its rows when it has them, 202 while
 /// it has not ended. As JSON, a page of the rows; as NDJSON or CSV, all
 /// of them, sent as they are kept or made from them a member at a time.
-async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64), headers: &HeaderMap) -> Result<Response, ApiError> {
+/// `warnings` are the plan's, when this request planned it: a result
+/// asked after by its id carries none, since another spec may have
+/// planned the same statement.
+async fn answer(
+    app: &Shared,
+    record: Record,
+    how: Option<How>,
+    page: (u64, u64),
+    headers: &HeaderMap,
+    warnings: Option<Vec<Warning>>,
+) -> Result<Response, ApiError> {
     // What the request accepts is settled first: one that takes only
     // Arrow is refused before anything is fetched, and whether the run
     // has ended yet or not.
     let shape = shape_of(headers)?;
     let status = if record.status.is_final() { StatusCode::OK } else { StatusCode::ACCEPTED };
     if record.status != Status::Succeeded {
-        return Ok((status, Json(head(&record, how)?)).into_response());
+        return Ok((status, Json(head(&record, how, warnings.as_deref())?)).into_response());
     }
     let (runs, read) = (app.runs.clone(), record.clone());
     // Fetched from the object store first, when another node made it.
@@ -858,7 +899,7 @@ async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)
     match shape {
         Shape::Csv => Ok(streamed(&record, CSV, gzip, move |emit| lines.csv(gzip, emit))),
         Shape::Ndjson => {
-            let mut first = head(&record, how)?;
+            let mut first = head(&record, how, warnings.as_deref())?;
             first["columns"] = Value::Array(columns(&record, &lines));
             let mut first =
                 serde_json::to_vec(&first).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
@@ -874,7 +915,7 @@ async fn answer(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)
             }))
         }
         Shape::Json => {
-            let (body, text) = blocking(move || paged(&record, how, &lines, page)).await?;
+            let (body, text) = blocking(move || paged(&record, how, &lines, page, warnings.as_deref())).await?;
             // The rows are spliced in as the lines they are kept as: each
             // is a JSON array already, and none is parsed to be written
             // out again.
@@ -932,8 +973,11 @@ pub(crate) fn columns(record: &Record, lines: &zsql_exec::Lines) -> Vec<Value> {
 
 /// The record without its rows: how the request was met and how long
 /// the result answers.
-fn head(record: &Record, how: Option<How>) -> Result<Value, ApiError> {
+fn head(record: &Record, how: Option<How>, warnings: Option<&[Warning]>) -> Result<Value, ApiError> {
     let mut body = serde_json::to_value(record).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Internal", e.to_string()))?;
+    if let Some(warnings) = warnings {
+        body["warnings"] = to_json(warnings)?;
+    }
     if let Some(how) = how {
         body["cache"] = json!(match how {
             How::Hit => "hit",
@@ -964,8 +1008,14 @@ fn head(record: &Record, how: Option<How>) -> Result<Value, ApiError> {
 
 /// The record with a page's place and columns, and the page's rows as
 /// the lines they are kept as.
-fn paged(record: &Record, how: Option<How>, lines: &zsql_exec::Lines, (offset, limit): (u64, u64)) -> Result<(Value, Vec<u8>), ApiError> {
-    let mut body = head(record, how)?;
+fn paged(
+    record: &Record,
+    how: Option<How>,
+    lines: &zsql_exec::Lines,
+    (offset, limit): (u64, u64),
+    warnings: Option<&[Warning]>,
+) -> Result<(Value, Vec<u8>), ApiError> {
+    let mut body = head(record, how, warnings)?;
     let (text, returned) = lines.page(offset, limit).map_err(internal)?;
     let total = record.row_count.unwrap_or(0);
     body["offset"] = json!(offset);
@@ -980,14 +1030,20 @@ fn paged(record: &Record, how: Option<How>, lines: &zsql_exec::Lines, (offset, l
 
 /// The record as JSON, with how the request was met and, when the run
 /// succeeded, a page of its rows: for a tool, which is handed a value.
-pub(crate) async fn described(app: &Shared, record: Record, how: Option<How>, page: (u64, u64)) -> Result<Value, ApiError> {
+pub(crate) async fn described(
+    app: &Shared,
+    record: Record,
+    how: Option<How>,
+    page: (u64, u64),
+    warnings: Option<Vec<Warning>>,
+) -> Result<Value, ApiError> {
     if record.status != Status::Succeeded {
-        return head(&record, how);
+        return head(&record, how, warnings.as_deref());
     }
     let runs = app.runs.clone();
     blocking(move || {
         let lines = runs.rows(&record).and_then(|dir| zsql_exec::Lines::open(&dir)).map_err(internal)?;
-        let (mut body, text) = paged(&record, how, &lines, page)?;
+        let (mut body, text) = paged(&record, how, &lines, page, warnings.as_deref())?;
         let rows = text
             .split(|&b| b == b'\n')
             .filter(|l| !l.is_empty())
@@ -1008,9 +1064,9 @@ pub(crate) async fn run_for_tool(app: &Shared, asked: ToolRun, wait: Duration, p
     let ToolRun { org, uid, branch, spec, context, fresh, cache_ttl } = asked;
     let req = RunRequest { spec: Some(spec), context, fresh, cache_ttl, wait: Some(wait.as_secs_f64()), ..RunRequest::default() };
     let planning = app.clone();
-    let (record, how, wait) = blocking(move || submit(&planning, &org, &uid, &branch, req)).await?;
+    let (record, how, wait, warnings) = blocking(move || submit(&planning, &org, &uid, &branch, req)).await?;
     let record = settled(app, record, wait).await?;
-    described(app, record, Some(how), page).await
+    described(app, record, Some(how), page, Some(warnings)).await
 }
 
 /// What a tool asks to be run.
@@ -1028,7 +1084,7 @@ pub(crate) struct ToolRun {
 pub(crate) async fn result_for_tool(app: &Shared, org: &str, id: String, wait: Duration, page: (u64, u64)) -> Result<Value, ApiError> {
     let record = of_org(app, org, &id).await?;
     let record = settled(app, record, wait).await?;
-    described(app, record, None, page).await
+    described(app, record, None, page, None).await
 }
 
 /// A whole result made on a blocking thread and sent as it is made:
@@ -1088,19 +1144,19 @@ pub(crate) async fn run(
         How::Started => "started",
     };
     match blocking(move || submit_run(&planning, (&org, &uid, &branch), req)).await? {
-        Submitted::One(record, how, wait) => {
+        Submitted::One(record, how, wait, warnings) => {
             let job = record.id.clone();
             let record = settled(&app, *record, wait).await?;
-            met(answer(&app, record, Some(how), page, &headers).await, outcome(how), job)
+            met(answer(&app, record, Some(how), page, &headers, Some(warnings)).await, outcome(how), job)
         }
-        Submitted::Group(group, wait) => {
+        Submitted::Group(group, wait, warnings) => {
             // Met by what ran: started if any part did, attached if any
             // joined a run, and a hit when every part was kept.
             let hows: Vec<How> = group.parts.iter().filter_map(|p| p.how).collect();
             let how = [How::Started, How::Attached].into_iter().find(|h| hows.contains(h)).unwrap_or(How::Hit);
             let id = group.id.clone();
             let group = settled_group(&app, group, wait).await?;
-            met(group_answer(&app, group, page, &headers).await, outcome(how), id)
+            met(group_answer(&app, group, page, &headers, Some(warnings)).await, outcome(how), id)
         }
     }
 }
@@ -1117,11 +1173,11 @@ pub(crate) async fn result(
     if id.starts_with(GROUP_PREFIX) {
         let group = group_of(&app, &org, &id).await?;
         let group = settled_group(&app, group, wait).await?;
-        return group_answer(&app, group, page, &headers).await;
+        return group_answer(&app, group, page, &headers, None).await;
     }
     let record = of_org(&app, &org, &id).await?;
     let record = settled(&app, record, wait).await?;
-    answer(&app, record, None, page, &headers).await
+    answer(&app, record, None, page, &headers, None).await
 }
 
 /// What changed, for results that read it to stop answering.
