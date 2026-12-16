@@ -27,17 +27,9 @@ pub fn run<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQ
     if measures.is_empty() {
         return Ok(());
     }
-    let date_projected = first_date(q).is_some();
-    let date_filters = || q.filters.iter().chain(q.projections.iter().flat_map(|p| p.filters.iter())).filter(|f| f.is_date());
-    let has_dates = date_projected || date_filters().next().is_some();
-    // `previous_period` moves a date filter by its length, so only one
-    // with a length counts.
-    let movable =
-        date_projected || date_filters().any(|f| f.others.is_empty() && matches!(f.def.predicate, Predicate::Between | Predicate::Equals));
-    let (nulls, measures): (Vec<_>, Vec<_>) =
-        measures.into_iter().partition(|mp| !has_dates || (is_previous(&temporalizer(mp)) && !movable));
     // A comparison with nothing to move is NULL where the measure stands,
     // in the statement as it is.
+    let (nulls, measures): (Vec<_>, Vec<_>) = measures.into_iter().partition(|mp| !has_earlier_period(graph, q, mp));
     for mp in &nulls {
         null_comparison(graph, semantic, q, mp, &temporalizer(mp));
     }
@@ -69,13 +61,90 @@ fn is_previous(t: &Decorator) -> bool {
     t.str("transform") == Some("previous_period")
 }
 
+/// One comparison: its transform, and the date it is grouped by, which
+/// decides how far it moves (`docs/previous-period.md`, "The comparison
+/// date"). Every node cloned for the comparison moves by the same rules.
+#[derive(Clone)]
+struct Comparison<'a> {
+    t: Decorator,
+    /// The first projected date the measure is grouped by: the query's
+    /// first date, unless the measure's lod leaves it out. None when the
+    /// measure is one figure for the whole filtered period.
+    date: Option<Rc<ResolvedProjection<'a>>>,
+}
+
+impl std::ops::Deref for Comparison<'_> {
+    type Target = Decorator;
+    fn deref(&self) -> &Decorator {
+        &self.t
+    }
+}
+
+/// The node an `lod: exclude` or `lod: fixed` measure is read from, a
+/// coarser aggregation than the query's.
+fn coarse_node(graph: &Graph, mp: &Projected) -> Option<NodeId> {
+    match graph.nodes[graph.root()].field_refs.get(&crate::dag::RefKey::Proj(mp.proj.pid)) {
+        Some(Reference::Node { node, .. }) if graph.nodes[*node].purpose != Some("lod_include") => Some(*node),
+        _ => None,
+    }
+}
+
+/// The first projected date `node` still groups by.
+fn grouped_date<'a>(graph: &Graph<'a>, q: &ResolvedQuery<'a>, node: NodeId) -> Option<Rc<ResolvedProjection<'a>>> {
+    q.projections.iter().filter(|p| p.field.map(|f| f.is_date()).unwrap_or(false)).find(|p| graph.nodes[node].has_proj(p.pid)).cloned()
+}
+
+/// The date `mp` is grouped by: what its own node groups by when it is
+/// read from a coarser one, the query's first date otherwise.
+fn comparison_date<'a>(graph: &Graph<'a>, q: &ResolvedQuery<'a>, mp: &Projected<'a>) -> Option<Rc<ResolvedProjection<'a>>> {
+    match coarse_node(graph, mp) {
+        Some(coarse) => grouped_date(graph, q, coarse),
+        None => first_date(q).cloned(),
+    }
+}
+
+/// Whether `mp` has an earlier period to compare with: a date it is
+/// grouped by, or a date filter that reaches it (for `previous_period`,
+/// one with a length). Only the filters on the measure's own nodes
+/// count, not another measure's.
+fn has_earlier_period<'a>(graph: &Graph<'a>, q: &ResolvedQuery<'a>, mp: &Projected<'a>) -> bool {
+    if comparison_date(graph, q, mp).is_some() {
+        return true;
+    }
+    let previous = is_previous(&temporalizer(mp));
+    let movable = |f: &crate::resolved::ResolvedFilter| {
+        f.is_date() && (!previous || (f.others.is_empty() && matches!(f.def.predicate, Predicate::Between | Predicate::Equals)))
+    };
+    let own = coarse_node(graph, mp)
+        .or_else(|| graph.live().find(|n| n.purpose.is_none() && n.kind == NodeKind::Aggregation && n.has_proj(mp.proj.pid)).map(|n| n.id));
+    match own {
+        Some(n) => filters_under(graph, n).into_iter().any(movable),
+        // A calculation reads measures from several nodes: any date
+        // filter in the query counts.
+        None => q.filters.iter().chain(q.projections.iter().flat_map(|p| p.filters.iter())).any(|f| movable(f)),
+    }
+}
+
+/// The filters on `node` and on every node it reads.
+fn filters_under<'g, 'a>(graph: &'g Graph<'a>, node: NodeId) -> Vec<&'g crate::resolved::ResolvedFilter<'a>> {
+    let mut out: Vec<_> = graph.nodes[node].filters.iter().map(|f| &*f.filter).collect();
+    for &i in &graph.nodes[node].inputs {
+        out.extend(filters_under(graph, i));
+    }
+    out
+}
+
 /// A comparison with nothing to move: no date filter and no date
 /// projected (for `previous_period`, no date filter with a length).
 /// The earlier value cannot be told apart from the current one, so it
 /// is NULL, and a warning says why.
 fn null_comparison<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>, mp: &Projected<'a>, t: &Decorator) {
     let transform = t.str("transform").unwrap_or("");
-    let how = if is_previous(t) { "a date filter with a length (between or =)" } else { "a date filter or a projected date" };
+    let how = match (is_previous(t), first_date(q).is_some()) {
+        (true, _) => "a date filter with a length (between or =)",
+        (false, true) => "a date filter, since its lod leaves out the projected date",
+        (false, false) => "a date filter or a projected date",
+    };
     graph.warn(
         Warning::new(
             "comparison_without_dates",
@@ -97,9 +166,8 @@ fn unit(t: &Decorator) -> String {
     t.str("transform").unwrap_or("ERROR").split('_').next().unwrap_or("ERROR").to_string()
 }
 
-fn projected_grain(q: &ResolvedQuery) -> Option<String> {
-    let date = q.projections.iter().find(|p| p.field.map(|f| f.is_date()).unwrap_or(false))?;
-    date.def.decorators.iter().find(|d| d.kind == DecoratorKind::Truncate).and_then(|d| d.grain().map(str::to_string))
+fn projected_grain(date: Option<&ResolvedProjection>) -> Option<String> {
+    date?.def.decorators.iter().find(|d| d.kind == DecoratorKind::Truncate).and_then(|d| d.grain().map(str::to_string))
 }
 
 fn digest(name: &str, t: &Decorator) -> String {
@@ -108,7 +176,7 @@ fn digest(name: &str, t: &Decorator) -> String {
 }
 
 fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &ResolvedQuery<'a>, mp: &Projected<'a>) -> Result<()> {
-    let t = temporalizer(mp);
+    let t = Comparison { t: temporalizer(mp), date: comparison_date(graph, q, mp) };
     let field = mp.field().expect("measure field");
     // Support `temporalize` over `lod: include` (`re_agg` Merge with purpose `lod_include`):
     // clone & shift the inner sub-graph back one period and push projected dates forward.
@@ -187,13 +255,13 @@ fn process_table<'a>(graph: &mut Graph<'a>, semantic: &'a SemanticModel, q: &Res
 /// earlier period: the coarse node is cloned with its date filters moved
 /// back and any date it still projects pushed forward. An excluded date
 /// is not projected there, so the earlier value is one figure for the
-/// whole earlier period.
+/// whole earlier period, and it moves as with no date projected.
 fn process_coarse_lod<'a>(
     graph: &mut Graph<'a>,
     semantic: &'a SemanticModel,
     q: &ResolvedQuery<'a>,
     mp: &Projected<'a>,
-    t: &Decorator,
+    t: &Comparison<'a>,
     current: Rc<ResolvedProjection<'a>>,
     coarse: NodeId,
 ) -> Result<()> {
@@ -203,7 +271,7 @@ fn process_coarse_lod<'a>(
     let field = mp.field().ok_or_else(|| Error::Resolution(format!("{} has no measure", mp.alias)))?;
     let prior_alias = digest(&format!("{}|lod_coarse", mp.alias), t);
     let shifted = shifted_lod_entity(graph, semantic, q, coarse, t)?;
-    transform_date_projections(graph, shifted, t, q)?;
+    transform_date_projections(graph, shifted, t)?;
     let mut prior = ResolvedProjection::for_field(field);
     prior.def.alias = Some(prior_alias.clone());
     prior.def.ordinal = current.def.ordinal;
@@ -263,7 +331,7 @@ fn process_calculation<'a>(
     mp: &Projected<'a>,
     merge: NodeId,
 ) -> Result<()> {
-    let t = temporalizer(mp);
+    let t = Comparison { t: temporalizer(mp), date: first_date(q).cloned() };
     let original = mp.proj.def.sql.clone().unwrap_or_default();
     let mut transformed = update_transformed_fields(graph, semantic, q, &mp.proj, &original, &t)?;
     for r in mp.proj.def.projection_refs.clone() {
@@ -287,7 +355,7 @@ fn update_transformed_fields<'a>(
     q: &ResolvedQuery<'a>,
     calc: &Rc<ResolvedProjection<'a>>,
     sql: &str,
-    t: &Decorator,
+    t: &Comparison<'a>,
 ) -> Result<String> {
     let mut out = sql.to_string();
     for m in calc.field_refs.iter().filter(|f| f.is_measure()) {
@@ -305,7 +373,7 @@ fn update_transformed_projection_refs<'a>(
     sql: &str,
     alias: &str,
     merge: NodeId,
-    t: &Decorator,
+    t: &Comparison<'a>,
     parent: &Rc<ResolvedProjection<'a>>,
 ) -> Result<String> {
     let Some(pj) = graph.nodes[merge].projections.iter().find(|p| p.proj.match_alias(alias)).cloned() else { return Ok(sql.to_string()) };
@@ -337,7 +405,7 @@ fn transformed_formula<'a>(
     q: &ResolvedQuery<'a>,
     calc: &Rc<ResolvedProjection<'a>>,
     merge: NodeId,
-    t: &Decorator,
+    t: &Comparison<'a>,
     seen: &mut Vec<usize>,
 ) -> Result<String> {
     let original = calc.def.sql.clone().unwrap_or_default();
@@ -372,7 +440,7 @@ fn process_compound<'a>(
     merge: NodeId,
     exp: &'a zsql_semantic::Expression,
 ) -> Result<()> {
-    let t = temporalizer(mp);
+    let t = Comparison { t: temporalizer(mp), date: first_date(q).cloned() };
     let mut original = exp.sql.clone().unwrap_or_default();
     let refs: Vec<&Field> = exp.dimension_ref_ids.iter().chain(exp.measure_ref_ids.iter()).filter_map(|i| semantic.field(*i)).collect();
     for f in &refs {
@@ -401,7 +469,7 @@ fn transformed_calculation<'a>(
     semantic: &'a SemanticModel,
     q: &ResolvedQuery<'a>,
     measure: &'a Field,
-    t: &Decorator,
+    t: &Comparison<'a>,
     agg: Option<NodeId>,
     mp: Option<&Projected<'a>>,
 ) -> Result<Rc<ResolvedProjection<'a>>> {
@@ -485,7 +553,7 @@ fn find_or_create_transformed_node<'a>(
     semantic: &'a SemanticModel,
     q: &ResolvedQuery<'a>,
     measure: &'a Field,
-    t: &Decorator,
+    t: &Comparison<'a>,
     agg: NodeId,
 ) -> Result<NodeId> {
     let transform = t.str("transform").unwrap_or("").to_string();
@@ -527,8 +595,8 @@ fn find_or_create_transformed_node<'a>(
     clone_inputs_and_strategies(graph, semantic, q, agg, id, t, false)?;
     graph.nodes[id].purpose = Some("temporal");
     graph.nodes[id].transform = Some(transform);
-    transform_date_projections(graph, id, t, q)?;
-    transform_date_filters(graph, id, t, q)?;
+    transform_date_projections(graph, id, t)?;
+    transform_date_filters(graph, id, t)?;
     Ok(id)
 }
 
@@ -570,7 +638,7 @@ fn clone_inputs_and_strategies<'a>(
     q: &ResolvedQuery<'a>,
     src: NodeId,
     dst: NodeId,
-    t: &Decorator,
+    t: &Comparison<'a>,
     recurse_plain: bool,
 ) -> Result<()> {
     for input in graph.nodes[src].inputs.clone() {
@@ -622,7 +690,7 @@ fn shifted_snapshot<'a>(
     semantic: &'a SemanticModel,
     q: &ResolvedQuery<'a>,
     snap: NodeId,
-    t: &Decorator,
+    t: &Comparison<'a>,
 ) -> Result<NodeId> {
     let projections: Vec<Rc<ResolvedProjection<'a>>> = graph.nodes[snap].projections.iter().map(|p| p.proj.clone()).collect();
     let mut filters: Vec<Filtered<'a>> = graph.nodes[snap].filters.iter().filter(|f| !f.is_date()).cloned().collect();
@@ -636,7 +704,7 @@ fn shifted_snapshot<'a>(
     graph.nodes[id].extra_where = snap_extra_where;
     crate::resolver::set_subtrees(graph, id, semantic, q)?;
     graph.nodes[id].purpose = Some("snapshot");
-    transform_date_filters(graph, id, t, q)?;
+    transform_date_filters(graph, id, t)?;
     Ok(id)
 }
 
@@ -656,7 +724,7 @@ fn shifted_lod_entity<'a>(
     semantic: &'a SemanticModel,
     q: &ResolvedQuery<'a>,
     nid: NodeId,
-    t: &Decorator,
+    t: &Comparison<'a>,
 ) -> Result<NodeId> {
     if graph.nodes[nid].is_merge() {
         let projs: Vec<Rc<ResolvedProjection<'a>>> = graph.nodes[nid].projections.iter().map(|p| p.proj.clone()).collect();
@@ -688,7 +756,7 @@ fn shifted_lod_entity<'a>(
     clone_inputs_and_strategies(graph, semantic, q, nid, id, t, false)?;
     graph.nodes[id].purpose = purpose.or(Some("lod_shifted"));
     graph.nodes[id].transform = t.str("transform").map(str::to_string);
-    transform_date_filters(graph, id, t, q)?;
+    transform_date_filters(graph, id, t)?;
     Ok(id)
 }
 
@@ -699,24 +767,24 @@ fn shifted_lod_include<'a>(
     semantic: &'a SemanticModel,
     q: &ResolvedQuery<'a>,
     re_agg: NodeId,
-    t: &Decorator,
+    t: &Comparison<'a>,
     prior_alias: &str,
 ) -> Result<(NodeId, Rc<ResolvedProjection<'a>>)> {
     let orig_inner =
         graph.nodes[re_agg].plain_inputs().first().copied().ok_or_else(|| Error::Resolution("lod_include has no inner node".into()))?;
     let shifted_inner = shifted_lod_entity(graph, semantic, q, orig_inner, t)?;
     // Push projected date dimensions forward on the shifted inner leaf agg nodes.
-    fn push_dates<'a>(graph: &mut Graph<'a>, nid: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
+    fn push_dates<'a>(graph: &mut Graph<'a>, nid: NodeId, t: &Comparison<'a>) -> Result<()> {
         if graph.nodes[nid].is_merge() {
             for c in graph.nodes[nid].plain_inputs() {
-                push_dates(graph, c, t, q)?;
+                push_dates(graph, c, t)?;
             }
         } else {
-            transform_date_projections(graph, nid, t, q)?;
+            transform_date_projections(graph, nid, t)?;
         }
         Ok(())
     }
-    push_dates(graph, shifted_inner, t, q)?;
+    push_dates(graph, shifted_inner, t)?;
 
     let orig_calc = graph.nodes[re_agg]
         .projections
@@ -769,10 +837,11 @@ fn shifted_lod_include<'a>(
 }
 
 /// Push projected dates forward one period so the comparison rows join.
-fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
+fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Comparison<'a>) -> Result<()> {
     let u = unit(t);
     // Forward by what the filters moved back: whole weeks at a fine grain.
-    let shift = if is_previous(t) { previous_moves(graph, id, q).1 } else { shift_of(&u, q) };
+    let date = t.date.as_deref();
+    let shift = if is_previous(t) { previous_moves(graph, id, date).1 } else { shift_of(&u, date) };
     let base_sql = match shift {
         Shift::Days(n) if is_previous(t) || matches!(u.as_str(), "month" | "quarter" | "year") => {
             graph.dialect.date_add("day", n, "@expression")?
@@ -788,7 +857,7 @@ fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorat
         (true, Shift::Months(n)) if n % 12 == 0 => Some(n as i64 / 12),
         _ => None,
     };
-    let grain = projected_grain(q);
+    let grain = projected_grain(date);
     for p in graph.nodes[id].projections.iter_mut().filter(|p| p.field().map(|f| f.is_date()).unwrap_or(false)) {
         let extract =
             p.proj.def.decorators.iter().find(|d| d.kind == DecoratorKind::Extract).and_then(|d| d.str("extract").map(str::to_string));
@@ -815,9 +884,10 @@ fn transform_date_projections<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorat
 /// Each value is resolved to its period and the period moves
 /// (`docs/time-resolution.md` 7.1); nothing snaps to the projected grain,
 /// so a range the query cuts short stays cut short (7.2).
-fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, q: &ResolvedQuery<'a>) -> Result<()> {
+fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Comparison<'a>) -> Result<()> {
+    let date = t.date.as_deref();
     if is_previous(t) {
-        let (moves, _) = previous_moves(graph, id, q);
+        let (moves, _) = previous_moves(graph, id, date);
         for f in graph.nodes[id].filters.iter_mut() {
             if let Some(s) = moves.get(&f.fid()) {
                 f.shift = Some(*s);
@@ -825,7 +895,7 @@ fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, 
         }
         return Ok(());
     }
-    let shift = shift_of(&unit(t), q);
+    let shift = shift_of(&unit(t), date);
     for f in graph.nodes[id].filters.iter_mut().filter(|f| f.is_date()) {
         // A date compared with another field moves with the rows.
         if !f.filter.others.is_empty() {
@@ -861,8 +931,8 @@ fn transform_date_filters<'a>(graph: &mut Graph<'a>, id: NodeId, t: &Decorator, 
 /// At a fine grain (`retail_grain`) a month, quarter and year move whole
 /// weeks: 28, 91 and 364 days, so each week or day meets the same weekday
 /// (`docs/previous-period.md` section 1).
-fn shift_of(u: &str, q: &ResolvedQuery) -> Shift {
-    let fine = retail_grain(q);
+fn shift_of(u: &str, date: Option<&ResolvedProjection>) -> Shift {
+    let fine = retail_grain(date);
     match u {
         "day" => Shift::Days(1),
         "week" => Shift::Days(7),
@@ -884,9 +954,9 @@ fn first_date<'q, 'a>(q: &'q ResolvedQuery<'a>) -> Option<&'q Rc<ResolvedProject
 
 /// The comparison date's grain: its truncation, or for a bare date the
 /// field's finest declared grain (a day when it declares none). None
-/// when no date is projected or it is extracted to a part.
-fn comparison_grain(q: &ResolvedQuery) -> Option<Grain> {
-    let date = first_date(q)?;
+/// when there is no comparison date or it is extracted to a part.
+fn comparison_grain(date: Option<&ResolvedProjection>) -> Option<Grain> {
+    let date = date?;
     let decorators = &date.def.decorators;
     if decorators.iter().any(|d| d.kind == DecoratorKind::Extract) {
         return None;
@@ -898,18 +968,18 @@ fn comparison_grain(q: &ResolvedQuery) -> Option<Grain> {
 }
 
 /// Whether the comparison date is at hour, day or week grain.
-fn retail_grain(q: &ResolvedQuery) -> bool {
-    matches!(comparison_grain(q), Some(Grain::Hour | Grain::Day | Grain::Week))
+fn retail_grain(date: Option<&ResolvedProjection>) -> bool {
+    matches!(comparison_grain(date), Some(Grain::Hour | Grain::Day | Grain::Week))
 }
 
 /// `previous_period` on one node: how far each of its date filters moves
 /// back, by filter id, and how far the comparison date moves forward
 /// (`docs/previous-period.md` section 2). What it cannot move as written
 /// it says in a warning.
-fn previous_moves(graph: &mut Graph, id: NodeId, q: &ResolvedQuery) -> (HashMap<usize, Shift>, Shift) {
-    let grain = comparison_grain(q);
-    let fine = retail_grain(q);
-    let projected = first_date(q).and_then(|p| p.field).map(|f| f.id);
+fn previous_moves(graph: &mut Graph, id: NodeId, date: Option<&ResolvedProjection>) -> (HashMap<usize, Shift>, Shift) {
+    let grain = comparison_grain(date);
+    let fine = retail_grain(date);
+    let projected = date.and_then(|p| p.field).map(|f| f.id);
     let dialect = graph.dialect.clone();
     let mut warnings = Vec::new();
     // Per field: each filter's move and the range's length.
