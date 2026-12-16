@@ -40,6 +40,10 @@ pub struct Column {
     pub format_source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_type: Option<Value>,
+    /// The field's `geo`: what place the value is, for a map. Gone when a
+    /// decorator makes the value something else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geo: Option<Value>,
     /// Carried for another column's template, or for the client's own
     /// use, and not shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -130,6 +134,7 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                 .or_else(|| origin.field.and_then(|f| serde_json::to_value(f.data_type).ok()).and_then(|v| v.as_str().map(str::to_string)));
             let mut format = field.and_then(|f| f.format.clone()).map(|f| (f, "field"));
             let mut display_type = field.and_then(|f| f.display_type.clone());
+            let mut geo = field.and_then(|f| f.geo.clone());
             let (mut grain, mut extract) = (None, None);
             for d in def.decorators.iter().chain(p.local_decorators.iter()) {
                 match d.kind {
@@ -142,16 +147,19 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                     Becomes::Share => {
                         format = Some((json!({ "type": "percent", "precision": 1 }), "decorator"));
                         display_type = None;
+                        geo = None;
                         data_type = Some("decimal".into());
                     }
                     Becomes::Count => {
                         format = Some((json!({ "type": "number", "precision": 0 }), "decorator"));
                         display_type = None;
+                        geo = None;
                         data_type = Some("integer".into());
                     }
                     Becomes::Other => {
                         format = None;
                         display_type = None;
+                        geo = None;
                         data_type = None;
                     }
                 }
@@ -179,6 +187,7 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                 format,
                 format_source,
                 display_type,
+                geo,
                 hidden: def.hidden,
             }
         })

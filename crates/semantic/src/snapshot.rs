@@ -293,6 +293,11 @@ pub struct Field {
     /// `presentation::display`'s shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_type: Option<Value>,
+    /// What place a value is, or which places each value stands for, in
+    /// `presentation::geo`'s shape. Sent to clients for maps, never read
+    /// by a plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<Value>,
     pub exclusion_type: Option<ExclusionType>,
     #[serde(default)]
     pub exclusions: Vec<Exclusion>,
@@ -382,6 +387,7 @@ impl Field {
             grains: vec![],
             format: None,
             display_type: None,
+            geo: None,
             exclusion_type: None,
             exclusions: vec![],
             inclusions: None,

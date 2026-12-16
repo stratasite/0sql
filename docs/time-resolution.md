@@ -277,7 +277,9 @@ date projected, `yoy` shifts by 12 calendar months. `wow` is 7 days and
 Extended 2026-12-14 (`docs/previous-period.md` section 1): hour grain
 counts as fine too, a bare date takes its field's declared grain, and
 at a fine grain `qoq` moves 91 days and `mom` 28. The grain is always
-that of the first projected date.
+that of the first projected date the measure is grouped by: one whose
+`lod` leaves the date out moves as with no date projected
+(`docs/previous-period.md`, "The comparison date").
 
 ### 7.5 Equals under a comparison (decided)
 

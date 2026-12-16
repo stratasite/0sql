@@ -276,6 +276,178 @@ pub fn display(v: &Value, data_type: Option<&str>, scope: Scope) -> Result<Optio
     Ok(Some(Value::Object(out)))
 }
 
+/// The places a `geo` may say a value is, and the other names each is
+/// written as. See docs/presentation.md, "Geo".
+pub const GEO_LEVELS: &[&str] = &["continent", "country", "state", "city", "postal_code", "latitude", "longitude"];
+
+/// A level as written, in its one name: `province` is a state and `zip`
+/// a postal code.
+fn geo_level(v: Option<&Value>) -> Result<&'static str, String> {
+    let Some(Value::String(l)) = v else { return Err("a geo mapping needs a level".into()) };
+    let l = l.trim().to_lowercase();
+    let l = match l.as_str() {
+        "province" => "state",
+        "zip" | "zip_code" => "postal_code",
+        other => other,
+    };
+    GEO_LEVELS
+        .iter()
+        .find(|k| **k == l)
+        .copied()
+        .ok_or_else(|| format!("geo level '{l}' is not one of {} (or province, zip)", GEO_LEVELS.join(", ")))
+}
+
+/// How a level's places may be spelled, the first being the default.
+/// Empty for a level that takes no coding.
+fn geo_codings(level: &str) -> &'static [&'static str] {
+    match level {
+        "country" => &["name", "iso2", "iso3"],
+        "state" => &["name", "code", "iso"],
+        _ => &[],
+    }
+}
+
+/// The level, coding and country of one mapping, checked, in the order
+/// they are sent.
+fn geo_head(m: &Map<String, Value>, what: &str) -> Result<Map<String, Value>, String> {
+    let level = geo_level(m.get("level")).map_err(|e| format!("{what}: {e}"))?;
+    let mut out = Map::new();
+    out.insert("level".into(), Value::from(level));
+    let codings = geo_codings(level);
+    match m.get("coding") {
+        None | Some(Value::Null) => {
+            if let Some(default) = codings.first() {
+                out.insert("coding".into(), Value::from(*default));
+            }
+        }
+        Some(Value::String(c)) => {
+            let c = c.trim().to_lowercase();
+            if codings.is_empty() {
+                return Err(format!("{what}: geo level {level} takes no coding"));
+            }
+            if !codings.contains(&c.as_str()) {
+                return Err(format!("{what}: geo level {level} is coded as {}, not '{c}'", codings.join(", ")));
+            }
+            out.insert("coding".into(), Value::from(c));
+        }
+        Some(other) => return Err(format!("{what}: a geo coding is a name, not {other}")),
+    }
+    match m.get("country") {
+        None | Some(Value::Null) => {
+            if level == "state" && out["coding"] == "code" {
+                return Err(format!("{what}: state codes need their country (country: US), or coding: iso (US-MD)"));
+            }
+        }
+        Some(Value::String(c)) => {
+            if !matches!(level, "state" | "postal_code") {
+                return Err(format!("{what}: country goes on a state or postal_code level, not {level}"));
+            }
+            let c = c.trim().to_uppercase();
+            if c.len() != 2 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                return Err(format!("{what}: country is a two-letter ISO code (US, CA), not '{c}'"));
+            }
+            out.insert("country".into(), Value::from(c));
+        }
+        Some(other) => return Err(format!("{what}: country is a two-letter ISO code, not {other}")),
+    }
+    Ok(out)
+}
+
+/// A place as written in a list of members: text, or a number for a
+/// postal code.
+fn geo_place(v: &Value, what: &str) -> Result<Value, String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Ok(Value::from(s.trim())),
+        Value::Number(n) => Ok(Value::from(n.to_string())),
+        other => Err(format!("{what}: a member is a place's name or code, not {other}")),
+    }
+}
+
+/// A field's `geo` as written, a level's name or a mapping, in its one
+/// shape: a mapping with the level's name, its coding filled in, and
+/// with `members` every value's places as a complete mapping of their
+/// own. `data_type` is the field's. The second part of the answer is the
+/// warnings: a place under two values. `None` when nothing is said.
+pub fn geo(v: &Value, data_type: Option<&str>) -> Result<(Option<Value>, Vec<String>), String> {
+    let m = match v {
+        Value::Null => return Ok((None, vec![])),
+        Value::String(s) => {
+            let mut m = Map::new();
+            m.insert("level".into(), Value::from(s.clone()));
+            m
+        }
+        Value::Object(m) => m.clone(),
+        other => return Err(format!("a geo is a level's name or a mapping with a level, not {other}")),
+    };
+    for k in m.keys() {
+        if !matches!(k.as_str(), "level" | "coding" | "country" | "members") {
+            return Err(format!("geo takes level, coding, country and members, not '{k}'"));
+        }
+    }
+    let mut out = geo_head(&m, "geo")?;
+    let level = out["level"].as_str().unwrap_or_default().to_string();
+    if matches!(level.as_str(), "latitude" | "longitude") && !matches!(data_type, None | Some("decimal" | "integer" | "bigint")) {
+        return Err(format!("geo {level} is a number, and this field is {}", data_type.unwrap_or_default()));
+    }
+    let mut warnings = Vec::new();
+    match m.get("members") {
+        None | Some(Value::Null) => {}
+        Some(_) if matches!(level.as_str(), "latitude" | "longitude") => return Err(format!("geo {level} takes no members")),
+        Some(Value::Object(values)) => {
+            let mut groups = Map::new();
+            // Each place, as its level, coding, country and spelling, and
+            // the first value it was listed under.
+            let mut seen: Vec<(String, String)> = Vec::new();
+            for (value, places) in values {
+                let what = format!("geo member '{value}'");
+                let group = match places {
+                    Value::Array(list) => {
+                        let mut g = out.clone();
+                        g.insert("members".into(), Value::Array(list.iter().map(|p| geo_place(p, &what)).collect::<Result<_, _>>()?));
+                        g
+                    }
+                    Value::Object(inner) => {
+                        for k in inner.keys() {
+                            if !matches!(k.as_str(), "level" | "coding" | "country" | "members") {
+                                return Err(format!("{what} takes level, coding, country and members, not '{k}'"));
+                            }
+                        }
+                        let mut g = geo_head(inner, &what)?;
+                        if matches!(g["level"].as_str(), Some("latitude" | "longitude")) {
+                            return Err(format!("{what}: a group's places are not latitudes or longitudes"));
+                        }
+                        let Some(Value::Array(list)) = inner.get("members") else {
+                            return Err(format!("{what}: members is a list of places"));
+                        };
+                        g.insert("members".into(), Value::Array(list.iter().map(|p| geo_place(p, &what)).collect::<Result<_, _>>()?));
+                        g
+                    }
+                    other => return Err(format!("{what} is a list of places or a mapping with a level, not {other}")),
+                };
+                let head = format!(
+                    "{}|{}|{}",
+                    group["level"],
+                    group.get("coding").unwrap_or(&Value::Null),
+                    group.get("country").unwrap_or(&Value::Null)
+                );
+                for place in group["members"].as_array().into_iter().flatten() {
+                    let key = format!("{head}|{}", place.as_str().unwrap_or_default().to_lowercase());
+                    match seen.iter().find(|(k, _)| *k == key) {
+                        Some((_, first)) if first != value => warnings
+                            .push(format!("geo: {} is a member of both '{first}' and '{value}'", place.as_str().unwrap_or_default())),
+                        Some(_) => {}
+                        None => seen.push((key, value.clone())),
+                    }
+                }
+                groups.insert(value.clone(), Value::Object(group));
+            }
+            out.insert("members".into(), Value::Object(groups));
+        }
+        Some(other) => return Err(format!("geo members maps each value of the field to its places, not {other}")),
+    }
+    Ok((Some(Value::Object(out)), warnings))
+}
+
 /// The names a template's slots read, as written and in order.
 pub fn slots(t: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
@@ -432,5 +604,75 @@ mod tests {
         assert!(display(&json!({"type": "email", "href": "x"}), None, Scope::Field).unwrap_err().contains("no options"));
         let own = json!({"type": "x-chart", "anything": {"goes": 1}});
         assert_eq!(display(&own, Some("integer"), Scope::Field).unwrap(), Some(own));
+    }
+
+    #[test]
+    fn a_geo_name_is_a_level_with_its_default_coding() {
+        let g = |v: Value| geo(&v, Some("string")).unwrap().0;
+        assert_eq!(g(json!("country")), Some(json!({"level": "country", "coding": "name"})));
+        assert_eq!(g(json!("Province")), Some(json!({"level": "state", "coding": "name"})));
+        assert_eq!(g(json!("zip")), Some(json!({"level": "postal_code"})));
+        assert_eq!(g(json!({"level": "zip", "country": "de"})), Some(json!({"level": "postal_code", "country": "DE"})));
+        assert_eq!(
+            g(json!({"level": "state", "coding": "code", "country": "us"})),
+            Some(json!({"level": "state", "coding": "code", "country": "US"}))
+        );
+        assert_eq!(geo(&Value::Null, None).unwrap().0, None);
+    }
+
+    #[test]
+    fn a_geo_is_checked_where_it_is_written() {
+        let e = |v: Value| geo(&v, Some("string")).unwrap_err();
+        assert!(e(json!("planet")).contains("is not one of"));
+        assert!(e(json!({"coding": "iso2"})).contains("needs a level"));
+        assert!(e(json!({"level": "city", "coding": "name"})).contains("takes no coding"));
+        assert!(e(json!({"level": "country", "coding": "code"})).contains("iso2"));
+        assert!(e(json!({"level": "state", "coding": "code"})).contains("need their country"));
+        assert!(e(json!({"level": "country", "country": "US"})).contains("state or postal_code"));
+        assert!(e(json!({"level": "state", "country": "USA"})).contains("two-letter"));
+        assert!(e(json!({"level": "state", "shape": "x"})).contains("not 'shape'"));
+        assert!(e(json!({"level": "state", "members": ["MD"]})).contains("maps each value"));
+        assert!(e(json!({"level": "state", "members": {"West": {"members": ["CA"]}}})).contains("needs a level"));
+        assert!(e(json!({"level": "state", "members": {"West": {"level": "state", "members": {"x": ["CA"]}}}})).contains("list of places"));
+        assert!(geo(&json!("latitude"), Some("string")).unwrap_err().contains("is a number"));
+        assert!(geo(&json!({"level": "longitude", "members": {"a": [1]}}), Some("decimal")).unwrap_err().contains("no members"));
+        assert_eq!(geo(&json!("latitude"), Some("decimal")).unwrap().0, Some(json!({"level": "latitude"})));
+    }
+
+    #[test]
+    fn a_geo_with_members_says_which_places_each_value_stands_for() {
+        let (g, warnings) = geo(
+            &json!({"level": "state", "coding": "code", "country": "US", "members": {
+                "Northeast": ["MD", "VA", "NY"],
+                "EMEA": {"level": "country", "coding": "iso2", "members": ["GB", "FR"]},
+                "Zips": {"level": "zip", "country": "US", "members": [10115]}
+            }}),
+            Some("string"),
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            g.unwrap(),
+            json!({"level": "state", "coding": "code", "country": "US", "members": {
+                "Northeast": {"level": "state", "coding": "code", "country": "US", "members": ["MD", "VA", "NY"]},
+                "EMEA": {"level": "country", "coding": "iso2", "members": ["GB", "FR"]},
+                "Zips": {"level": "postal_code", "country": "US", "members": ["10115"]}
+            }})
+        );
+    }
+
+    #[test]
+    fn a_place_under_two_values_is_a_warning() {
+        let (g, warnings) =
+            geo(&json!({"level": "state", "members": {"East": ["Maryland", "Virginia"], "South": ["virginia"]}}), None).unwrap();
+        assert!(g.is_some());
+        assert_eq!(warnings, vec!["geo: virginia is a member of both 'East' and 'South'".to_string()]);
+        // The same spelling at another level is another place.
+        let (_, warnings) = geo(
+            &json!({"level": "state", "coding": "iso", "members": {"A": ["GA"], "B": {"level": "country", "coding": "iso2", "members": ["GA"]}}}),
+            None,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

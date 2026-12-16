@@ -34,6 +34,24 @@ Other projected dates are not consulted. This is the rule today and it
 stays; it goes into the spec docs and the site so callers know which
 date to put first.
 
+The rule is per measure (fixed 2026-12-16): the comparison date is the
+first projected date **the measure is grouped by**. A measure with
+`lod: {"exclude": [date]}`, `lod: {"fixed": []}` or `fixed` at
+dimensions without the date is one figure for the whole filtered
+period: it has no buckets to line up, so it moves exactly as in a query
+with no date projected (calendar moves, `yoy` 12 months, none of the
+`comparison_moved_by_*` fallbacks), whatever the trend beside it. When
+the lod keeps another projected date, the first of those is its
+comparison date. Likewise only the date filters that reach the
+measure's own nodes count toward having an earlier period: another
+measure's own `filters` do not.
+
+Before the fix (0.7.12) an excluded measure took the trend's grain: last
+month by day compared Nov 1–30 with Oct 4 – Nov 2, and yoy moved 364
+days. With no date filter it came out equal to the current value with
+no warning, as did a comparison beside another measure's own date
+filter.
+
 ## 1. `retail_grain`: the grain rule, shared by `yoy`, `qoq`, `mom`
 
 `retail_year` (`crates/planner/src/visitors/temporal.rs`) becomes
@@ -180,8 +198,10 @@ Planned:
   over `lod: exclude` / `lod: fixed`) for `exclude` and coarse `fixed`.
   Lod runs before temporal (`crates/planner/src/lib.rs`), so temporal
   clones the coarse node with its filters moved back; with the date
-  excluded there is nothing to push forward. Fixed-entity stays refused
-(it is unbuilt, not a question of intent).
+  excluded there is nothing to push forward, and the move is the one
+  for no date projected ("The comparison date"). With no date filter
+  either, the column is NULL with `comparison_without_dates`.
+  Fixed-entity stays refused (it is unbuilt, not a question of intent).
   This gives Strata the trend, the whole-period headline and its
   previous period from one spec.
 - Fix: `lod: {"exclude": ["date"]}` with a bare field is ignored when the
@@ -231,11 +251,11 @@ Warnings this plan adds:
 
 | Code | When |
 |---|---|
-| `comparison_filter_not_moved` | `previous_period` meets a predicate without a length |
+| `comparison_filter_not_moved` | `previous_period` meets a predicate without a length beside something it can move (another filter, or a date the measure is grouped by); the filter applies to both periods |
 | `comparison_filters_merged` | two ranges on one field move by the longer |
 | `comparison_moved_by_days` | a calendar move falls back to days to line up buckets |
 | `comparison_moved_by_months` | a move in days falls back to whole months (or quarters, years) to line up month, quarter or year buckets |
-| `comparison_without_dates` | no date filter and no date projected: the column is NULL |
+| `comparison_without_dates` | the measure has no date filter (for `previous_period`, none with a length) and is grouped by no date: the column is NULL. A NULL column always carries this code, also when a lone `>=` was the only date filter |
 | `lod_dimension_not_projected` | an excluded or fixed lod dimension matches no projection |
 
 Existing refusals stay as they are. Converting any of them to warnings is

@@ -313,7 +313,8 @@ is widened to the projected grain, so a range the query cuts short
 stays cut short. At hour, day or week grain `yoy` moves 364 days, `qoq`
 91 and `mom` 28, so a week meets the same weekday a period earlier. The
 grain is that of the first projected date; other projected dates are
-not consulted.
+not consulted. A measure whose `lod` leaves that date out is one figure
+for the whole period: it moves as with no date projected.
 
 `prev()` (`previous_period`) moves each `between` or `=` date filter
 back by its own length: `date between 28d and 1d` compares with the 28

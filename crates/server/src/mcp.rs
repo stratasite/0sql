@@ -730,10 +730,19 @@ async fn call(app: &Shared, org: &str, context: Option<SecurityContext>, name: &
 /// What an agent reading a field or a column needs of how it is shown:
 /// the format's type alone, which says that 0.12 is 12% or an amount is
 /// money. Display types, templates and patterns are a UI's, and cost the
-/// agent tokens for nothing.
+/// agent tokens for nothing. A place keeps its level alone (`state`); a
+/// field whose values group places keeps nothing, since its values are
+/// labels and calling it a state would mislead.
 fn lean_presentation(v: &mut Value) {
     let Some(m) = v.as_object_mut() else { return };
     m.remove("display_type");
+    if let Some(geo) = m.remove("geo") {
+        if geo.get("members").is_none() {
+            if let Some(level) = geo.get("level").cloned() {
+                m.insert("geo".into(), level);
+            }
+        }
+    }
     if let Some(kind) = m.get("format").and_then(|f| f.get("type")).cloned() {
         m.insert("format".into(), kind);
     }
@@ -779,6 +788,18 @@ fn lean_columns(mut v: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_is_told_a_places_level_and_nothing_of_a_grouping() {
+        let mut place =
+            json!({ "name": "State", "geo": { "level": "state", "coding": "code", "country": "US" }, "display_type": { "type": "link" } });
+        lean_presentation(&mut place);
+        assert_eq!(place, json!({ "name": "State", "geo": "state" }));
+        let mut region =
+            json!({ "name": "Region", "geo": { "level": "state", "members": { "West": { "level": "state", "members": ["CA"] } } } });
+        lean_presentation(&mut region);
+        assert_eq!(region, json!({ "name": "Region" }));
+    }
 
     fn headers(value: &str) -> HeaderMap {
         let mut h = HeaderMap::new();

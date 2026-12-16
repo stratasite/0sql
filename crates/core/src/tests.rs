@@ -693,3 +693,78 @@ fn a_measure_that_reaches_no_dimension_names_the_dimensions_and_their_tables() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+const PLACES: &str = "  - type: dimension
+    name: Country
+    data_type: string
+    geo: country
+    expression: country
+  - type: dimension
+    name: State
+    data_type: string
+    geo: { level: state, coding: code, country: us }
+    expression: state
+  - type: dimension
+    name: Region
+    data_type: string
+    geo:
+      level: state
+      coding: code
+      country: US
+      members:
+        Northeast: [MD, VA, NY]
+        EMEA: { level: country, coding: iso2, members: [GB, FR, ES] }
+    expression: region
+  - type: dimension
+    name: Ordered
+    data_type: date
+    geo: city
+    expression: ordered
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+";
+
+#[test]
+fn a_fields_geo_goes_out_with_its_columns_and_in_fields() {
+    let root = std::env::temp_dir().join(format!("zsql-places-{}", std::process::id()));
+    let model = presented(&root, PLACES).expect("loads");
+    let cols = columns_of(
+        &model,
+        json!({ "projections": [
+            { "field": "Country" }, { "field": "State" }, { "field": "Region" }, { "field": "Revenue" },
+            { "field": "Ordered", "decorators": [{ "type": "extract", "extract": "month_name" }] }
+        ] }),
+    );
+    assert_eq!(cols[0]["geo"], json!({ "level": "country", "coding": "name" }));
+    assert_eq!(cols[1]["geo"], json!({ "level": "state", "coding": "code", "country": "US" }));
+    let region = json!({ "level": "state", "coding": "code", "country": "US", "members": {
+        "Northeast": { "level": "state", "coding": "code", "country": "US", "members": ["MD", "VA", "NY"] },
+        "EMEA": { "level": "country", "coding": "iso2", "members": ["GB", "FR", "ES"] } } });
+    assert_eq!(cols[2]["geo"], region);
+    assert!(cols[3].get("geo").is_none(), "{}", cols[3]);
+    // An extract makes the value something else: no longer a place.
+    assert!(cols[4].get("geo").is_none(), "{}", cols[4]);
+
+    let f = model.fields("Region", false);
+    assert_eq!(f["fields"][0]["geo"], region);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_loader_refuses_a_geo_a_client_could_not_draw() {
+    let root = std::env::temp_dir().join(format!("zsql-places-bad-{}", std::process::id()));
+    let field = |extra: &str| format!("  - type: dimension\n    name: Name\n    data_type: string\n{extra}    expression: name\n");
+    for (extra, says) in [
+        ("    geo: planet\n", "is not one of"),
+        ("    geo: { level: state, coding: code }\n", "need their country"),
+        ("    geo: { level: city, country: US }\n", "state or postal_code"),
+        ("    geo: latitude\n", "is a number"),
+        ("    geo: [state]\n", "geo must be"),
+    ] {
+        let e = presented(&root, &field(extra)).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(says), "{extra}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

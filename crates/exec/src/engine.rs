@@ -198,6 +198,7 @@ impl Engine {
                         format: c.format.clone(),
                         format_source: c.format_source.map(str::to_string),
                         display_type: c.display_type.clone(),
+                        geo: c.geo.clone(),
                         hidden: c.hidden,
                     };
                 }
