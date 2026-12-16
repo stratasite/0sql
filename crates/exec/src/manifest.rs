@@ -84,6 +84,8 @@ pub struct Column {
     pub format_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_type: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
 }

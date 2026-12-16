@@ -559,6 +559,9 @@ impl Model {
             if let Some(display) = &f.display_type {
                 v["display_type"] = display.clone();
             }
+            if let Some(geo) = &f.geo {
+                v["geo"] = geo.clone();
+            }
             if let Some(s) = score {
                 v["score"] = json!((s * 100.0).round() / 100.0);
             }

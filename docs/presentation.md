@@ -1,11 +1,12 @@
-# How a value is shown: format, display_type, hidden
+# How a value is shown: format, display_type, hidden, geo
 
-A semantic model carries three properties no plan reads: `format`,
-`display_type` and `hidden`. They are for the application in front of the
-engine. A client formats a value first, then renders the formatted text
-by its display type, and leaves a hidden column out of what it shows.
-The engine checks all three where they are written, keeps each in one
-shape, and sends them out with every result column. It never applies one:
+A semantic model carries four properties no plan reads: `format`,
+`display_type`, `hidden` and `geo`. They are for the application in front
+of the engine. A client formats a value first, then renders the formatted
+text by its display type, leaves a hidden column out of what it shows, and
+puts a place on a map by its geo. The engine checks all four where they
+are written, keeps each in one shape, and sends them out with every result
+column. It never applies one:
 rows come back raw in JSON, NDJSON and CSV, as the warehouse returned them.
 
 `crates/semantic/src/presentation.rs` holds the rules, and the loader,
@@ -111,6 +112,49 @@ format: number:0
 display_type: { type: link, href: "https://crm.example.com/accounts/{{value}}" }
 ```
 
+## Geo
+
+`geo` says what place a field's value is, or, for a field whose values
+are labels like Northeast, which places each value stands for. It is
+written on a field only, never on a projection.
+
+```yaml
+- name: Country
+  geo: country                                       # a column of country names
+- name: Store State
+  geo: { level: state, coding: code, country: US }   # MD, VA: codes, in the US
+- name: Region
+  geo:                                               # each value is a group of places
+    level: state
+    coding: code
+    country: US
+    members:
+      Northeast: [MD, VA, NY]
+      West: [CA, OR, WA]
+      EMEA: { level: country, coding: iso2, members: [GB, FR, ES] }
+```
+
+| key | what it says |
+|---|---|
+| `level` | `continent`, `country`, `state`, `city`, `postal_code`, `latitude`, `longitude`. `province` reads as `state`, `zip` as `postal_code` |
+| `coding` | how places are spelled. Country: `name` (the default), `iso2` (GB), `iso3` (GBR). State: `name` (the default), `code` (MD), `iso` (US-MD). Other levels take none |
+| `country` | a two-letter ISO code, on a state or postal code. Required with `coding: code`, since a bare state code means nothing without its country; optional on a postal code (10115 is in New York and in Berlin) |
+| `members` | the field's values, each mapped to its places: a list at the mapping's own level, coding and country, or a mapping with a `level` (and `coding`, `country`) of its own and a list of `members`. No deeper nesting, and none on a latitude or longitude |
+
+A name is the short form: `geo: state` is `{level: state, coding:
+name}`. `members` is the only thing that tells a grouping field from a
+place field. The engine holds no table of places: it checks the form,
+not that MD is a state, and leaves matching to the client's map. A
+place listed under two values loads with a warning. A value of the
+column with no key in `members` has no places; the engine never reads
+the data to know.
+
+Sent out, every `geo` is complete: the level's own name, the coding
+filled in, and each member a whole mapping of level, coding, country and
+places, so a client draws one value without reading the outer keys. A
+client's rule: no `members`, the cell is a place; with `members`, look
+the cell up and merge the shapes of its places.
+
 ## Templates
 
 A template is text with `{{name}}` slots. On a **field** the only slot is
@@ -164,19 +208,21 @@ A decorator that changes what the value is changes how it is shown:
 | decorator | effect |
 |---|---|
 | truncate | keeps the field's format and display, and sends `grain` so a client can pick a pattern (a month is not shown as a day) |
-| extract | drops both, and the data type, and sends `extract`: a weekday is not a date |
+| extract | drops both, the geo and the data type, and sends `extract`: a weekday is not a date |
 | contribute, temporal `percent_change`, window `percent_rank`/`cume_dist` | become `{type: percent, precision: 1}`, data type decimal, no display type |
 | window `rank`, `dense_rank`, `row_number`, `ntile`, `count` | become `{type: number, precision: 0}`, data type integer, no display type: a rank is not money |
 | other windows, customize, plain temporal | keep the field's |
 
-A projection's own format and display type still win over all of this.
+Wherever a decorator drops the display type it drops the field's `geo`
+too: a rank of states is not a state. A projection's own format and
+display type still win over all of this.
 
 ## Where they come out
 
 - **`sql` and `explain`** answer with `columns`, one per column of the
   final SELECT and in its order: `name`, `kind`, `field_uid` (absent for a
   calculation), `calculation`, `data_type`, `grain`, `extract`, `format`,
-  `display_type`, `hidden`. A column from a visitor's rewrite, such as a
+  `display_type`, `geo`, `hidden`. A column from a visitor's rewrite, such as a
   share of the total computed as a calculation, is reported as the
   projection the caller wrote.
 - **`/run` and `GET /results/{id}`** send `columns` with each column's
@@ -188,18 +234,19 @@ A projection's own format and display type still win over all of this.
 - **The run manifest's `columns`** carry the same values, taken from the
   plan by position. A column the transport names differently at that
   position falls back to the model lookup by name.
-- **`fields`** includes a field's `format` and `display_type` when it
-  has them.
+- **`fields`** includes a field's `format`, `display_type` and `geo`
+  when it has them.
 - **MCP** keeps these lean: `fields` sends the format's type alone, so an
   agent knows 0.12 is 12% or that an amount is money, and no display
-  type. `sql` and `explain` send `columns` only for the columns that have
+  type. A place's `geo` is its level alone (`geo: state`); a grouping
+  field's is left out, since its values are labels and not states. `sql` and `explain` send `columns` only for the columns that have
   a format the model or the query gave, as `{name, format: <type>}`, and
   no `columns` key when none do. The `run` and `result` tools send the
   same: a format's type, never a guessed one, no display type.
 
 ## Snapshot
 
-`Field.display_type` is new and defaults when absent, so snapshot
-format 2 still reads older snapshots and needs no new number.
+`Field.display_type` and `Field.geo` are new and default when absent, so
+snapshot format 2 still reads older snapshots and needs no new number.
 `Field.format` keeps its JSON shape: the loader now writes the checked
 shape, and a snapshot written before it loads as it was.

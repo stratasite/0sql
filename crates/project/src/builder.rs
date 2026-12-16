@@ -112,6 +112,7 @@ const FIELD_KEYS: &[&str] = &[
     "data_type",
     "format",
     "display_type",
+    "geo",
     "snapshot",
     "exclusion_type",
     "exclusions",
@@ -622,6 +623,17 @@ impl<'d> Builder<'d> {
             }
             Some(_) => return Err(present("display_type must be a name or a mapping".into())),
         };
+        let geo = match get(fm, "geo") {
+            None => None,
+            Some(v @ (Yaml::String(_) | Yaml::Mapping(_))) => {
+                let (geo, warnings) = zsql_semantic::presentation::geo(&yaml_to_json(v), data_type_name.as_deref()).map_err(present)?;
+                for w in warnings {
+                    self.warn(file, format!("Field {name}: {w}"));
+                }
+                geo
+            }
+            Some(_) => return Err(present("geo must be a level's name or a mapping".into())),
+        };
 
         let key = (kind, name.trim().to_lowercase());
         let field_index = match self.field_index.get(&key) {
@@ -645,6 +657,7 @@ impl<'d> Builder<'d> {
                     grains: vec![],
                     format: None,
                     display_type: None,
+                    geo: None,
                     exclusion_type: None,
                     exclusions: vec![],
                     inclusions: None,
@@ -726,6 +739,9 @@ impl<'d> Builder<'d> {
             if let Some(d) = &display_type {
                 spoke.push(("display_type", d.to_string()));
             }
+            if let Some(g) = &geo {
+                spoke.push(("geo", g.to_string()));
+            }
             let f = &mut self.fields[field_index];
             f.name = name.clone();
             // Semantics: the last definition decides, stated or not.
@@ -748,6 +764,9 @@ impl<'d> Builder<'d> {
             }
             if display_type.is_some() {
                 f.display_type = display_type;
+            }
+            if geo.is_some() {
+                f.geo = geo;
             }
             if said("enable_sampling") {
                 f.enable_sampling = bool_of(fm, "enable_sampling").unwrap_or(false);
