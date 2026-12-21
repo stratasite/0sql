@@ -73,7 +73,9 @@ services:
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports: ["8123:8123"]
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping | grep -q Ok"]
+      # The image's own client, not a shell: images from 26.12 ship
+      # none, and a CMD-SHELL probe never passes in them.
+      test: ["CMD", "clickhouse", "client", "--password", "zsql", "-q", "SELECT 1"]
       interval: 2s
       timeout: 3s
       retries: 30
