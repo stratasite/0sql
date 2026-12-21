@@ -33,7 +33,7 @@
 //! POST /projects/{uid}/branches/{branch}/sql           {"spec": {...}, "context": {...}} or {"expr": "..."}
 //! POST /projects/{uid}/branches/{branch}/explain       the same, with the node graph and timings
 //! POST /projects/{uid}/branches/{branch}/explore       what the query can add
-//! POST /projects/{uid}/branches/{branch}/test          run the deployed tests/*.yml again
+//! POST /projects/{uid}/branches/{branch}/test          run the deployed tests/**/*.yml again
 //! GET  /projects/{uid}/branches/{branch}               summary and warnings
 //! GET  /projects/{uid}/branches/{branch}/fields        ?q=text&hidden=true
 //! GET  /projects/{uid}/branches/{branch}/tables        ?q=text

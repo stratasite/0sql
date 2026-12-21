@@ -290,6 +290,12 @@ pub fn test_yml(name: &str, fields: Option<(Option<String>, Option<String>)>) ->
 name: {name}\n\
 projections:\n\
 {projections}\
+# filters:            # shaped as a query's filters\n\
+#   - field: A Dimension\n\
+#     predicate: equals\n\
+#     value: x\n\
+# security_context:   # plan as this user; policies apply\n\
+#   email: someone@example.com\n\
 # assert_sql: |\n\
 #   SELECT ...\n\
 assert_regex: SELECT\n"
@@ -329,7 +335,12 @@ what to change.
   The `<domain>` directories are the model's subject areas and need not
   mirror the warehouse's schemas; `zsql generate <domain>/ ...` picks one.
 - `security.yml` — row-level policies.
-- `tests/*.yml` — planner tests, run on every deploy.
+- `tests/**/*.yml` — planner tests, run on every deploy, in folders if you
+  like. A test is `name`, `projections` (field names) and optional
+  `filters` shaped as a query's, or a whole `spec`; `assert_sql` or
+  `assert_regex`; and an optional `security_context` to plan it for. A
+  file holds one test, or a `security_context` and a `tests:` list that
+  shares it; a test's own context replaces its file's.
 
 ## Commands
 
@@ -356,7 +367,7 @@ step below is its non-interactive form; the flag forms are what you use.
     zsql sql 'revenue by region, order date >= 28d'
     zsql run 'revenue by region' --format jsonl
     zsql fields cost                           # find a field
-    zsql test                                  # run tests/*.yml; --new NAME writes one from the model's own fields
+    zsql test                                  # run tests/**/*.yml; --new NAME writes one from the model's own fields
 
 Run `zsql check` after every edit. A model that does not load cannot be
 deployed. `zsql generate` with no table and no terminal refuses and says

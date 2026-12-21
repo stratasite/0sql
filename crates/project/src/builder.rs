@@ -11,6 +11,8 @@ use zsql_semantic::{
     SemanticModel, Snapshot, SnapshotKind, Table, Tier, Unresolved, DATASOURCE_FIELDS,
 };
 use zsql_spec::expr::ParsedExpression;
+use zsql_spec::spec::{ProjectionSpec, Spec};
+use zsql_spec::SecurityContext;
 
 use crate::error::{invalid, Error, Result};
 use crate::load::{Loaded, ProjectTest};
@@ -1527,41 +1529,84 @@ impl<'d> Builder<'d> {
         Ok(())
     }
 
-    // ---- tests/*.yml
+    // ---- tests/**/*.yml
 
     pub(crate) fn tests(&mut self) -> Result<()> {
         let dir = self.dir.join("tests");
-        self.sources.push(dir.clone());
-        if !dir.is_dir() {
-            return Ok(());
-        }
-        let mut files: Vec<PathBuf> = Vec::new();
-        for entry in std::fs::read_dir(&dir).map_err(|e| Error::Io(dir.display().to_string(), e))? {
-            let path = entry.map_err(|e| Error::Io(dir.display().to_string(), e))?.path();
-            if matches!(path.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")) {
-                files.push(path);
-            }
-        }
-        files.sort();
-        for file in files {
-            if self.confined && !self.inside(&file) {
-                return Err(invalid(&file, "this file is a link to somewhere outside the project"));
-            }
+        // Every folder under tests/, sorted by path; files() refuses a
+        // link out of a confined project as it does for models/.
+        for file in self.files("tests", "")? {
             let v = self.read(&file)?;
-            let m = as_map(&v).ok_or_else(|| invalid(&file, "a test is a mapping with name, projections and an assertion"))?;
-            let name = str_of(m, "name").ok_or_else(|| invalid(&file, "Test must have a name"))?;
-            let projections = strs_of(m, "projections");
-            if projections.is_empty() {
-                return Err(invalid(&file, "Test must have at least one field in 'projections'"));
+            let m = as_map(&v).ok_or_else(|| invalid(&file, "a test file is a mapping: one test, or security_context and a tests list"))?;
+            let rel = file
+                .strip_prefix(&dir)
+                .unwrap_or(&file)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if get(m, "tests").is_none() {
+                let t = self.test(&file, &rel, m, None)?;
+                self.tests.push(t);
+                continue;
             }
-            let assert_sql = str_of(m, "assert_sql");
-            let assert_regex = str_of(m, "assert_regex");
-            if assert_sql.is_none() && assert_regex.is_none() {
-                return Err(invalid(&file, "Test must have at least one assertion (assert_sql or assert_regex)"));
+            self.unknown_keys(&file, "test file", m, &["security_context", "tests"]);
+            let shared = self.security_context(&file, m)?;
+            let Some(Yaml::Sequence(items)) = get(m, "tests") else {
+                return Err(invalid(&file, "'tests' must be a list of tests"));
+            };
+            let mut names = HashSet::new();
+            for item in items {
+                let t = as_map(item)
+                    .ok_or_else(|| invalid(&file, "each entry of 'tests' is a mapping with name, projections and an assertion"))?;
+                let t = self.test(&file, &rel, t, shared.clone())?;
+                if !names.insert(t.name.clone()) {
+                    return Err(invalid(&file, format!("two tests in this file are named '{}'", t.name)));
+                }
+                self.tests.push(t);
             }
-            self.tests.push(ProjectTest { file, name, projections, assert_sql, assert_regex });
         }
         Ok(())
+    }
+
+    /// One test's mapping; `shared` is its file's security context,
+    /// which the test's own replaces whole.
+    fn test(&mut self, file: &Path, rel: &str, m: &serde_yaml::Mapping, shared: Option<SecurityContext>) -> Result<ProjectTest> {
+        let name = str_of(m, "name").ok_or_else(|| invalid(file, "Test must have a name"))?;
+        let what = format!("test '{name}'");
+        self.unknown_keys(file, &what, m, &["name", "projections", "filters", "spec", "security_context", "assert_sql", "assert_regex"]);
+        let spec = match get(m, "spec") {
+            Some(spec) => {
+                if get(m, "projections").is_some() || get(m, "filters").is_some() {
+                    return Err(invalid(file, format!("{what}: give a spec, or projections and filters, not both")));
+                }
+                serde_json::from_value::<Spec>(yaml_to_json(spec)).map_err(|e| invalid(file, format!("{what}: spec: {e}")))?
+            }
+            None => Spec {
+                projections: strs_of(m, "projections")
+                    .into_iter()
+                    .map(|f| ProjectionSpec { field: Some(serde_json::Value::String(f)), ..Default::default() })
+                    .collect(),
+                filters: get(m, "filters").map(yaml_to_json),
+                ..Default::default()
+            },
+        };
+        if spec.projections.is_empty() && spec.calculations.is_empty() {
+            return Err(invalid(file, format!("{what} must have at least one field in 'projections'")));
+        }
+        let assert_sql = str_of(m, "assert_sql");
+        let assert_regex = str_of(m, "assert_regex");
+        if assert_sql.is_none() && assert_regex.is_none() {
+            return Err(invalid(file, format!("{what} must have at least one assertion (assert_sql or assert_regex)")));
+        }
+        let security_context = self.security_context(file, m)?.or(shared);
+        Ok(ProjectTest { file: rel.to_string(), name, spec: Some(spec), projections: vec![], security_context, assert_sql, assert_regex })
+    }
+
+    fn security_context(&mut self, file: &Path, m: &serde_yaml::Mapping) -> Result<Option<SecurityContext>> {
+        get(m, "security_context")
+            .map(|v| serde_json::from_value(yaml_to_json(v)).map_err(|e| invalid(file, format!("security_context: {e}"))))
+            .transpose()
     }
 
     pub(crate) fn finish(mut self) -> Loaded {
