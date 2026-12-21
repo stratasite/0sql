@@ -25,21 +25,43 @@ pub struct Loaded {
     pub phases: Vec<(&'static str, u128)>,
 }
 
-/// One `tests/*.yml` entry: fields to project by name and what the SQL
-/// must equal or match.
+/// One test from `tests/**/*.yml`: a spec to plan, who to plan it for,
+/// and what the SQL must equal or match. A file holds one test, or a
+/// `tests:` list of them under a `security_context` they share.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProjectTest {
-    /// Where the test came from; stored and shown by its file name only.
-    #[serde(serialize_with = "file_name_only")]
-    pub file: PathBuf,
+    /// The file's path under `tests/`, `/`-separated: `sales/margin.yml`.
+    /// Nothing of the directory the project was loaded from.
+    pub file: String,
     pub name: String,
+    /// What to plan: the test's `spec`, or its `projections` (by name)
+    /// and `filters` made into one. Absent in a test stored before
+    /// specs were kept, which has only `projections`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<zsql_spec::Spec>,
+    /// Field names; read by a test stored without a `spec`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projections: Vec<String>,
+    /// Who the test plans for: the test's own, else its file's, else
+    /// nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_context: Option<zsql_spec::SecurityContext>,
     pub assert_sql: Option<String>,
     pub assert_regex: Option<String>,
 }
 
-fn file_name_only<S: serde::Serializer>(path: &Path, s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
+impl ProjectTest {
+    /// The spec this test plans.
+    pub fn planned_spec(&self) -> zsql_spec::Spec {
+        self.spec.clone().unwrap_or_else(|| zsql_spec::Spec {
+            projections: self
+                .projections
+                .iter()
+                .map(|f| zsql_spec::spec::ProjectionSpec { field: Some(serde_json::Value::String(f.clone())), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        })
+    }
 }
 
 /// Loads the project at `dir`. `dialects` supplies each datasource's

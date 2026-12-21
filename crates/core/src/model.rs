@@ -277,7 +277,7 @@ impl Model {
     fn write_with(&self, dir: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         write_gz(&dir.join(SNAPSHOT_FILE), &serde_json::to_vec(snapshot)?)?;
-        // ProjectTest serializes its file as a file name, so nothing of
+        // A ProjectTest's file is its path under tests/, so nothing of
         // the directory it was loaded from is kept.
         std::fs::write(dir.join(TESTS_FILE), serde_json::to_vec(&self.tests)?)
     }
@@ -329,8 +329,9 @@ impl Model {
         })
     }
 
-    /// Runs the project's tests/*.yml: each projects its fields and
-    /// compares the SQL with the assertion.
+    /// Runs the project's tests/**/*.yml: each plans its spec for its
+    /// security context, if it has one, and compares the SQL with the
+    /// assertion. Every result that planned carries `generated_sql`.
     pub fn run_tests(&self) -> Result<Value> {
         let planner = self.planner();
         let base = self.dialects.base()?;
@@ -338,22 +339,15 @@ impl Model {
         let mut results = Vec::new();
         let (mut passed, mut failed) = (0, 0);
         for t in &self.tests {
-            let spec = zsql_spec::Spec {
-                projections: t
-                    .projections
-                    .iter()
-                    .map(|f| zsql_spec::spec::ProjectionSpec { field: Some(Value::String(f.clone())), ..Default::default() })
-                    .collect(),
-                ..Default::default()
-            };
+            let spec = t.planned_spec();
             let outcome = zsql_spec::lower(&spec, self.semantic(), &base)
                 .map_err(|e| e.to_string())
-                .and_then(|q| planner.plan_query(q, None).map(|p| p.sql).map_err(|e| e.to_string()));
+                .and_then(|q| planner.plan_query(q, t.security_context.as_ref()).map(|p| p.sql).map_err(|e| e.to_string()));
             let (status, detail) = match (&outcome, &t.assert_sql, &t.assert_regex) {
                 (Err(e), _, _) => ("error", json!({ "message": e })),
                 (Ok(sql), Some(expected), _) => {
                     if normalize(sql) == normalize(expected) {
-                        ("passed", Value::Null)
+                        ("passed", json!({ "generated_sql": sql }))
                     } else {
                         (
                             "failed",
@@ -363,7 +357,7 @@ impl Model {
                 }
                 (Ok(sql), None, Some(pattern)) => {
                     match regex::RegexBuilder::new(pattern).case_insensitive(true).dot_matches_new_line(true).build() {
-                        Ok(re) if re.is_match(sql) => ("passed", Value::Null),
+                        Ok(re) if re.is_match(sql) => ("passed", json!({ "generated_sql": sql })),
                         Ok(_) => (
                             "failed",
                             json!({ "message": "Generated SQL does not match regex pattern", "pattern": pattern, "generated_sql": sql }),
@@ -378,7 +372,7 @@ impl Model {
             } else {
                 failed += 1;
             }
-            let mut r = json!({ "name": t.name, "status": status, "file": t.file.file_name().map(|f| f.to_string_lossy().to_string()) });
+            let mut r = json!({ "name": t.name, "status": status, "file": t.file });
             if let Value::Object(extra) = detail {
                 for (k, v) in extra {
                     r[k] = v;

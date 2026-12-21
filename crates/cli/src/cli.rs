@@ -476,7 +476,7 @@ pub(crate) enum Command {
         line: Vec<String>,
     },
     // --------------------------------------------------------- shipping it
-    /// Run tests/*.yml here; with -r, the deployed branch's tests on the server. `--new NAME` writes one from the template.
+    /// Run tests/**/*.yml here; with -r, the deployed branch's tests on the server. `--new NAME` writes one from the template.
     #[command(display_order = 30)]
     Test {
         /// Write tests/{name}.yml from the template, projecting the model's first fields, and run nothing.

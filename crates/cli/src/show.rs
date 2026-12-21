@@ -328,7 +328,7 @@ pub fn print_tests(t: &Value) -> bool {
     let results = t["results"].as_array().cloned().unwrap_or_default();
     if results.is_empty() {
         if t.is_object() {
-            println!("no tests (tests/*.yml)");
+            println!("no tests (tests/**/*.yml)");
         }
         return true;
     }

@@ -8,7 +8,7 @@
 //! models/**/tbl.*.yml   a table with its dimensions and measures
 //! models/**/rel.*.yml   joins between a datasource's tables
 //! security.yml          row-level security policies
-//! tests/*.yml           planner assertions (see [`ProjectTest`])
+//! tests/**/*.yml        planner assertions (see [`ProjectTest`])
 //! ```
 //!
 //! Loading follows the deployer's order, which is also the formation
