@@ -175,17 +175,32 @@ fn non_local_measure_references<'a>(
 
 /// Whether `measure` aggregates at a grain of its own, or builds on one
 /// that does, however deep: a compound over a rule-bearing measure loses
-/// the rule when inlined just as the measure itself would. The loader
-/// refuses reference cycles, so this ends.
+/// the rule when inlined just as the measure itself would.
 fn carries_grain_rule(semantic: &SemanticModel, base: &crate::universe::Base<'_>, measure: &Field) -> bool {
     measure.has_grain_rules() || compound_over_grain_rule(semantic, base, measure)
 }
 
 /// A compound, in this universe, whose references carry a grain rule.
+/// Each measure is looked at once: a snapshot written before the loader
+/// refused reference cycles may still hold one, and the planner refuses
+/// it later with its name, so here it must only end.
 fn compound_over_grain_rule(semantic: &SemanticModel, base: &crate::universe::Base<'_>, measure: &Field) -> bool {
-    let Some(path) = base.paths.iter().find(|p| p.field_id == measure.id) else { return false };
-    let Some(exp) = semantic.expression_for(path.target_table_id, measure.id) else { return false };
-    exp.measure_ref_ids.iter().filter_map(|m| semantic.field(*m)).any(|m| carries_grain_rule(semantic, base, m))
+    let mut seen = vec![measure.id];
+    let mut next = vec![measure.id];
+    while let Some(id) = next.pop() {
+        let Some(path) = base.paths.iter().find(|p| p.field_id == id) else { continue };
+        let Some(exp) = semantic.expression_for(path.target_table_id, id) else { continue };
+        for r in exp.measure_ref_ids.iter().filter_map(|m| semantic.field(*m)) {
+            if r.has_grain_rules() {
+                return true;
+            }
+            if !seen.contains(&r.id) {
+                seen.push(r.id);
+                next.push(r.id);
+            }
+        }
+    }
+    false
 }
 
 /// The merge the lifted measure computes in: the root when it already is
