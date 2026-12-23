@@ -69,7 +69,8 @@ pub struct Model {
     pub secrets: std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
     /// The statement each dimension's sample is read by, by field and
     /// size, planned on first asking: see `sample`.
-    pub(crate) sample_memo: std::sync::Mutex<HashMap<(zsql_semantic::Id, i64), std::sync::Arc<crate::sample::SampleStatement>>>,
+    pub(crate) sample_memo:
+        std::sync::Mutex<HashMap<(zsql_semantic::Id, i64, Option<i64>), std::sync::Arc<crate::sample::SampleStatement>>>,
 }
 
 /// Where a model's secrets are kept under its directory, readable by

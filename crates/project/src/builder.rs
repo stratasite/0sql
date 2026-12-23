@@ -568,9 +568,10 @@ impl<'d> Builder<'d> {
                 int_of(fm, "sample_size").ok_or_else(|| invalid(file, format!("Field {name} errors: sample_size is not a whole number")))?
             }
         };
-        if !(1..=zsql_semantic::MAX_SAMPLE_SIZE).contains(&sample_size) {
-            let most = zsql_semantic::MAX_SAMPLE_SIZE;
-            return Err(invalid(file, format!("Field {name} errors: sample_size {sample_size} is not between 1 and {most}")));
+        // The most is the server's to say (ZSQL_SAMPLE_SIZE_MAX), and a
+        // server samples a field above it at its ceiling.
+        if sample_size < 1 {
+            return Err(invalid(file, format!("Field {name} errors: sample_size {sample_size} is not 1 or more")));
         }
         let sample_expiry = match get(fm, "sample_expiry") {
             None => None,

@@ -238,7 +238,8 @@ async fn a_sample_sql_is_limited_to_the_sample_size() {
     let one = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 1, "wait": 20 })).await;
     assert_eq!((&one.body["samples"][0]["values"], &one.body["samples"][0]["complete"]), (&json!(1), &json!(false)), "{}", one.body);
     let over = s.post(&ask, json!({ "fields": ["Status"], "sample_size": 20_001 })).await;
-    assert_eq!(over.status, StatusCode::BAD_REQUEST, "never more than 20,000: {}", over.body);
+    assert_eq!(over.status, StatusCode::BAD_REQUEST, "never more than 20,000 unless the server says: {}", over.body);
+    assert!(over.body.to_string().contains("ZSQL_SAMPLE_SIZE_MAX"), "{}", over.body);
 
     // One with no limit of its own is given the sample's.
     let bare = "    sample_size: 2\n    sample_sql: SELECT DISTINCT region FROM orders ORDER BY 1\n";
@@ -273,6 +274,43 @@ async fn sampled(s: &Server, body: Value) -> Answer {
     let a = s.post(&format!("/projects/{SHOP}/branches/main/sample"), body).await;
     assert_eq!((a.status, &a.body["status"]), (StatusCode::OK, &json!("succeeded")), "{}", a.body);
     a
+}
+
+/// A server's ceiling on a sample's size is its own to set: a field
+/// above it deploys, with a warning, and is sampled at the ceiling, its
+/// answers saying so; a request above it is refused, by the sample and
+/// by a read of values alike.
+#[tokio::test]
+async fn a_server_sets_the_most_a_sample_holds() {
+    let s = server_sampling(crate::samples::SampleSettings { size_max: 2, ..Default::default() });
+    let file = orders("ceiling");
+    let deployed = s.deploy(SHOP, "main", project(SHOP, &file, "    sample_size: 3\n", "")).await;
+    assert_eq!(deployed.status, StatusCode::OK, "{}", deployed.body);
+    let said = deployed.body["warnings"].to_string();
+    assert!(said.contains("sample_size 3") && said.contains("ZSQL_SAMPLE_SIZE_MAX"), "the deploy warns: {}", deployed.body);
+
+    let a = sampled(&s, json!({ "fields": ["Status"], "wait": 20 })).await;
+    let made = &a.body["samples"][0];
+    assert_eq!((&made["values"], &made["warnings"][0]["code"]), (&json!(2), &json!("sample_size_capped")), "{}", a.body);
+    let page = s.get(&format!("/projects/{SHOP}/branches/main/values/Status")).await;
+    assert_eq!((page.status, &page.body["sample_size"]), (StatusCode::OK, &json!(2)), "{}", page.body);
+    assert_eq!(page.body["warnings"][0]["code"], "sample_size_capped", "{}", page.body);
+    assert_eq!(names(&page).len(), 2, "{}", page.body);
+
+    // Asked for: at the ceiling is no warning, past it a refusal.
+    let at = sampled(&s, json!({ "fields": ["Status"], "sample_size": 2, "wait": 20 })).await;
+    assert!(at.body["samples"][0].get("warnings").is_none(), "{}", at.body);
+    for (path, body) in [
+        (format!("/projects/{SHOP}/branches/main/sample"), Some(json!({ "fields": ["Status"], "sample_size": 3 }))),
+        (format!("/projects/{SHOP}/branches/main/values/Status?sample_size=3"), None),
+    ] {
+        let over = match body {
+            Some(body) => s.post(&path, body).await,
+            None => s.get(&path).await,
+        };
+        assert_eq!(over.status, StatusCode::BAD_REQUEST, "{path}: {}", over.body);
+        assert!(over.body.to_string().contains("between 1 and 2"), "{path}: {}", over.body);
+    }
 }
 
 /// What `values` holds, as the names in order.

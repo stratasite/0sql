@@ -28,7 +28,7 @@ use crate::model::Model;
 use crate::request::{unlimited, SqlRequest};
 use serde_json::Value;
 use std::sync::Arc;
-use zsql_semantic::{Field, FieldKind, SampleExpiry, MAX_SAMPLE_SIZE};
+use zsql_semantic::{Field, FieldKind, SampleExpiry};
 
 /// The statement a dimension's sample is read by.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +43,9 @@ pub struct SampleStatement {
     pub own_sql: bool,
     /// How many values the sample keeps.
     pub sample_size: i64,
+    /// The field's own `sample_size`, when it was above the server's
+    /// most and `sample_size` is that most instead.
+    pub capped_from: Option<i64>,
     /// What its result is found by, worked out once by whoever keeps
     /// results: a model is one project's, so the statement has one.
     key: std::sync::OnceLock<String>,
@@ -135,18 +138,27 @@ impl Model {
     }
 
     /// The statement that samples `field`, at `size` values or at the
-    /// field's own. Planned once for each size and remembered for as
-    /// long as the model is loaded.
-    pub fn sample_statement(&self, field: &Field, size: Option<i64>) -> Result<Arc<SampleStatement>> {
-        let size = size.unwrap_or(field.sample_size);
-        if !(1..=MAX_SAMPLE_SIZE).contains(&size) {
-            return Err(Error::invalid("Invalid", format!("sample_size {size} is not between 1 and {MAX_SAMPLE_SIZE}")));
-        }
-        let key = (field.id, size);
+    /// field's own, under `most`, the server's ceiling. A `size` asked
+    /// for above it is refused; a field's own above it is lowered to it,
+    /// and the statement says so in `capped_from`. Planned once for each
+    /// size and remembered for as long as the model is loaded.
+    pub fn sample_statement(&self, field: &Field, size: Option<i64>, most: i64) -> Result<Arc<SampleStatement>> {
+        let (size, capped_from) = match size {
+            Some(size) if !(1..=most).contains(&size) => {
+                return Err(Error::invalid(
+                    "Invalid",
+                    format!("sample_size {size} is not between 1 and {most}, this server's most (ZSQL_SAMPLE_SIZE_MAX)"),
+                ));
+            }
+            Some(size) => (size, None),
+            None if field.sample_size > most => (most, Some(field.sample_size)),
+            None => (field.sample_size.max(1), None),
+        };
+        let key = (field.id, size, capped_from);
         if let Some(found) = self.sample_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
             return Ok(found.clone());
         }
-        let made = Arc::new(self.sample_statement_of(field, size)?);
+        let made = Arc::new(SampleStatement { capped_from, ..self.sample_statement_of(field, size)? });
         self.sample_memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, made.clone());
         Ok(made)
     }
@@ -176,6 +188,7 @@ impl Model {
                 sql,
                 own_sql: true,
                 sample_size: size,
+                capped_from: None,
                 key: std::sync::OnceLock::new(),
             });
         }
@@ -216,6 +229,7 @@ impl Model {
             sql,
             own_sql: false,
             sample_size: size,
+            capped_from: None,
             key: std::sync::OnceLock::new(),
         })
     }

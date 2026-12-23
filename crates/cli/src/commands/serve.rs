@@ -147,6 +147,14 @@ impl ServeArgs {
         if let Some(v) = var("ZSQL_SAMPLE_MEMORY") {
             cfg.samples.memory = zsql_server::sample_memory(&v).map_err(|e| anyhow::anyhow!("ZSQL_SAMPLE_MEMORY: {e}"))?;
         }
+        if let Some(v) = var("ZSQL_SAMPLE_SIZE_MAX") {
+            cfg.samples.size_max = v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| anyhow::anyhow!("ZSQL_SAMPLE_SIZE_MAX is a number of values, 1 or more; it is {v}"))?;
+        }
         if let Some(v) = var("ZSQL_SAMPLE_IDLE") {
             cfg.samples.idle = span(&v, "ZSQL_SAMPLE_IDLE")?;
         }

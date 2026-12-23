@@ -173,6 +173,22 @@ fn deploy_or_validate(app: Shared, asked: Asked, on: &mut dyn FnMut(Value)) -> R
         step("loaded", json!({}));
         let mut deployed =
             Model::from_loaded(&uid, &branch, loaded, app.dialects).map_err(|e| bad(e.to_string().replace(&work_prefix, "")))?;
+        // A field may ask for more than this server samples: deployed,
+        // and told it is sampled at the server's most.
+        let most = app.samples.settings.size_max;
+        let over: Vec<String> = deployed
+            .semantic()
+            .fields()
+            .iter()
+            .filter(|f| f.is_dimension() && f.sample_size > most)
+            .map(|f| {
+                format!(
+                    "Field {}: sample_size {} is above this server's most of {most} (ZSQL_SAMPLE_SIZE_MAX), so it is sampled at {most}",
+                    f.name, f.sample_size
+                )
+            })
+            .collect();
+        deployed.warnings.extend(over);
         let mut out = deployed.summary();
         let counts = ["tables", "fields", "joins", "paths", "policies", "sampled", "tests"];
         step("compiled", Value::Object(counts.iter().map(|k| (k.to_string(), out[*k].clone())).collect()));

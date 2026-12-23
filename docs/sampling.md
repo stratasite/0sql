@@ -34,7 +34,7 @@ to sample, through the endpoint.
 | Job kind | `sample`, a third statement kind. It is a label for the jobs API and the scheduler; the queue, cache lookup, attach, deadline, cap and cancel are the statement engine's. |
 | Dedupe | By statement: a second request for a statement in flight attaches to it. |
 | What the planned statement returns | One row per value: the value and its row count, most frequent first. Always grouped, always counted. |
-| `sample_sql` | A statement the modeller wrote, run in place of the planned one under the sample's row limit: the field's `sample_size` (or the request's), never more than 20,000, written into the statement in its dialect in place of any limit of its own. No count is added. Value in the first column, optional count in the second. The server runs it; `ZSQL_SAMPLE_SQL` defaults on. |
+| `sample_sql` | A statement the modeller wrote, run in place of the planned one under the sample's row limit: the field's `sample_size` (or the request's), never more than the server's `ZSQL_SAMPLE_SIZE_MAX` (20,000 unless set), written into the statement in its dialect in place of any limit of its own. No count is added. Value in the first column, optional count in the second. The server runs it; `ZSQL_SAMPLE_SQL` defaults on. |
 | Expiry | A duration from `sampled_at`. Declared on the field, else the datasource, else `weekly`. A request may judge by its own. No table or project level. |
 | Expired samples | Served, marked stale, and refreshed by idle work. A caller can force a refresh. |
 | Idle work | One system for refreshing stale samples and, when `ZSQL_IDLE_PRESAMPLING` is on (the default), sampling enabled dimensions that have none. It takes only idle capacity. It has its own section, meant to be tuned. |
@@ -138,7 +138,8 @@ added and no order is appended. What it returns is taken as documented:
 
 **The row limit.** A `sample_sql` always runs under a limit, and the limit
 is the sample's: the field's `sample_size`, or a request's in its place,
-which is never more than 20,000 (`MAX_SAMPLE_SIZE`). The statement is
+which is never more than the server's `ZSQL_SAMPLE_SIZE_MAX` (20,000,
+`DEFAULT_SAMPLE_SIZE_MAX`, unless set). The statement is
 limited to `sample_size + 2` rows, as a planned one is, so `complete`
 means the same for both. A limit the modeller wrote is **replaced**,
 whether it was larger or smaller: `limit 500` on a field whose
@@ -205,7 +206,9 @@ built. The decision is to run it:
 sampled and its reads answer `NotSampled` saying why; for an operator
 running models someone else wrote.
 
-Field keys: `enable_sampling` (false), `sample_size` (1000, at most 20000)
+Field keys: `enable_sampling` (false), `sample_size` (1000, 1 or more; a
+server samples a field above its `ZSQL_SAMPLE_SIZE_MAX` at that most, with a
+`sample_size_capped` warning on the sample's answers and on the deploy)
 and `sample_sql`, as they are
 (`crates/semantic/src/snapshot.rs:19-28`, `:303-316`), and a new
 `sample_expiry`.

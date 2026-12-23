@@ -41,6 +41,10 @@ pub struct SampleSettings {
     /// past it the sample loses its mark, and its result goes as any
     /// other does.
     pub keep: Duration,
+    /// The most values a sample may hold (`ZSQL_SAMPLE_SIZE_MAX`): a
+    /// field that says more is sampled at this many, with a warning,
+    /// and a read that asks for more is refused.
+    pub size_max: i64,
 }
 
 impl Default for SampleSettings {
@@ -51,6 +55,7 @@ impl Default for SampleSettings {
             idle: Duration::from_secs(3600),
             autosample: true,
             keep: Duration::from_secs(30 * 86_400),
+            size_max: zsql_semantic::DEFAULT_SAMPLE_SIZE_MAX,
         }
     }
 }
@@ -244,8 +249,9 @@ fn asked(app: &Shared, scope: (&str, &str, &str), req: &SampleRequest) -> Result
     if req.fields.is_empty() || req.fields.len() > FIELDS_MAX {
         return Err(invalid(format!("fields names between 1 and {FIELDS_MAX} dimensions; this names {}", req.fields.len())));
     }
-    if let Some(size) = req.sample_size.filter(|n| !(1..=zsql_semantic::MAX_SAMPLE_SIZE).contains(n)) {
-        return Err(invalid(format!("sample_size {size} is not between 1 and {}", zsql_semantic::MAX_SAMPLE_SIZE)));
+    let most = app.samples.settings.size_max;
+    if let Some(size) = req.sample_size.filter(|n| !(1..=most).contains(n)) {
+        return Err(invalid(format!("sample_size {size} is not between 1 and {most}, this server's most (ZSQL_SAMPLE_SIZE_MAX)")));
     }
     let expiry = req.expiry.as_deref().map(SampleExpiry::parse).transpose().map_err(|e| invalid(format!("expiry: {e}")))?;
     // Every name first: one that is no dimension refuses the request
@@ -259,7 +265,7 @@ fn asked(app: &Shared, scope: (&str, &str, &str), req: &SampleRequest) -> Result
     let mut planned = Vec::with_capacity(fields.len());
     for field in fields {
         let statement =
-            model.sampling_of(field, app.samples.settings.own_sql).and_then(|()| model.sample_statement(field, req.sample_size));
+            model.sampling_of(field, app.samples.settings.own_sql).and_then(|()| model.sample_statement(field, req.sample_size, most));
         planned.push((field, statement));
     }
     // One `connection` cannot be meant for two warehouses.
@@ -394,6 +400,9 @@ pub(crate) async fn sample(
                     "datasource": record.datasource_uid,
                     "tables": record.tables,
                 });
+                if let Some(warnings) = warnings_of(&statement) {
+                    body["warnings"] = warnings;
+                }
                 if record.status == Status::Succeeded {
                     body["sampled_at"] = json!(record.finished_at);
                     let (runs, read, statement) = (app.runs.clone(), record.clone(), statement.clone());
@@ -935,8 +944,9 @@ impl Read {
             Some("prefix") => Match::Prefix,
             Some(other) => return Err(invalid(format!("match is contains or prefix; it is {other}"))),
         };
-        if let Some(size) = query.sample_size.filter(|n| !(1..=zsql_semantic::MAX_SAMPLE_SIZE).contains(n)) {
-            return Err(invalid(format!("sample_size {size} is not between 1 and {}", zsql_semantic::MAX_SAMPLE_SIZE)));
+        // The most is this server's, said when the dimension is found.
+        if let Some(size) = query.sample_size.filter(|n| *n < 1) {
+            return Err(invalid(format!("sample_size {size} is not 1 or more")));
         }
         read.sample_size = query.sample_size;
         read.expiry = query.expiry.as_deref().map(SampleExpiry::parse).transpose().map_err(|e| invalid(format!("expiry: {e}")))?;
@@ -948,6 +958,17 @@ impl Read {
         read.autosample = query.autosample.unwrap_or(true);
         Ok(read)
     }
+}
+
+/// What a sample's answer warns of: a field's own size above this
+/// server's most, which it was sampled at instead.
+fn warnings_of(statement: &SampleStatement) -> Option<Value> {
+    let from = statement.capped_from?;
+    let message = format!(
+        "{} asks for sample_size {from}, above this server's most of {} (ZSQL_SAMPLE_SIZE_MAX), so its sample holds at most {} values",
+        statement.field_name, statement.sample_size, statement.sample_size
+    );
+    Some(json!([{ "code": "sample_size_capped", "message": message, "field": statement.field_uid }]))
 }
 
 /// A dimension resolved to its sample: the statement, the key its
@@ -972,7 +993,7 @@ pub(crate) fn target(
     let field = model.dimension(dim)?;
     // Off in the model, nothing is read or started, whatever exists.
     model.sampling_of(field, app.samples.settings.own_sql)?;
-    let statement = model.sample_statement(field, sample_size)?;
+    let statement = model.sample_statement(field, sample_size, app.samples.settings.size_max)?;
     let key = key_of(org, uid, &statement).to_string();
     let expiry = expiry.unwrap_or_else(|| model.sample_expiry_of(field, &statement.datasource_uid).0);
     let (field_uid, field_name) = (field.uid.clone(), field.name.clone());
@@ -1018,6 +1039,8 @@ struct Meta<'a> {
     offset: usize,
     limit: usize,
     next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warnings: Option<Value>,
 }
 
 /// A page of a sample, ready to send.
@@ -1134,6 +1157,7 @@ fn page_of(target: &Target, head: &Head, body: Arc<Body>, read: &Read, now_secs:
         offset: read.offset,
         limit: read.limit,
         next_offset: (end < matched).then_some(end),
+        warnings: warnings_of(&target.statement),
     };
     let mut prefix = serde_json::to_vec(&meta).unwrap_or_else(|_| b"{}".to_vec());
     prefix.pop();
@@ -1290,7 +1314,7 @@ pub(crate) async fn read(app: &Shared, (org, uid, branch): (&str, &str, &str), d
 
 /// What a read says while a job reads the sample: no values yet.
 fn sampling(target: &Target, job: &Record) -> Value {
-    json!({
+    let mut body = json!({
         "field": target.field_uid,
         "name": target.field_name,
         "sample": zsql_exec::sample_id(&target.key),
@@ -1299,7 +1323,11 @@ fn sampling(target: &Target, job: &Record) -> Value {
         "datasource": target.statement.datasource_uid,
         "sample_size": target.statement.sample_size,
         "own_sql": target.statement.own_sql,
-    })
+    });
+    if let Some(warnings) = warnings_of(&target.statement) {
+        body["warnings"] = warnings;
+    }
+    body
 }
 
 /// `GET /projects/{uid}/branches/{branch}/values/{dim}`: a page of a
@@ -1485,7 +1513,9 @@ fn entry_of<'a>(
         last_error: None,
         own_sql: field.sample_sql.is_some(),
     };
-    let statement = model.sampling_of(field, app.samples.settings.own_sql).and_then(|()| model.sample_statement(field, None));
+    let statement = model
+        .sampling_of(field, app.samples.settings.own_sql)
+        .and_then(|()| model.sample_statement(field, None, app.samples.settings.size_max));
     let statement = match statement {
         Ok(statement) => statement,
         // What cannot be planned, or is not run here, has no sample
@@ -1571,7 +1601,9 @@ pub(crate) async fn of_org(State(app): State<Shared>, Org(org): Org, Search(quer
         let mut readers: HashMap<String, Vec<Value>> = HashMap::new();
         for model in app.of_org(&org) {
             for field in model.sampled_dimensions() {
-                let planned = model.sampling_of(field, app.samples.settings.own_sql).and_then(|()| model.sample_statement(field, None));
+                let planned = model
+                    .sampling_of(field, app.samples.settings.own_sql)
+                    .and_then(|()| model.sample_statement(field, None, app.samples.settings.size_max));
                 if let Ok(statement) = planned {
                     readers
                         .entry(zsql_exec::run_cache_key(&org, &model.uid, &statement.sql))

@@ -593,7 +593,7 @@ fn every_dimension_on_a_table_plans_a_sample() {
         if !s.expressions.iter().any(|e| e.field_id == f.id) {
             continue;
         }
-        match model.sample_statement(f, Some(10)) {
+        match model.sample_statement(f, Some(10), zsql_semantic::DEFAULT_SAMPLE_SIZE_MAX) {
             Ok(_) => planned += 1,
             Err(e) if e.message.contains("no field references") => failed.push(format!("{}: {}", f.name, e.message)),
             Err(_) => {}
@@ -609,6 +609,7 @@ fn every_dimension_on_a_table_plans_a_sample() {
 /// the statement, under that same limit.
 #[test]
 fn a_sample_statement_is_planned_once_and_asks_for_two_rows_more() {
+    const MOST: i64 = zsql_semantic::DEFAULT_SAMPLE_SIZE_MAX;
     let fx = Fixtures::open(Fixtures::default_root());
     let hash = fx.snapshot_hashes().expect("hashes").into_iter().next().expect("a universe");
     let mut snapshot = fx.snapshot(&hash).expect("snapshot");
@@ -633,18 +634,18 @@ fn a_sample_statement_is_planned_once_and_asks_for_two_rows_more() {
     assert_eq!((e.class, e.kind), ("NotSampled", Kind::NotFound));
     assert!(e.message.contains("enable_sampling: true"), "{}", e.message);
 
-    let s = model.sample_statement(planned, Some(25)).expect("it plans");
+    let s = model.sample_statement(planned, Some(25), MOST).expect("it plans");
     let sql = s.sql.to_lowercase();
     assert!(sql.contains("group by") && sql.contains("count(") && sql.contains("27"), "{}", s.sql);
     assert_eq!((s.own_sql, s.sample_size), (false, 25));
     assert_eq!(s.shape(), crate::Shape::Planned { size: 25 });
-    assert!(std::sync::Arc::ptr_eq(&s, &model.sample_statement(planned, Some(25)).unwrap()), "planned once");
+    assert!(std::sync::Arc::ptr_eq(&s, &model.sample_statement(planned, Some(25), MOST).unwrap()), "planned once");
     // Another size is another statement; no size is the field's own.
-    assert_ne!(model.sample_statement(planned, Some(26)).unwrap().sql, s.sql);
-    assert_eq!(model.sample_statement(planned, None).unwrap().sample_size, planned.sample_size);
-    assert!(model.sample_statement(planned, Some(0)).is_err() && model.sample_statement(planned, Some(20_001)).is_err());
+    assert_ne!(model.sample_statement(planned, Some(26), MOST).unwrap().sql, s.sql);
+    assert_eq!(model.sample_statement(planned, None, MOST).unwrap().sample_size, planned.sample_size);
+    assert!(model.sample_statement(planned, Some(0), MOST).is_err() && model.sample_statement(planned, Some(20_001), MOST).is_err());
 
-    let theirs = model.sample_statement(field(own_id), Some(25)).expect("it resolves");
+    let theirs = model.sample_statement(field(own_id), Some(25), MOST).expect("it resolves");
     assert!(
         theirs.sql.contains("select  x,\n count(*) from t") && theirs.sql.contains("27") && !theirs.sql.contains("as written"),
         "theirs, with the limit and without the comment it ended in: {}",
@@ -655,9 +656,18 @@ fn a_sample_statement_is_planned_once_and_asks_for_two_rows_more() {
     // A size is a statement of its own for a sample_sql too, and the
     // field's own when none is said.
     let own_field = field(own_id);
-    assert!(model.sample_statement(own_field, Some(40)).unwrap().sql.contains("42"));
-    assert_eq!(model.sample_statement(own_field, None).unwrap().sample_size, own_field.sample_size);
-    assert!(model.sample_statement(own_field, Some(20_001)).is_err());
+    assert!(model.sample_statement(own_field, Some(40), MOST).unwrap().sql.contains("42"));
+    assert_eq!(model.sample_statement(own_field, None, MOST).unwrap().sample_size, own_field.sample_size);
+    assert!(model.sample_statement(own_field, Some(20_001), MOST).is_err());
+    // A field's own size above a server's ceiling is lowered to it, and
+    // says so; a size asked for above it is refused. A server may set
+    // the ceiling higher or lower.
+    let capped = model.sample_statement(planned, None, 3).expect("it plans");
+    assert_eq!((capped.sample_size, capped.capped_from), (3, Some(planned.sample_size)));
+    assert_eq!(model.sample_statement(planned, None, MOST).unwrap().capped_from, None);
+    assert!(model.sample_statement(planned, Some(4), 3).unwrap_err().message.contains("between 1 and 3"));
+    assert_eq!(model.sample_statement(planned, Some(3), 3).unwrap().capped_from, None, "asked for, not lowered");
+    assert!(model.sample_statement(planned, Some(30_000), 50_000).is_ok(), "a server may raise it");
     // A server that does not run a sample_sql says so.
     let mut marked = field(own_id).clone();
     marked.enable_sampling = true;
