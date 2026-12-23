@@ -278,12 +278,14 @@ pub fn display(v: &Value, data_type: Option<&str>, scope: Scope) -> Result<Optio
 
 /// The places a `geo` may say a value is, and the other names each is
 /// written as. See docs/presentation.md, "Geo".
-pub const GEO_LEVELS: &[&str] = &["continent", "country", "state", "city", "postal_code", "latitude", "longitude", "point"];
+pub const GEO_LEVELS: &[&str] = &["continent", "country", "state", "county", "city", "postal_code", "latitude", "longitude", "point"];
 
 /// The keys that name another dimension for a place's parent, and the
 /// levels each goes on: a state's country, a city's state.
-pub const GEO_PARENTS: &[(&str, &str, &[&str])] =
-    &[("country_field", "country", &["state", "city", "postal_code"]), ("state_field", "state", &["city", "postal_code"])];
+pub const GEO_PARENTS: &[(&str, &str, &[&str])] = &[
+    ("country_field", "country", &["state", "county", "city", "postal_code"]),
+    ("state_field", "state", &["county", "city", "postal_code"]),
+];
 
 /// A level as written, in its one name: `province` is a state and `zip`
 /// a postal code.
@@ -307,7 +309,10 @@ fn geo_level(v: Option<&Value>) -> Result<&'static str, String> {
 fn geo_codings(level: &str) -> &'static [&'static str] {
     match level {
         "country" => &["name", "iso2", "iso3"],
-        "state" => &["name", "code", "iso"],
+        "state" => &["name", "code", "iso", "fips"],
+        // A county by its name, or by its US FIPS code: five digits, the
+        // state's two and the county's three (48201 is Harris, TX).
+        "county" => &["name", "fips"],
         // A point is one value holding both coordinates: `38.9,-77.0`
         // latitude first, `POINT(-77.0 38.9)` longitude first, or GeoJSON.
         "point" => &["latlng", "wkt", "geojson"],
@@ -340,6 +345,20 @@ fn geo_head(m: &Map<String, Value>, what: &str) -> Result<Map<String, Value>, St
         }
         Some(other) => return Err(format!("{what}: a geo coding is a name, not {other}")),
     }
+    // A FIPS code is the United States' own: the country is US, said or not.
+    if out.get("coding").is_some_and(|c| c == "fips") {
+        if m.get("country_field").is_some_and(|c| !c.is_null()) {
+            return Err(format!("{what}: FIPS codes are US only, so a {level} coded fips takes no country_field"));
+        }
+        match m.get("country") {
+            None | Some(Value::Null) => {
+                out.insert("country".into(), Value::from("US"));
+                return Ok(out);
+            }
+            Some(Value::String(c)) if c.trim().eq_ignore_ascii_case("US") => {}
+            Some(other) => return Err(format!("{what}: FIPS codes are US only, so a {level} coded fips is in US, not {other}")),
+        }
+    }
     match m.get("country") {
         None | Some(Value::Null) => {
             if level == "state" && out["coding"] == "code" && !m.contains_key("country_field") {
@@ -349,8 +368,8 @@ fn geo_head(m: &Map<String, Value>, what: &str) -> Result<Map<String, Value>, St
             }
         }
         Some(Value::String(c)) => {
-            if !matches!(level, "state" | "postal_code") {
-                return Err(format!("{what}: country goes on a state or postal_code level, not {level}"));
+            if !matches!(level, "state" | "county" | "city" | "postal_code") {
+                return Err(format!("{what}: country goes on a state, county, city or postal_code level, not {level}"));
             }
             let c = c.trim().to_uppercase();
             if c.len() != 2 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
@@ -372,6 +391,31 @@ fn geo_place(v: &Value, what: &str) -> Result<Value, String> {
         other => Err(format!("{what}: a member is a place's name or code, not {other}")),
     }
 }
+
+/// A group's places in its coding: a FIPS code padded to its width, so a
+/// number that lost its leading zero (6037) is the county it named
+/// ("06037"), and refused when it is no such code.
+fn geo_places(list: &[Value], group: &Map<String, Value>, what: &str) -> Result<Vec<Value>, String> {
+    let width = match (group["level"].as_str(), group.get("coding").and_then(Value::as_str)) {
+        (Some("state"), Some("fips")) => 2,
+        (Some("county"), Some("fips")) => 5,
+        _ => return list.iter().map(|p| geo_place(p, what)).collect(),
+    };
+    let wrong = |p: &Value| format!("{what}: a FIPS code here is {width} digits, not {p}");
+    list.iter()
+        .map(|p| match p {
+            Value::Number(n) => match n.as_u64() {
+                Some(n) if n.to_string().len() <= width => Ok(Value::from(format!("{n:0width$}"))),
+                _ => Err(wrong(p)),
+            },
+            Value::String(t) if t.trim().len() == width && t.trim().chars().all(|c| c.is_ascii_digit()) => Ok(Value::from(t.trim())),
+            _ => Err(wrong(p)),
+        })
+        .collect()
+}
+
+/// The text of a warning that county names may not say their state.
+const COUNTY_WITHOUT_STATE: &str = "geo_county_without_state";
 
 /// A field's `geo` as written, a level's name or a mapping, in its one
 /// shape: a mapping with the level's name, its coding filled in, and
@@ -439,7 +483,7 @@ pub fn geo(v: &Value, data_type: Option<&str>) -> Result<(Option<Value>, Vec<Str
                 let group = match places {
                     Value::Array(list) => {
                         let mut g = out.clone();
-                        g.insert("members".into(), Value::Array(list.iter().map(|p| geo_place(p, &what)).collect::<Result<_, _>>()?));
+                        g.insert("members".into(), Value::Array(geo_places(list, &g, &what)?));
                         g
                     }
                     Value::Object(inner) => {
@@ -455,11 +499,23 @@ pub fn geo(v: &Value, data_type: Option<&str>) -> Result<(Option<Value>, Vec<Str
                         let Some(Value::Array(list)) = inner.get("members") else {
                             return Err(format!("{what}: members is a list of places"));
                         };
-                        g.insert("members".into(), Value::Array(list.iter().map(|p| geo_place(p, &what)).collect::<Result<_, _>>()?));
+                        g.insert("members".into(), Value::Array(geo_places(list, &g, &what)?));
                         g
                     }
                     other => return Err(format!("{what} is a list of places or a mapping with a level, not {other}")),
                 };
+                // A county's name repeats across states: one listed
+                // without its state may be any of them.
+                if group["level"] == "county" && group.get("coding").is_some_and(|c| c == "name") {
+                    let bare: Vec<&str> =
+                        group["members"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|p| !p.contains(',')).collect();
+                    if !bare.is_empty() {
+                        warnings.push(format!(
+                            "{COUNTY_WITHOUT_STATE}: geo member '{value}' names counties without their state ({}), and county names repeat across states (Douglas is in twelve): write each with its state (\"Harris County, TX\") or use coding: fips",
+                            bare.join(", ")
+                        ));
+                    }
+                }
                 let head = format!(
                     "{}|{}|{}",
                     group["level"],
@@ -480,6 +536,11 @@ pub fn geo(v: &Value, data_type: Option<&str>) -> Result<(Option<Value>, Vec<Str
             out.insert("members".into(), Value::Object(groups));
         }
         Some(other) => return Err(format!("geo members maps each value of the field to its places, not {other}")),
+    }
+    if level == "county" && out["coding"] == "name" && !out.contains_key("members") && !out.contains_key("state_field") {
+        warnings.push(format!(
+            "{COUNTY_WITHOUT_STATE}: county names repeat across states (Douglas is in twelve): give state_field, or values that carry their state (\"Harris County, TX\")"
+        ));
     }
     Ok((Some(Value::Object(out)), warnings))
 }
@@ -662,9 +723,10 @@ mod tests {
         assert!(e(json!("planet")).contains("is not one of"));
         assert!(e(json!({"coding": "iso2"})).contains("needs a level"));
         assert!(e(json!({"level": "city", "coding": "name"})).contains("takes no coding"));
+        assert_eq!(geo(&json!({"level": "city", "country": "us"}), None).unwrap().0, Some(json!({"level": "city", "country": "US"})));
         assert!(e(json!({"level": "country", "coding": "code"})).contains("iso2"));
         assert!(e(json!({"level": "state", "coding": "code"})).contains("need their country"));
-        assert!(e(json!({"level": "country", "country": "US"})).contains("state or postal_code"));
+        assert!(e(json!({"level": "country", "country": "US"})).contains("state, county, city or postal_code"));
         assert!(e(json!({"level": "state", "country": "USA"})).contains("two-letter"));
         assert!(e(json!({"level": "state", "shape": "x"})).contains("not 'shape'"));
         assert!(e(json!({"level": "state", "members": ["MD"]})).contains("maps each value"));
@@ -710,5 +772,87 @@ mod tests {
         )
         .unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    #[test]
+    fn a_county_is_a_place_below_a_state() {
+        let g = |v: Value, t: &str| geo(&v, Some(t)).unwrap();
+        // By name, with its state beside it: nothing to warn of.
+        let (named, warnings) = g(json!({"level": "county", "country": "us", "state_field": "State"}), "string");
+        assert_eq!(named, Some(json!({"level": "county", "coding": "name", "country": "US", "state_field": "State"})));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // By FIPS code: US, said or not, and a number is a fine column.
+        assert_eq!(
+            g(json!({"level": "county", "coding": "fips"}), "integer").0,
+            Some(json!({"level": "county", "coding": "fips", "country": "US"}))
+        );
+        assert_eq!(
+            g(json!({"level": "county", "coding": "FIPS", "country": "US"}), "string").0,
+            Some(json!({"level": "county", "coding": "fips", "country": "US"}))
+        );
+        assert_eq!(
+            g(json!({"level": "state", "coding": "fips"}), "string").0,
+            Some(json!({"level": "state", "coding": "fips", "country": "US"}))
+        );
+        // A county's country may come from a dimension too.
+        let (by_field, _) = g(json!({"level": "county", "country_field": "Country", "state_field": "State"}), "string");
+        assert_eq!(by_field.unwrap()["country_field"], "Country");
+    }
+
+    #[test]
+    fn fips_is_the_united_states_own() {
+        let e = |v: Value| geo(&v, Some("string")).unwrap_err();
+        assert!(e(json!({"level": "county", "coding": "fips", "country": "CA"})).contains("US only"));
+        assert!(e(json!({"level": "state", "coding": "fips", "country": "MX"})).contains("US only"));
+        assert!(e(json!({"level": "county", "coding": "fips", "country_field": "Country"})).contains("no country_field"));
+        assert!(e(json!({"level": "county", "coding": "iso"})).contains("name, fips"));
+        assert!(e(json!({"level": "city", "coding": "fips"})).contains("takes no coding"));
+    }
+
+    #[test]
+    fn a_county_name_without_its_state_is_a_warning_with_a_code() {
+        let (_, warnings) = geo(&json!("county"), Some("string")).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("geo_county_without_state: ") && warnings[0].contains("state_field"), "{warnings:?}");
+        // Coded by FIPS, a county is exact alone.
+        assert!(geo(&json!({"level": "county", "coding": "fips"}), None).unwrap().1.is_empty());
+        // In members, only the names that leave their state out, named.
+        let (_, warnings) = geo(
+            &json!({"level": "county", "country": "US", "members": {
+                "Gulf Coast": ["Harris County, TX", "Galveston"],
+                "Denver Metro": ["Denver County, CO", "Douglas County, CO"]
+            }}),
+            Some("string"),
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("geo_county_without_state: geo member 'Gulf Coast'"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("(Galveston)") && warnings[0].contains("coding: fips") && !warnings[0].contains("state_field"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_fips_member_is_padded_to_its_width() {
+        let (g, warnings) = geo(
+            &json!({"level": "county", "coding": "fips", "members": {
+                "West": [6037, "06059", "48201"],
+                "States": {"level": "state", "coding": "fips", "members": [6, "48"]}
+            }}),
+            Some("string"),
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let g = g.unwrap();
+        assert_eq!(
+            g["members"]["West"],
+            json!({"level": "county", "coding": "fips", "country": "US", "members": ["06037", "06059", "48201"]})
+        );
+        assert_eq!(g["members"]["States"]["members"], json!(["06", "48"]));
+        let e = |members: Value| geo(&json!({"level": "county", "coding": "fips", "members": {"A": members}}), None).unwrap_err();
+        assert!(e(json!(["6037"])).contains("5 digits"), "text is written whole");
+        assert!(e(json!([480201])).contains("5 digits"));
+        assert!(e(json!(["Harris"])).contains("5 digits"));
+        assert!(e(json!([-1])).contains("5 digits"));
     }
 }
