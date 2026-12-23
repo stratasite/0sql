@@ -524,8 +524,9 @@ fn run_plan<'a>(
         )));
     }
     let explain = explain.then(|| Explain { nodes: explain_nodes(&graph), phases, inferred_lods: inferred_lods.to_vec() });
-    let columns = columns::of(&graph);
-    let warnings = std::mem::take(&mut graph.warnings);
+    let mut columns = columns::of(&graph);
+    let mut warnings = std::mem::take(&mut graph.warnings);
+    warnings.extend(columns::link_geo(&mut columns));
 
     Ok(Plan {
         sql,

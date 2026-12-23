@@ -76,6 +76,9 @@ pub(crate) struct Builder<'d> {
     field_index: HashMap<(FieldKind, String), usize>,
     pending_expressions: Vec<PendingExpression>,
     pending_tables: Vec<PendingTable>,
+    /// Fields whose `geo` names a parent dimension, with the file that
+    /// said so: resolved once every field and path is known.
+    pending_geo: Vec<(PathBuf, usize)>,
     pending_rules: Vec<PendingRule>,
     /// What each definition of a field said about an attribute, and where:
     /// by (field index, attribute). Two files that both speak and disagree
@@ -156,6 +159,7 @@ impl<'d> Builder<'d> {
             field_index: HashMap::new(),
             pending_expressions: vec![],
             pending_tables: vec![],
+            pending_geo: vec![],
             pending_rules: vec![],
             field_said: HashMap::new(),
             sources: vec![],
@@ -768,7 +772,13 @@ impl<'d> Builder<'d> {
                 f.display_type = display_type;
             }
             if geo.is_some() {
+                let names_a_parent = geo.as_ref().is_some_and(|g| {
+                    zsql_semantic::presentation::GEO_PARENTS.iter().any(|(k, _, _)| g.get(*k).is_some_and(Json::is_string))
+                });
                 f.geo = geo;
+                if names_a_parent {
+                    self.pending_geo.push((file.to_path_buf(), field_index));
+                }
             }
             if said("enable_sampling") {
                 f.enable_sampling = bool_of(fm, "enable_sampling").unwrap_or(false);
@@ -1082,6 +1092,7 @@ impl<'d> Builder<'d> {
     // ---- what needs paths
 
     pub(crate) fn post_universe(&mut self) -> Result<()> {
+        self.geo_parents()?;
         // Snapshot dates and partitions (`Table#handle_post_universe_setup`).
         let pending_tables = std::mem::take(&mut self.pending_tables);
         for pt in pending_tables {
@@ -1416,6 +1427,52 @@ impl<'d> Builder<'d> {
     }
 
     /// Some root table reaches every one of the fields.
+    /// A `geo` that names its parent by a dimension (`country_field:
+    /// Country`) gets that dimension's uid and coding in place of the
+    /// name. The dimension must exist, be a place at the parent's level
+    /// if it says it is a place at all, and be projectable beside the
+    /// field: some root table reaches both.
+    fn geo_parents(&mut self) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_geo);
+        let mut done = HashSet::new();
+        for (file, i) in pending {
+            if !done.insert(i) {
+                continue;
+            }
+            let name = self.fields[i].name.clone();
+            let Some(mut geo) = self.fields[i].geo.clone() else { continue };
+            for (key, parent_level, _) in zsql_semantic::presentation::GEO_PARENTS {
+                let Some(Json::String(parent)) = geo.get(*key).cloned() else { continue };
+                let err = |m: String| invalid(&file, format!("Field {name} errors: geo {key}: {m}"));
+                let j = self.dimension_by_name(&parent).ok_or_else(|| err(format!("there is no dimension named {parent}")))?;
+                if j == i {
+                    return Err(err(format!("{name} cannot be its own {parent_level}")));
+                }
+                let p = &self.fields[j];
+                let coding = match &p.geo {
+                    None => Json::from("name"),
+                    Some(pg) if pg.get("members").is_some() => {
+                        return Err(err(format!("{} groups places with members; name a dimension whose values are places", p.name)))
+                    }
+                    Some(pg) if pg["level"] != *parent_level => {
+                        return Err(err(format!(
+                            "{} is a {} place, not a {parent_level}",
+                            p.name,
+                            pg["level"].as_str().unwrap_or_default()
+                        )))
+                    }
+                    Some(pg) => pg.get("coding").cloned().unwrap_or_else(|| Json::from("name")),
+                };
+                if !self.some_universe_has_all(&[self.fields[i].id, p.id]) {
+                    return Err(err(format!("no table reaches both {name} and {}, so they are never projected together", p.name)));
+                }
+                geo[*key] = serde_json::json!({ "name": p.name, "uid": p.uid, "coding": coding });
+            }
+            self.fields[i].geo = Some(geo);
+        }
+        Ok(())
+    }
+
     fn some_universe_has_all(&self, fields: &[Id]) -> bool {
         let mut by_root: HashMap<Id, HashSet<Id>> = HashMap::new();
         for p in &self.paths {
