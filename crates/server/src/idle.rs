@@ -453,7 +453,9 @@ impl Idle {
         for (org, model) in models {
             let recent = now - deployed_ms(&model) < ms(set.presample_lead);
             for (at, field) in model.sampled_dimensions().enumerate() {
-                let planned = model.sampling_of(field, samples.settings.own_sql).and_then(|()| model.sample_statement(field, None));
+                let planned = model
+                    .sampling_of(field, samples.settings.own_sql)
+                    .and_then(|()| model.sample_statement(field, None, samples.settings.size_max));
                 let Ok(statement) = planned else { continue };
                 let key = crate::samples::key_of(&org, &model.uid, &statement).to_string();
                 if !seen.insert(key.clone()) || waiting.contains(key.as_str()) || samples.pending_of(&key).is_some() {

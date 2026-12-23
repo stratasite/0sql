@@ -16,15 +16,16 @@ fn first_format() -> u32 {
     1
 }
 
-/// The default for `Field::sample_size`, and the most one may ask for is
-/// `MAX_SAMPLE_SIZE`.
+/// The default for `Field::sample_size`.
 pub fn default_sample_size() -> i64 {
     1000
 }
 
-/// A ceiling on `sample_size`, and on the rows read of a `sample_sql`: a
-/// sample is held whole in a server's memory, so no field may ask for more.
-pub const MAX_SAMPLE_SIZE: i64 = 20_000;
+/// A server's ceiling on `sample_size`, and on the rows read of a
+/// `sample_sql`, unless it is told another (`ZSQL_SAMPLE_SIZE_MAX`): a
+/// sample is held whole in a server's memory. A field may say more; a
+/// server samples it at its ceiling and says so.
+pub const DEFAULT_SAMPLE_SIZE_MAX: i64 = 20_000;
 
 /// Row id as assigned by the strata database. Kept verbatim so a branch and
 /// its clone stay distinguishable and so paths can reference joins and tables.

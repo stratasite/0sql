@@ -47,13 +47,14 @@ fn sampling_is_off_until_asked_for_and_its_size_is_bounded() {
     assert_eq!(f.sample_size, 50);
     assert_eq!(f.sample_sql.as_deref(), Some("SELECT status, COUNT(*) FROM t GROUP BY 1"));
 
-    // The ceiling is a refusal that names the field and the bound.
-    for bad in ["20001", "0", "-5"] {
+    // Below one is a refusal that names the field; the most is a
+    // server's to say, so a size above the default ceiling loads.
+    for bad in ["0", "-5"] {
         let dir = project_with_field(&root, &format!("    sample_size: {bad}\n"));
         let err = zsql_project::load(&dir, &dialects).unwrap_err().to_string();
-        assert!(err.contains("sample_size") && err.contains("Status"), "{bad}: {err}");
-        assert!(err.contains(&zsql_semantic::MAX_SAMPLE_SIZE.to_string()), "{bad} must name the bound: {err}");
+        assert!(err.contains("sample_size") && err.contains("Status") && err.contains("1 or more"), "{bad}: {err}");
     }
+    assert_eq!(field(&project_with_field(&root, "    sample_size: 50000\n")).sample_size, 50_000);
 
     // An expiry is read at load, kept as it is canonically written, and
     // a wrong one is a refusal that names the field.

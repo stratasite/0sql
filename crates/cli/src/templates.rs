@@ -205,7 +205,7 @@ fields:\n\
   #   display_type: link              # how a client renders it: link | email | phone | image | html | markdown | transcript | json | x-yours\n\
   #   geo: state                      # a place, for maps: continent | country | state | city | postal_code | latitude | longitude | point (docs: presentation)\n\
   #   enable_sampling: true           # let a server sample this dimension's values, for dropdowns and agents\n\
-  #   sample_size: 1000               # how many values, most frequent first; at most 20000\n\
+  #   sample_size: 1000               # how many values, most frequent first; a server caps it (ZSQL_SAMPLE_SIZE_MAX, 20000)\n\
   #   sample_expiry: weekly           # hourly | daily | weekly | monthly | quarterly | yearly | never, or 6h 3d 2w 3mo 2q 1y\n\
   #   sample_sql: |                   # your own query in place of the generated one; its row limit becomes sample_size\n\
   #     SELECT category, COUNT(*) FROM products GROUP BY 1 ORDER BY 2 DESC\n\
@@ -429,7 +429,9 @@ otherwise). `zsql sample --status -r` lists how each sample stands, and
 `zsql values <dimension> [text] -r` reads a page of one: `--prefix` for
 values that start with the text, `--limit` and `--offset` to page.
 
-`sample_size` defaults to 1000 and may not exceed 20000. Values come back
+`sample_size` defaults to 1000. A server holds at most its
+`ZSQL_SAMPLE_SIZE_MAX` values (20000 unless set): a field that asks for more
+is sampled at that many, with a `sample_size_capped` warning. Values come back
 most frequent first with a count beside each, so a smaller number keeps the
 ones that matter.
 

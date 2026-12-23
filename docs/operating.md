@@ -564,6 +564,7 @@ same thing. The ones an operator sets:
 | `ZSQL_AUTOSAMPLE` | `off`: a read of a dimension that has no sample is told so (404 `NoSample`) and starts none; on by default. One datasource is turned off with `autosample: false` in its entry, one request with `?autosample=false` |
 | `ZSQL_SAMPLE_KEEP` | how long a sample nothing reads is kept: seconds, or `12h`, `30d`; 30 days. Past it the sample is one no longer, and its result goes as any other does |
 | `ZSQL_SAMPLE_MEMORY` | the most memory the values of samples may take: a share of what is free when the server starts (`10%`, the default) or a size (`512m`, `2g`). Past it, the sample read longest ago is let go and read from disk when next asked for |
+| `ZSQL_SAMPLE_SIZE_MAX` | the most values one sample may hold; 20000. A field whose `sample_size` is above it deploys with a warning and is sampled at this many, its answers carrying a `sample_size_capped` warning; a request that asks for more is refused. Memory still bounds the whole (`ZSQL_SAMPLE_MEMORY`) |
 | `ZSQL_SAMPLE_IDLE` | how long a sample nothing reads stays in memory: seconds, or `30m`, `1h`; an hour |
 | `ZSQL_DATASETS` | `off` turns datasets (data prep, `docs/ingestion.md`) off; on by default |
 | `ZSQL_DATASET_MAX_ROWS`, `ZSQL_DATASET_MAX_BYTES` | the most rows and bytes a snapshot or a dataset's output holds, bytes counted as the zstd Parquet file kept; a million and 256 MB |
