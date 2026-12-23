@@ -769,7 +769,7 @@ fn the_loader_refuses_a_geo_a_client_could_not_draw() {
     for (extra, says) in [
         ("    geo: planet\n", "is not one of"),
         ("    geo: { level: state, coding: code }\n", "need their country"),
-        ("    geo: { level: city, country: US }\n", "state or postal_code"),
+        ("    geo: { level: continent, country: US }\n", "state, county, city or postal_code"),
         ("    geo: latitude\n", "is a number"),
         ("    geo: [state]\n", "geo must be"),
     ] {
@@ -851,6 +851,39 @@ fn a_geo_names_its_parent_by_a_dimension_and_a_result_by_its_column() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A county names its state by a dimension in any coding, as a city
+/// does; by name alone it loads with a warning that carries its code,
+/// and by FIPS code it is exact alone.
+#[test]
+fn a_county_names_its_state_and_a_bare_name_is_warned_of() {
+    let root = std::env::temp_dir().join(format!("zsql-geo-county-{}", std::process::id()));
+    let counties = format!(
+        "{PARENTED}  - type: dimension\n    name: County\n    data_type: string\n    geo: {{ level: county, state_field: Province }}\n    expression: county\n\
+         \x20 - type: dimension\n    name: County FIPS\n    data_type: integer\n    geo: {{ level: county, coding: fips }}\n    expression: county_fips\n\
+         \x20 - type: dimension\n    name: County Name\n    data_type: string\n    geo: county\n    expression: county_name\n"
+    );
+    let model = presented(&root, &counties).expect("loads");
+    let bare: Vec<&String> = model.warnings.iter().filter(|w| w.contains("geo_county_without_state")).collect();
+    assert_eq!(bare.len(), 1, "only the county with neither: {:?}", model.warnings);
+    assert!(bare[0].contains("Field County Name"), "{bare:?}");
+
+    let province = model.fields("Province", false)["fields"][0]["uid"].clone();
+    assert_eq!(
+        model.fields("County", false)["fields"][0]["geo"],
+        json!({ "level": "county", "coding": "name", "state_field": { "name": "Province", "uid": province, "coding": "code" } })
+    );
+    assert_eq!(model.fields("County FIPS", false)["fields"][0]["geo"], json!({ "level": "county", "coding": "fips", "country": "US" }));
+    let plan = |spec: Value| {
+        let r = model.sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited).expect("plans");
+        serde_json::to_value(&r).unwrap()
+    };
+    let r = plan(json!({ "projections": [{ "field": "County" }, { "field": "Province" }, { "field": "Revenue" }] }));
+    assert_eq!(r["columns"][0]["geo"], json!({ "level": "county", "coding": "name", "state": { "column": "Province", "coding": "code" } }));
+    let r = plan(json!({ "projections": [{ "field": "County" }, { "field": "Revenue" }] }));
+    assert_eq!(r["warnings"][0]["code"], "geo_state_not_projected", "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn the_loader_refuses_a_parent_a_client_could_not_read() {
     let root = std::env::temp_dir().join(format!("zsql-geo-parents-bad-{}", std::process::id()));
@@ -860,8 +893,8 @@ fn the_loader_refuses_a_parent_a_client_could_not_read() {
     for (geo, says) in [
         ("{ level: state, country_field: Nowhere }", "there is no dimension named Nowhere"),
         ("{ level: state, country_field: Province }", "Province is a state place, not a country"),
-        ("{ level: country, country_field: Country }", "goes on a state, city, postal_code level"),
-        ("{ level: state, state_field: State Name }", "goes on a city, postal_code level"),
+        ("{ level: country, country_field: Country }", "goes on a state, county, city, postal_code level"),
+        ("{ level: state, state_field: State Name }", "goes on a county, city, postal_code level"),
         ("{ level: state, country: US, country_field: Country }", "country or country_field, not both"),
         ("{ level: state, country_field: Country, members: { East: [MD] } }", "not one with members"),
         ("{ level: city, country_field: Place }", "cannot be its own country"),

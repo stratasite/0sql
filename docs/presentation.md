@@ -136,12 +136,26 @@ written on a field only, never on a projection.
 
 | key | what it says |
 |---|---|
-| `level` | `continent`, `country`, `state`, `city`, `postal_code`, `latitude`, `longitude`, `point`. `province` reads as `state`, `zip` as `postal_code` |
-| `coding` | how places are spelled. Country: `name` (the default), `iso2` (GB), `iso3` (GBR). State: `name` (the default), `code` (MD), `iso` (US-MD). Point: `latlng` (the default, `38.9,-77.0`, latitude first), `wkt` (`POINT(-77.0 38.9)`, longitude first), `geojson`. Other levels take none |
-| `country` | a two-letter ISO code, on a state or postal code. Required with `coding: code` unless `country_field` is given, since a bare state code means nothing without its country; optional on a postal code (10115 is in New York and in Berlin) |
-| `country_field` | a dimension holding each row's country, on a state, city or postal code, for a table of places in many countries. Not with `country` |
-| `state_field` | a dimension holding each row's state, on a city or postal code (Springfield is in Illinois and in Missouri) |
+| `level` | `continent`, `country`, `state`, `county`, `city`, `postal_code`, `latitude`, `longitude`, `point`. `province` reads as `state`, `zip` as `postal_code` |
+| `coding` | how places are spelled. Country: `name` (the default), `iso2` (GB), `iso3` (GBR). State: `name` (the default), `code` (MD), `iso` (US-MD), `fips` (24). County: `name` (the default), `fips` (24005: the state's two digits, then the county's three). Point: `latlng` (the default, `38.9,-77.0`, latitude first), `wkt` (`POINT(-77.0 38.9)`, longitude first), `geojson`. Other levels take none |
+| `country` | a two-letter ISO code, on a state, county, city or postal code (a table of US cities says `country: US` with no country column). `fips` is US only: `country: US` is filled in when absent, and another country or a `country_field` is refused. Required with `coding: code` unless `country_field` is given, since a bare state code means nothing without its country; optional on a postal code (10115 is in New York and in Berlin) |
+| `country_field` | a dimension holding each row's country, on a state, county, city or postal code, for a table of places in many countries. Not with `country` |
+| `state_field` | a dimension holding each row's state, in any coding, on a county, city or postal code (Springfield is in Illinois and in Missouri; Douglas County is in twelve states) |
 | `members` | the field's values, each mapped to its places: a list at the mapping's own level, coding and country, or a mapping with a `level` (and `coding`, `country`) of its own and a list of `members`. No deeper nesting, and none on a latitude or longitude |
+
+A county's name is often not enough alone. A value may carry its
+state (`Harris County, TX`), or `state_field` names the dimension
+that holds it. With neither, the field loads with a warning that starts
+with its code, `geo_county_without_state`, since a column may hold only
+names that are unique and the loader never reads the data. In
+`members` the loader does read the names: it warns of the ones written
+without a comma and names them. A FIPS code is exact alone.
+
+A FIPS code is digits, and a column stored as a number loses its
+leading zero (6037 is Los Angeles, 06037), so a numeric field is
+accepted and a client pads it, to two digits for a state and five for
+a county. In `members` the loader pads a code written as a number and
+refuses one of another width; one written as text is taken whole.
 
 A `point` is one value holding both coordinates, so nothing pairs it
 with another column. A model with the two in separate columns can make

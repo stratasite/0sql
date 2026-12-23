@@ -203,7 +203,7 @@ fields:\n\
   #   tags: []                        # policy triggers, e.g. [pii]\n\
   #   hidden: false                   # left out of listings and search; still queryable\n\
   #   display_type: link              # how a client renders it: link | email | phone | image | html | markdown | transcript | json | x-yours\n\
-  #   geo: state                      # a place, for maps: continent | country | state | city | postal_code | latitude | longitude | point (docs: presentation)\n\
+  #   geo: state                      # a place, for maps: continent | country | state | county | city | postal_code | latitude | longitude | point (docs: presentation)\n\
   #   enable_sampling: true           # let a server sample this dimension's values, for dropdowns and agents\n\
   #   sample_size: 1000               # how many values, most frequent first; a server caps it (ZSQL_SAMPLE_SIZE_MAX, 20000)\n\
   #   sample_expiry: weekly           # hourly | daily | weekly | monthly | quarterly | yearly | never, or 6h 3d 2w 3mo 2q 1y\n\
