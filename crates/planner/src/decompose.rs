@@ -1943,7 +1943,7 @@ fn pushdown_row_grain(
 
     // Verify no measure carries semantic rules (exclusions, inclusions, snapshot).
     for (m, _, _, _) in measures {
-        if m.exclusion_type.is_some() || !m.exclusions.is_empty() || m.inclusions.is_some() || m.snapshot.is_some() {
+        if m.has_grain_rules() {
             if let Some(forked) = maybe_slice_fork()? {
                 return Ok(forked);
             }
@@ -2509,7 +2509,7 @@ fn decompose_row_dim_calc(state: &mut State<'_>, query: &mut Query, idx: usize) 
     }
 
     for m in &measures {
-        if m.exclusion_type.is_some() || !m.exclusions.is_empty() || m.inclusions.is_some() || m.snapshot.is_some() {
+        if m.has_grain_rules() {
             return Err(Error::Resolution(format!(
                 "Calculation \"{alias}\" with lod: \"row\" cannot unwrap rule-bearing measure \"{}\".",
                 m.name

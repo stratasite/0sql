@@ -1,0 +1,7 @@
+# A share of an exclusion measure: the denominator is the total over
+# every product, in its own aggregation, never the department's own sum.
+name: share of total spend by department
+projections:
+  - Department
+  - Share of Total Spend
+assert_regex: 'FROM\s+fact_transactions T0\s*\).*A0\.\w+ / A1\.\w+ AS "Share of Total Spend"'

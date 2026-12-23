@@ -362,6 +362,13 @@ impl DataType {
 }
 
 impl Field {
+    /// A measure that aggregates at a grain of its own: exclusions,
+    /// inclusions or a snapshot. Referenced in another's expression, it
+    /// is planned in its own node rather than inlined.
+    pub fn has_grain_rules(&self) -> bool {
+        self.exclusion_type.is_some() || !self.exclusions.is_empty() || self.inclusions.is_some() || self.snapshot.is_some()
+    }
+
     /// A measure that is only its identity and type: no rules, tags,
     /// format or sampling. What the planner makes for a query, where a
     /// model's field is loaded from its file.

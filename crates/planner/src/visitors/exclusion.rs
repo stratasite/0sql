@@ -58,6 +58,10 @@ fn process<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a SemanticModel, q
     if graph.nodes[id].is_root() {
         merge = create_merge_node(graph, q);
         graph.add_edge(id, merge);
+    } else if let Some(&out) = graph.nodes[id].outputs.first().filter(|&&o| graph.nodes[o].is_merge()) {
+        // Read where this node is read: a compound's merge inside a
+        // sub-plan, which the root cannot answer for.
+        merge = out;
     }
     graph.add_edge(target, merge);
 

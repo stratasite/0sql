@@ -153,3 +153,14 @@ fn an_unknown_key_warns_and_a_bad_shape_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every project under fixtures/projects passes the tests it carries.
+#[test]
+fn the_fixture_projects_pass_their_own_tests() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/projects");
+    for name in ["grocery-store", "tpcds"] {
+        let (_, r) = run(&root.join(name));
+        assert_eq!(r["failed"], 0, "{name}: {r:#}");
+        assert!(r["passed"].as_u64().unwrap() >= 1, "{name}: {r:#}");
+    }
+}
