@@ -135,7 +135,8 @@ fn visit<'a>(
     Ok(())
 }
 
-/// Measure components whose expression names measures the node's universe lacks.
+/// Measure components whose expression names measures the node's universe
+/// lacks, or measures with grain rules of their own.
 fn non_local_measure_references<'a>(
     graph: &mut Graph<'a>,
     id: NodeId,
@@ -156,13 +157,35 @@ fn non_local_measure_references<'a>(
     let mut out = Vec::new();
     for c in components {
         let exp = graph.nodes[id].expression(semantic, c.field())?;
-        let non_local: Vec<&Field> =
-            exp.measure_ref_ids.iter().filter(|m| !base.has_measure(**m)).filter_map(|m| semantic.field(*m)).collect();
+        // A reference is planned in its own sub-graph when this universe
+        // lacks it, or when it aggregates at a grain of its own: inlined,
+        // its exclusions, inclusions or snapshot would be lost.
+        let non_local: Vec<&Field> = exp
+            .measure_ref_ids
+            .iter()
+            .filter_map(|m| semantic.field(*m))
+            .filter(|m| !base.has_measure(m.id) || carries_grain_rule(semantic, &base, m))
+            .collect();
         if !exp.measure_ref_ids.is_empty() && !non_local.is_empty() {
             out.push((c, non_local));
         }
     }
     Ok(out)
+}
+
+/// Whether `measure` aggregates at a grain of its own, or builds on one
+/// that does, however deep: a compound over a rule-bearing measure loses
+/// the rule when inlined just as the measure itself would. The loader
+/// refuses reference cycles, so this ends.
+fn carries_grain_rule(semantic: &SemanticModel, base: &crate::universe::Base<'_>, measure: &Field) -> bool {
+    measure.has_grain_rules() || compound_over_grain_rule(semantic, base, measure)
+}
+
+/// A compound, in this universe, whose references carry a grain rule.
+fn compound_over_grain_rule(semantic: &SemanticModel, base: &crate::universe::Base<'_>, measure: &Field) -> bool {
+    let Some(path) = base.paths.iter().find(|p| p.field_id == measure.id) else { return false };
+    let Some(exp) = semantic.expression_for(path.target_table_id, measure.id) else { return false };
+    exp.measure_ref_ids.iter().filter_map(|m| semantic.field(*m)).any(|m| carries_grain_rule(semantic, base, m))
 }
 
 /// The merge the lifted measure computes in: the root when it already is
@@ -216,8 +239,9 @@ fn project_local_reference<'a>(graph: &mut Graph<'a>, id: NodeId, semantic: &'a 
     let exp = graph.nodes[id].expression(semantic, component.field())?;
     let base = graph.nodes[id].universe.clone().expect("universe");
     for mid in &exp.measure_ref_ids {
-        if !has_clean_projected_measure(&graph.nodes[id], *mid) && base.has_measure(*mid) {
-            let m = semantic.field(*mid).expect("measure");
+        let m = semantic.field(*mid).expect("measure");
+        // A compound over a rule-bearing measure comes from its sub-graph.
+        if !has_clean_projected_measure(&graph.nodes[id], *mid) && base.has_measure(*mid) && !compound_over_grain_rule(semantic, &base, m) {
             let mut rp = ResolvedProjection::for_field(m);
             rp.def.ordinal = Some(graph.nodes[id].projections.len() as i64);
             graph.nodes[id].add_projection(Rc::new(rp));
@@ -243,9 +267,13 @@ fn create_non_local_measure_graph<'a>(
     measures: Vec<&'a Field>,
 ) -> Result<()> {
     let node_sliced = !crate::visitors::segmentation::node_slice_signature(&graph.nodes[id]).is_empty();
+    let base = graph.nodes[id].universe.clone().expect("query node universe");
     let mut stack: Vec<&'a Field> = Vec::new();
     for m in measures {
-        if node_sliced {
+        // A compound over a rule-bearing measure is planned in a sub-graph,
+        // where this visitor runs again and lifts its own references; in
+        // an existing node it would be inlined whole.
+        if node_sliced || compound_over_grain_rule(semantic, &base, m) {
             stack.push(m);
         } else if let Some(agg) = build_from_existing_agg(graph, m) {
             if !graph.nodes[merge].inputs.contains(&agg) {

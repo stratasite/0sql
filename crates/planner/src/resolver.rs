@@ -483,7 +483,7 @@ fn can_inline_single_universe<'a>(
     }
     // Any measure with semantic grain rules or compound measure references requires a Merge.
     for m in measures {
-        if m.exclusion_type.is_some() || !m.exclusions.is_empty() || m.inclusions.is_some() || m.snapshot.is_some() {
+        if m.has_grain_rules() {
             return false;
         }
         if let Some(exp) = semantic.expression_for(u.root.id, m.id) {

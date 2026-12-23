@@ -141,7 +141,11 @@ fn create_calculation<'a>(
     let calc = Rc::new(ResolvedProjection::for_calc(sql, proj.proj.alias(), proj.proj.def.ordinal, vec![field], vec![]));
     graph.nodes[calc_node].add_projection(calc.clone());
     if root != calc_node && !graph.nodes[root].removed {
-        graph.nodes[root].field_refs.insert(RefKey::Proj(proj.proj.pid), Reference::Node { entity: Entity::Proj(calc), node: calc_node });
+        // A compound that names this measure reads it by the field, where
+        // a projection of it reads it by its own id.
+        let read = Reference::Node { entity: Entity::Proj(calc), node: calc_node };
+        graph.nodes[root].field_refs.entry(RefKey::Field(field.id)).or_insert_with(|| read.clone());
+        graph.nodes[root].field_refs.insert(RefKey::Proj(proj.proj.pid), read);
     }
 }
 
