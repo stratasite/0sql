@@ -136,10 +136,17 @@ written on a field only, never on a projection.
 
 | key | what it says |
 |---|---|
-| `level` | `continent`, `country`, `state`, `city`, `postal_code`, `latitude`, `longitude`. `province` reads as `state`, `zip` as `postal_code` |
-| `coding` | how places are spelled. Country: `name` (the default), `iso2` (GB), `iso3` (GBR). State: `name` (the default), `code` (MD), `iso` (US-MD). Other levels take none |
-| `country` | a two-letter ISO code, on a state or postal code. Required with `coding: code`, since a bare state code means nothing without its country; optional on a postal code (10115 is in New York and in Berlin) |
+| `level` | `continent`, `country`, `state`, `city`, `postal_code`, `latitude`, `longitude`, `point`. `province` reads as `state`, `zip` as `postal_code` |
+| `coding` | how places are spelled. Country: `name` (the default), `iso2` (GB), `iso3` (GBR). State: `name` (the default), `code` (MD), `iso` (US-MD). Point: `latlng` (the default, `38.9,-77.0`, latitude first), `wkt` (`POINT(-77.0 38.9)`, longitude first), `geojson`. Other levels take none |
+| `country` | a two-letter ISO code, on a state or postal code. Required with `coding: code` unless `country_field` is given, since a bare state code means nothing without its country; optional on a postal code (10115 is in New York and in Berlin) |
+| `country_field` | a dimension holding each row's country, on a state, city or postal code, for a table of places in many countries. Not with `country` |
+| `state_field` | a dimension holding each row's state, on a city or postal code (Springfield is in Illinois and in Missouri) |
 | `members` | the field's values, each mapped to its places: a list at the mapping's own level, coding and country, or a mapping with a `level` (and `coding`, `country`) of its own and a list of `members`. No deeper nesting, and none on a latitude or longitude |
+
+A `point` is one value holding both coordinates, so nothing pairs it
+with another column. A model with the two in separate columns can make
+one: a dimension with `expression: concat(lat, ',', lon)` and `geo:
+point`. Separate `latitude` and `longitude` fields stay as they are.
 
 A name is the short form: `geo: state` is `{level: state, coding:
 name}`. `members` is the only thing that tells a grouping field from a
@@ -154,6 +161,40 @@ filled in, and each member a whole mapping of level, coding, country and
 places, so a client draws one value without reading the outer keys. A
 client's rule: no `members`, the cell is a place; with `members`, look
 the cell up and merge the shapes of its places.
+
+### A parent named by a dimension
+
+```yaml
+- name: Country
+  geo: { level: country, coding: iso2 }
+- name: Province                     # every state and province in the world
+  geo: { level: state, coding: code, country_field: Country }
+```
+
+`country_field` and `state_field` name a dimension whose value, in the
+same row, is the place's parent. The loader checks that the dimension
+exists, that some table reaches both it and the field (so they can be
+projected together), and, when the dimension has a `geo` of its own,
+that it is a place at the parent's level and not a grouping field. Its
+coding says how the parent is spelled; with no `geo`, names. Only a
+place field takes one: a grouping field's `members` are written out,
+since a rolled-up row no longer holds the places under it.
+
+In `fields` the reference goes out resolved: `country_field: {name,
+uid, coding}`. On a result column it becomes the column that holds it:
+
+```json
+"geo": { "level": "state", "coding": "code", "country": { "column": "Country", "coding": "iso2" } }
+```
+
+so a client reads each row's country from that cell; `country` is a
+string for a fixed ISO code and a mapping for a column. The parent
+counts only projected as it is, with no decorator; `hidden: true`
+carries it without showing it. A query that does not project it is
+still planned: the column's `geo` goes out without a country and the
+answer carries a warning, `geo_country_not_projected` (or
+`geo_state_not_projected`), naming the dimension to add. The engine adds
+no column the query did not ask for.
 
 ## Templates
 

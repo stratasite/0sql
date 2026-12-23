@@ -278,7 +278,12 @@ pub fn display(v: &Value, data_type: Option<&str>, scope: Scope) -> Result<Optio
 
 /// The places a `geo` may say a value is, and the other names each is
 /// written as. See docs/presentation.md, "Geo".
-pub const GEO_LEVELS: &[&str] = &["continent", "country", "state", "city", "postal_code", "latitude", "longitude"];
+pub const GEO_LEVELS: &[&str] = &["continent", "country", "state", "city", "postal_code", "latitude", "longitude", "point"];
+
+/// The keys that name another dimension for a place's parent, and the
+/// levels each goes on: a state's country, a city's state.
+pub const GEO_PARENTS: &[(&str, &str, &[&str])] =
+    &[("country_field", "country", &["state", "city", "postal_code"]), ("state_field", "state", &["city", "postal_code"])];
 
 /// A level as written, in its one name: `province` is a state and `zip`
 /// a postal code.
@@ -303,6 +308,9 @@ fn geo_codings(level: &str) -> &'static [&'static str] {
     match level {
         "country" => &["name", "iso2", "iso3"],
         "state" => &["name", "code", "iso"],
+        // A point is one value holding both coordinates: `38.9,-77.0`
+        // latitude first, `POINT(-77.0 38.9)` longitude first, or GeoJSON.
+        "point" => &["latlng", "wkt", "geojson"],
         _ => &[],
     }
 }
@@ -334,8 +342,10 @@ fn geo_head(m: &Map<String, Value>, what: &str) -> Result<Map<String, Value>, St
     }
     match m.get("country") {
         None | Some(Value::Null) => {
-            if level == "state" && out["coding"] == "code" {
-                return Err(format!("{what}: state codes need their country (country: US), or coding: iso (US-MD)"));
+            if level == "state" && out["coding"] == "code" && !m.contains_key("country_field") {
+                return Err(format!(
+                    "{what}: state codes need their country (country: US, or country_field: a dimension), or coding: iso (US-MD)"
+                ));
             }
         }
         Some(Value::String(c)) => {
@@ -380,8 +390,8 @@ pub fn geo(v: &Value, data_type: Option<&str>) -> Result<(Option<Value>, Vec<Str
         other => return Err(format!("a geo is a level's name or a mapping with a level, not {other}")),
     };
     for k in m.keys() {
-        if !matches!(k.as_str(), "level" | "coding" | "country" | "members") {
-            return Err(format!("geo takes level, coding, country and members, not '{k}'"));
+        if !matches!(k.as_str(), "level" | "coding" | "country" | "members" | "country_field" | "state_field") {
+            return Err(format!("geo takes level, coding, country, country_field, state_field and members, not '{k}'"));
         }
     }
     let mut out = geo_head(&m, "geo")?;
@@ -389,10 +399,36 @@ pub fn geo(v: &Value, data_type: Option<&str>) -> Result<(Option<Value>, Vec<Str
     if matches!(level.as_str(), "latitude" | "longitude") && !matches!(data_type, None | Some("decimal" | "integer" | "bigint")) {
         return Err(format!("geo {level} is a number, and this field is {}", data_type.unwrap_or_default()));
     }
+    if level == "point" && matches!(data_type, Some("decimal" | "integer" | "bigint")) {
+        return Err(format!(
+            "geo point is one value holding both coordinates, and this field is {}: use latitude and longitude",
+            data_type.unwrap_or_default()
+        ));
+    }
+    // A parent named by a dimension: the name as written, which the
+    // loader resolves once every field is known.
+    for (key, _, levels) in GEO_PARENTS {
+        match m.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(name)) if !name.trim().is_empty() => {
+                if !levels.contains(&level.as_str()) {
+                    return Err(format!("geo {key} goes on a {} level, not {level}", levels.join(", ")));
+                }
+                if *key == "country_field" && m.get("country").is_some_and(|c| !c.is_null()) {
+                    return Err("geo takes country or country_field, not both".into());
+                }
+                if m.get("members").is_some_and(|v| !v.is_null()) {
+                    return Err(format!("geo {key} is for a field whose values are places, not one with members"));
+                }
+                out.insert((*key).into(), Value::from(name.trim()));
+            }
+            Some(other) => return Err(format!("geo {key} is a dimension's name, not {other}")),
+        }
+    }
     let mut warnings = Vec::new();
     match m.get("members") {
         None | Some(Value::Null) => {}
-        Some(_) if matches!(level.as_str(), "latitude" | "longitude") => return Err(format!("geo {level} takes no members")),
+        Some(_) if matches!(level.as_str(), "latitude" | "longitude" | "point") => return Err(format!("geo {level} takes no members")),
         Some(Value::Object(values)) => {
             let mut groups = Map::new();
             // Each place, as its level, coding, country and spelling, and
@@ -413,8 +449,8 @@ pub fn geo(v: &Value, data_type: Option<&str>) -> Result<(Option<Value>, Vec<Str
                             }
                         }
                         let mut g = geo_head(inner, &what)?;
-                        if matches!(g["level"].as_str(), Some("latitude" | "longitude")) {
-                            return Err(format!("{what}: a group's places are not latitudes or longitudes"));
+                        if matches!(g["level"].as_str(), Some("latitude" | "longitude" | "point")) {
+                            return Err(format!("{what}: a group's places are not latitudes, longitudes or points"));
                         }
                         let Some(Value::Array(list)) = inner.get("members") else {
                             return Err(format!("{what}: members is a list of places"));

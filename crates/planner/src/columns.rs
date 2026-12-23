@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use zsql_semantic::FieldKind;
 use zsql_spec::DecoratorKind;
 
-use crate::dag::Graph;
+use crate::dag::{Graph, Warning};
 use crate::decompose::SYNTHETIC_MEASURE;
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,6 +48,10 @@ pub struct Column {
     /// use, and not shown.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// The field's value as it is, no decorator on it: a column another
+    /// column's `geo` may name as its parent.
+    #[serde(skip)]
+    pub plain: bool,
 }
 
 /// A window function whose value counts rows, not the measure.
@@ -136,6 +140,7 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
             let mut display_type = field.and_then(|f| f.display_type.clone());
             let mut geo = field.and_then(|f| f.geo.clone());
             let (mut grain, mut extract) = (None, None);
+            let plain = def.decorators.is_empty() && p.local_decorators.is_empty();
             for d in def.decorators.iter().chain(p.local_decorators.iter()) {
                 match d.kind {
                     DecoratorKind::Truncate => grain = d.str("grain").filter(|g| *g != "raw").map(str::to_string),
@@ -189,7 +194,60 @@ pub(crate) fn of(graph: &Graph) -> Vec<Column> {
                 display_type,
                 geo,
                 hidden: def.hidden,
+                plain,
             }
         })
         .collect()
+}
+
+/// A column's `geo` that names its parent by a dimension says which
+/// column of this result holds it: `country: {"column", "coding"}` in
+/// place of `country_field`, `state` in place of `state_field`. A parent
+/// the query does not project is dropped, with a warning saying to
+/// project it; the engine adds no column the caller did not ask for.
+pub(crate) fn link_geo(columns: &mut [Column]) -> Vec<Warning> {
+    let mut warnings = Vec::new();
+    let found: Vec<Vec<(String, Option<String>)>> = columns
+        .iter()
+        .map(|c| {
+            let Some(geo) = &c.geo else { return vec![] };
+            zsql_semantic::presentation::GEO_PARENTS
+                .iter()
+                .filter_map(|(key, _, _)| {
+                    let uid = geo.get(*key)?.get("uid")?.as_str()?;
+                    let at = columns.iter().find(|p| p.plain && p.field_uid.as_deref() == Some(uid)).map(|p| p.name.clone());
+                    Some(((*key).to_string(), at))
+                })
+                .collect()
+        })
+        .collect();
+    for (c, links) in columns.iter_mut().zip(found) {
+        let Some(Value::Object(geo)) = &mut c.geo else { continue };
+        for (key, at) in links {
+            let Some(parent) = geo.remove(&key) else { continue };
+            let level = if key == "country_field" { "country" } else { "state" };
+            match at {
+                Some(column) => {
+                    geo.insert(level.into(), json!({ "column": column, "coding": parent["coding"] }));
+                }
+                None => {
+                    let name = parent["name"].as_str().unwrap_or_default();
+                    let mut w = Warning::new(
+                        &format!("geo_{level}_not_projected"),
+                        format!(
+                            "{} is placed on a map by its {level}, {name}, which this query does not project: add {name} \
+                             (hidden: true to carry it without showing it)",
+                            c.name
+                        ),
+                    )
+                    .projection(c.name.clone());
+                    if let Some(uid) = &c.field_uid {
+                        w = w.field(uid.clone());
+                    }
+                    warnings.push(w);
+                }
+            }
+        }
+    }
+    warnings
 }

@@ -768,3 +768,116 @@ fn the_loader_refuses_a_geo_a_client_could_not_draw() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+const PARENTED: &str = "  - type: dimension
+    name: Country
+    data_type: string
+    geo: { level: country, coding: iso2 }
+    expression: country
+  - type: dimension
+    name: Province
+    data_type: string
+    geo: { level: state, coding: code, country_field: Country }
+    expression: province
+  - type: dimension
+    name: State Name
+    data_type: string
+    expression: state_name
+  - type: dimension
+    name: City
+    data_type: string
+    geo: { level: city, state_field: State Name, country_field: Country }
+    expression: city
+  - type: dimension
+    name: Pickup
+    data_type: string
+    geo: { level: point, coding: wkt }
+    expression: pickup
+  - type: measure
+    name: Revenue
+    data_type: decimal
+    expression: sum(revenue)
+";
+
+#[test]
+fn a_geo_names_its_parent_by_a_dimension_and_a_result_by_its_column() {
+    let root = std::env::temp_dir().join(format!("zsql-geo-parents-{}", std::process::id()));
+    let model = presented(&root, PARENTED).expect("loads");
+    // In fields: the dimension it names, and how its values are spelled.
+    let f = model.fields("Province", false);
+    let uid = model.fields("Country", false)["fields"][0]["uid"].clone();
+    assert_eq!(
+        f["fields"][0]["geo"],
+        json!({ "level": "state", "coding": "code", "country_field": { "name": "Country", "uid": uid, "coding": "iso2" } })
+    );
+    let plan = |spec: Value| {
+        let r = model.sql(SqlRequest { spec: Some(spec), expr: None, context: None }, &unlimited).expect("plans");
+        serde_json::to_value(&r).unwrap()
+    };
+
+    // Projected, even hidden: the column that holds each row's country.
+    let r = plan(json!({ "projections": [{ "field": "Province" }, { "field": "Country", "hidden": true }, { "field": "Revenue" }] }));
+    assert_eq!(r["columns"][0]["geo"], json!({ "level": "state", "coding": "code", "country": { "column": "Country", "coding": "iso2" } }));
+    assert!(r.get("warnings").is_none_or(|w| w.as_array().is_some_and(|w| w.is_empty())), "{r}");
+
+    // Not projected: planned all the same, and the warning says what to add.
+    let r = plan(json!({ "projections": [{ "field": "City" }, { "field": "Revenue" }] }));
+    assert_eq!(r["columns"][0]["geo"], json!({ "level": "city" }));
+    let codes: Vec<&str> = r["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect();
+    assert_eq!(codes, ["geo_country_not_projected", "geo_state_not_projected"], "{r}");
+    assert!(r["warnings"][0]["message"].as_str().unwrap().contains("add Country"), "{r}");
+    assert_eq!(r["warnings"][0]["projection"], "City");
+
+    // A parent with no geo of its own is spelled by name.
+    let r = plan(json!({ "projections": [{ "field": "City" }, { "field": "State Name" }, { "field": "Country" }] }));
+    assert_eq!(
+        r["columns"][0]["geo"],
+        json!({ "level": "city", "country": { "column": "Country", "coding": "iso2" }, "state": { "column": "State Name", "coding": "name" } })
+    );
+
+    // A point is one value holding both coordinates.
+    let r = plan(json!({ "projections": [{ "field": "Pickup" }] }));
+    assert_eq!(r["columns"][0]["geo"], json!({ "level": "point", "coding": "wkt" }));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_loader_refuses_a_parent_a_client_could_not_read() {
+    let root = std::env::temp_dir().join(format!("zsql-geo-parents-bad-{}", std::process::id()));
+    let with = |geo: &str| {
+        format!("{PARENTED}  - type: dimension\n    name: Place\n    data_type: string\n    geo: {geo}\n    expression: place\n")
+    };
+    for (geo, says) in [
+        ("{ level: state, country_field: Nowhere }", "there is no dimension named Nowhere"),
+        ("{ level: state, country_field: Province }", "Province is a state place, not a country"),
+        ("{ level: country, country_field: Country }", "goes on a state, city, postal_code level"),
+        ("{ level: state, state_field: State Name }", "goes on a city, postal_code level"),
+        ("{ level: state, country: US, country_field: Country }", "country or country_field, not both"),
+        ("{ level: state, country_field: Country, members: { East: [MD] } }", "not one with members"),
+        ("{ level: city, country_field: Place }", "cannot be its own country"),
+        ("{ level: point, members: { A: [x] } }", "takes no members"),
+        ("{ level: point, coding: latlon }", "coded as latlng, wkt, geojson"),
+    ] {
+        let err = presented(&root, &with(geo)).err().unwrap_or_else(|| panic!("{geo} loads")).to_string();
+        assert!(err.contains(says), "{geo}: {err}");
+    }
+    let err = presented(
+        &root,
+        &format!("{PARENTED}  - type: dimension\n    name: Spot\n    data_type: decimal\n    geo: point\n    expression: spot\n"),
+    )
+    .err()
+    .expect("a number is not a point")
+    .to_string();
+    assert!(err.contains("use latitude and longitude"), "{err}");
+
+    // A parent on a table nothing joins is never projected beside it.
+    let _ = presented(&root, &with("{ level: state, country_field: Market }"));
+    std::fs::write(
+        root.join("models/tbl.markets.yml"),
+        "name: Markets\nphysical_name: markets\ndatasource: wh\ncost: 1\nfields:\n  - type: dimension\n    name: Market\n    data_type: string\n    geo: country\n    expression: market\n",
+    )
+    .unwrap();
+    let err = Model::from_dir(&root, crate::Trust::Owned, dialects()).err().expect("unjoined").to_string();
+    assert!(err.contains("no table reaches both Place and Market"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
