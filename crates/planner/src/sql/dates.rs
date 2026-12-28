@@ -215,7 +215,7 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     (next - Duration::days(1)).day()
 }
 
-fn shift_instant(at: NaiveDateTime, s: Shift) -> NaiveDateTime {
+pub(crate) fn shift_instant(at: NaiveDateTime, s: Shift) -> NaiveDateTime {
     match s {
         Shift::Days(n) => at - Duration::days(n),
         Shift::Months(n) => shift_months(at, -n),

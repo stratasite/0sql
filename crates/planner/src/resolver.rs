@@ -206,9 +206,16 @@ fn resolve_inner<'a>(
     }
 
     let dim_filters: Vec<_> = q.filters.iter().filter(|f| f.is_dimension()).cloned().collect();
+    // The spans the comparisons move the date filters to, which a
+    // partitioned table has to hold as well. Read with the first
+    // candidate's dialect: only its week start can matter here.
+    let earlier = match candidates.first().map(|u| dialects.get(&u.datasource.adapter)).transpose()? {
+        Some(d) if crate::visitors::temporal::has_comparison(q) => crate::visitors::temporal::earlier_spans(q, &d, &dim_filters),
+        _ => vec![],
+    };
     let chosen = {
         let _t = crate::profile::span("resolve.rank");
-        let sorted = sort_for_max_hints_and_dims(candidates, &measures, &dimensions, &q.hints, &dim_filters, semantic);
+        let sorted = sort_for_max_hints_and_dims(candidates, &measures, &dimensions, &q.hints, &dim_filters, &earlier, semantic);
         // Picked by the measures alone; the refusal still names the
         // dimensions asked for, each with the tables that hold it.
         let said: Vec<String> = dimensions
@@ -234,6 +241,9 @@ fn resolve_inner<'a>(
         .get(&datasource.adapter)?
         .with_overrides(week_start.iter().map(|w| ("week_start_day", w)).chain(q.def.db_settings.iter().map(|(k, v)| (k.as_str(), v))));
     let mut graph = Graph::new(datasource, dialect);
+    if crate::visitors::temporal::has_comparison(q) {
+        warn_earlier_outside(&mut graph, semantic, q, &chosen, &dim_filters, &earlier);
+    }
 
     if chosen.len() == 1 && can_inline_single_universe(q, semantic, &chosen[0], &measures, opts.has_auto_includes) {
         let kind = if q.has_measures() || q.calculations_with_measures() { NodeKind::Aggregation } else { NodeKind::Query };
@@ -512,4 +522,73 @@ pub fn set_subtrees<'a>(graph: &mut Graph<'a>, id: usize, semantic: &'a Semantic
     let sorted = sort_paths_for_max_hints_and_dims(semantic, base, &measures, &dimensions, &q.hints);
     graph.nodes[id].subtrees = prune_to_minimum(sorted, &measures, &dimensions)?;
     Ok(())
+}
+
+/// A comparison whose earlier period lies outside the range a chosen
+/// table declares in its partitions plans as it is, with a warning: no
+/// table that holds both periods could answer the query, or none was
+/// asked for. Without a filter on the partition's date, the first
+/// buckets' earlier periods lie before the range.
+fn warn_earlier_outside<'a>(
+    graph: &mut Graph<'a>,
+    semantic: &'a SemanticModel,
+    q: &ResolvedQuery<'a>,
+    chosen: &[Arc<Base<'a>>],
+    filters: &[Rc<crate::resolved::ResolvedFilter<'a>>],
+    earlier: &[crate::visitors::temporal::EarlierSpan],
+) {
+    use crate::dag::Warning;
+    let range = |p: &zsql_semantic::Partition| {
+        let v = p.filter_value.as_deref().unwrap_or("");
+        match p.filter_value_end.as_deref() {
+            Some(e) => format!("{} {v} and {e}", p.predicate.name()),
+            None => format!("{} {v}", p.predicate.name()),
+        }
+    };
+    let comparisons: Vec<String> = q
+        .projections
+        .iter()
+        .filter(|p| p.def.decorators.iter().any(|d| d.kind == zsql_spec::DecoratorKind::Temporalize))
+        .map(|p| p.alias())
+        .collect();
+    for u in chosen {
+        let table = u.root();
+        let dim = |p: &zsql_semantic::Partition| semantic.field(p.dimension_id);
+        for (alias, part) in crate::pruner::earlier_outside(table, filters, earlier, semantic) {
+            let Some(d) = dim(part) else { continue };
+            graph.warn(
+                Warning::new(
+                    "comparison_outside_partition",
+                    format!(
+                        "The earlier period of {alias} lies outside what {} holds ({} {}), so it may be empty; no table that holds both periods could answer the query.",
+                        table.name,
+                        d.name,
+                        range(part)
+                    ),
+                )
+                .projection(alias)
+                .field(d.uid.clone()),
+            );
+        }
+        let dated = q.projections.iter().any(|p| p.field.map(|f| f.is_date()).unwrap_or(false));
+        for part in crate::pruner::unbounded_date_partitions(table, filters, semantic).into_iter().filter(|_| dated) {
+            let Some(d) = dim(part) else { continue };
+            for alias in &comparisons {
+                graph.warn(
+                    Warning::new(
+                        "comparison_outside_partition",
+                        format!(
+                            "{} holds only {} {}, so the earlier period of {alias} is empty for its first periods. Filter {} inside that range.",
+                            table.name,
+                            d.name,
+                            range(part),
+                            d.name
+                        ),
+                    )
+                    .projection(alias.clone())
+                    .field(d.uid.clone()),
+                );
+            }
+        }
+    }
 }

@@ -596,6 +596,7 @@ fn apply_fixed_rollup<'a>(
     let part_req_dims: Vec<&'a Field> =
         part_projs.iter().filter_map(|p| p.field).chain(part_filters.iter().flat_map(|f| f.fields())).collect();
     let mut part_bases: Vec<std::sync::Arc<crate::universe::Base<'a>>> = Vec::new();
+    let earlier = crate::visitors::temporal::earlier_spans(q, &graph.dialect, &part_filters);
     let measure_fields: Vec<&'a Field> = measure_uids.iter().filter_map(|u| semantic.field_by_uid(u, Some(FieldKind::Measure))).collect();
     for m in &measure_fields {
         if part_bases.iter().any(|b| b.has_measure(m.id)) {
@@ -608,7 +609,7 @@ fn apply_fixed_rollup<'a>(
             .cloned()
             .collect();
         if !cands.is_empty() {
-            let sorted = sort_for_max_hints_and_dims(cands, &[*m], &part_req_dims, &q.hints, &part_filters, semantic);
+            let sorted = sort_for_max_hints_and_dims(cands, &[*m], &part_req_dims, &q.hints, &part_filters, &earlier, semantic);
             if !part_bases.iter().any(|b| b.identity() == sorted[0].identity()) {
                 part_bases.push(sorted[0].clone());
             }
