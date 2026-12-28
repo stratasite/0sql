@@ -1121,3 +1121,60 @@ fn describe(s: Shift) -> String {
         format!("{n} {unit}s")
     }
 }
+
+/// How far one comparison moves one date filter back: what the datasource
+/// chosen for the query has to hold besides the filter's own span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EarlierSpan {
+    /// The comparison projection's alias.
+    pub projection: String,
+    /// The filter moved, by id.
+    pub fid: usize,
+    pub shift: Shift,
+}
+
+/// The moves the query's comparisons will make to `filters`, read before
+/// any table is chosen, so partitions can be scored on both periods. The
+/// comparison date is the query's first projected date, as the visitor
+/// takes it; an lod that leaves the date out is not consulted here.
+pub fn earlier_spans<'a>(
+    q: &ResolvedQuery<'a>,
+    dialect: &zsql_dialect::Dialect,
+    filters: &[Rc<crate::resolved::ResolvedFilter<'a>>],
+) -> Vec<EarlierSpan> {
+    let date = first_date(q).map(|p| p.as_ref());
+    let fine = retail_grain(date);
+    let mut out = Vec::new();
+    for p in &q.projections {
+        let Some(t) = p.def.decorators.iter().find(|d| d.kind == DecoratorKind::Temporalize) else { continue };
+        for f in filters.iter().filter(|f| f.is_date()) {
+            let shift = if is_previous(t) {
+                let value = f.def.filter_value.as_deref().unwrap_or("");
+                let Ok(Some(m)) = dates::previous_period_move(dialect, f.field, f.def.predicate, value, f.def.filter_value_end.as_deref())
+                else {
+                    continue;
+                };
+                match m.shift {
+                    Shift::Months(1) if fine => Shift::Days(28),
+                    Shift::Months(3) if fine => Shift::Days(91),
+                    Shift::Months(12) if fine => Shift::Days(364),
+                    s => s,
+                }
+            } else if matches!(f.def.predicate, Predicate::IsNull | Predicate::IsNotNull) {
+                continue;
+            } else {
+                shift_of(&unit(t), date)
+            };
+            let span = EarlierSpan { projection: p.alias(), fid: f.fid, shift };
+            if !out.contains(&span) {
+                out.push(span);
+            }
+        }
+    }
+    out
+}
+
+/// Whether the query compares any measure with an earlier period.
+pub fn has_comparison(q: &ResolvedQuery) -> bool {
+    q.projections.iter().any(|p| p.def.decorators.iter().any(|d| d.kind == DecoratorKind::Temporalize))
+}

@@ -2,7 +2,9 @@
 //! subtrees for a field set, and cutting the set to the minimum that covers it.
 
 use crate::resolved::ResolvedFilter;
+use crate::sql::dates::{shift_instant, Shift};
 use crate::universe::{Base, Model, Subtree};
+use crate::visitors::temporal::EarlierSpan;
 use crate::{Error, Result};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -11,12 +13,14 @@ use zsql_semantic::{Field, Id, Predicate, SemanticModel, Table};
 
 /// Sort ascending on: hints hit, dimensions covered, partition score, tier,
 /// measures covered, cost, local fields, then the model's string for stability.
+/// `earlier` are the spans the query's comparisons move the filters to.
 pub fn sort_for_max_hints_and_dims<M: Model>(
     mut models: Vec<M>,
     measures: &[&Field],
     dimensions: &[&Field],
     hints: &[&Table],
     filters: &[Rc<ResolvedFilter>],
+    earlier: &[EarlierSpan],
     semantic: &SemanticModel,
 ) -> Vec<M> {
     let measure_ids: HashSet<Id> = measures.iter().map(|f| f.id).collect();
@@ -29,7 +33,16 @@ pub fn sort_for_max_hints_and_dims<M: Model>(
         let dim_count = m.dimension_count(&dimension_ids) as i64;
         let measure_count = m.measure_count(&measure_ids) as i64;
         let local = all_field_ids.intersection(m.local_field_ids()).count() as i64;
-        (-hint_count, -dim_count, -partition_score(m.root(), filters, semantic), m.tier(), -measure_count, m.cost(), -local, m.identity())
+        (
+            -hint_count,
+            -dim_count,
+            -partition_score(m.root(), filters, earlier, semantic),
+            m.tier(),
+            -measure_count,
+            m.cost(),
+            -local,
+            m.identity(),
+        )
     };
     models.sort_by_cached_key(key);
     models
@@ -109,11 +122,13 @@ pub fn sort_paths_for_max_hints_and_dims<'a>(
             Subtree::from_group(base.clone(), g, kept)
         })
         .collect();
-    sort_for_max_hints_and_dims(subtrees, measures, dimensions, hints, &[], semantic)
+    sort_for_max_hints_and_dims(subtrees, measures, dimensions, hints, &[], &[], semantic)
 }
 
 /// +1 per dimension filter inside a root-table partition, -1 outside, 0 when unrelated.
-pub fn partition_score(root: &Table, filters: &[Rc<ResolvedFilter>], semantic: &SemanticModel) -> i64 {
+/// A date filter is inside only when every span a comparison moves it to
+/// is inside too: the table has to hold both periods.
+pub fn partition_score(root: &Table, filters: &[Rc<ResolvedFilter>], earlier: &[EarlierSpan], semantic: &SemanticModel) -> i64 {
     if filters.is_empty() {
         return 0;
     }
@@ -126,11 +141,58 @@ pub fn partition_score(root: &Table, filters: &[Rc<ResolvedFilter>], semantic: &
         // A comparison has no value to place inside or outside a partition.
         for f in filters.iter().filter(|f| !f.is_comparison()) {
             if f.field.id == part.dimension_id {
-                score += if within_partition(part, f) { 1 } else { -1 };
+                let held = within_partition(part, f) && shifts_of(f, earlier).all(|s| date_within_partition_shifted(part, f, Some(s)));
+                score += if held { 1 } else { -1 };
             }
         }
     }
     score
+}
+
+fn shifts_of<'e>(f: &ResolvedFilter, earlier: &'e [EarlierSpan]) -> impl Iterator<Item = Shift> + 'e {
+    let fid = f.fid;
+    earlier.iter().filter(move |e| e.fid == fid).map(|e| e.shift)
+}
+
+/// The comparisons, by projection alias, whose earlier span of a filter on
+/// one of `root`'s date partitions falls outside it, each with the
+/// partition: the earlier period reads rows the table does not declare.
+pub fn earlier_outside<'s>(
+    root: &Table,
+    filters: &[Rc<ResolvedFilter>],
+    earlier: &[EarlierSpan],
+    semantic: &'s SemanticModel,
+) -> Vec<(String, &'s zsql_semantic::Partition)> {
+    let mut out: Vec<(String, &zsql_semantic::Partition)> = Vec::new();
+    for part in semantic.snapshot().partitions.iter().filter(|p| p.table_id == root.id) {
+        for f in filters.iter().filter(|f| f.is_date() && f.field.id == part.dimension_id) {
+            for e in earlier.iter().filter(|e| e.fid == f.fid) {
+                if !date_within_partition_shifted(part, f, Some(e.shift)) && !out.iter().any(|(a, p)| *a == e.projection && p.id == part.id)
+                {
+                    out.push((e.projection.clone(), part));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `root`'s partitions on a date dimension none of `filters` bounds: a
+/// comparison reads the earlier period of its first buckets from before
+/// the range the table declares.
+pub fn unbounded_date_partitions<'s>(
+    root: &Table,
+    filters: &[Rc<ResolvedFilter>],
+    semantic: &'s SemanticModel,
+) -> Vec<&'s zsql_semantic::Partition> {
+    semantic
+        .snapshot()
+        .partitions
+        .iter()
+        .filter(|p| p.table_id == root.id)
+        .filter(|p| semantic.field(p.dimension_id).map(|f| f.is_date()).unwrap_or(false))
+        .filter(|p| !filters.iter().any(|f| f.is_date() && f.field.id == p.dimension_id))
+        .collect()
 }
 
 /// Rails `Partition#within_partition_range?`, for numeric and date range
@@ -186,6 +248,11 @@ fn within_partition(part: &zsql_semantic::Partition, f: &ResolvedFilter) -> bool
 /// A date range partition holds a date filter when the filter's whole
 /// span lies inside it, both read as half-open periods.
 fn date_within_partition(part: &zsql_semantic::Partition, f: &ResolvedFilter) -> bool {
+    date_within_partition_shifted(part, f, None)
+}
+
+/// [`date_within_partition`] for the filter's span moved back by `shift`.
+fn date_within_partition_shifted(part: &zsql_semantic::Partition, f: &ResolvedFilter, shift: Option<Shift>) -> bool {
     use crate::sql::dates::{period, Period, WeekStart};
     use chrono::{Duration, NaiveDateTime};
     // Partitions are planned before the dialect is laid over; Monday weeks.
@@ -226,7 +293,12 @@ fn date_within_partition(part: &zsql_semantic::Partition, f: &ResolvedFilter) ->
         Predicate::LessThanOrEqualTo => (min, stop(fv)),
         _ => return false,
     };
-    lo <= from && to <= hi
+    // An open end stays open.
+    let back = |t: NaiveDateTime| match shift {
+        Some(s) if t != min && t != max => shift_instant(t, s),
+        _ => t,
+    };
+    lo <= back(from) && back(to) <= hi
 }
 
 /// A list value's entries as the SQL visitor splits them (quotes honored),

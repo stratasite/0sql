@@ -735,6 +735,7 @@ fn universe_for<'a>(
     if let Some(sf) = &slice_f {
         dim_filters.extend(sf.filters.iter().cloned());
     }
-    let sorted = sort_for_max_hints_and_dims(candidates, &[field], &dims, &q.hints, &dim_filters, semantic);
+    let earlier = crate::visitors::temporal::earlier_spans(q, &graph.dialect, &dim_filters);
+    let sorted = sort_for_max_hints_and_dims(candidates, &[field], &dims, &q.hints, &dim_filters, &earlier, semantic);
     Ok(sorted[0].clone())
 }
