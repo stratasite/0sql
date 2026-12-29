@@ -28,7 +28,7 @@ arrow-cast = "60"
 # already has, a pool for it, and a runtime thread to drive them.
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 tokio-postgres = "0.7"
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 # Where a result is kept for every node to read: S3, GCS, Azure, or a
 # directory, behind one interface.
 object_store = { version = "0.14", features = ["aws", "gcp", "azure"] }
@@ -38,7 +38,7 @@ futures-util = { version = "0.3", default-features = false }
 libc = "0.2"
 # The jobs of a server, in one file beside its results; the engine is
 # already linked through zsql-datasource.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # A request's own credential, sealed while its job waits.
 ring = "0.17"
 
