@@ -292,6 +292,209 @@ fn is_agg(name: &str, aggregates: &[&str]) -> bool {
     aggregates.iter().any(|a| a.eq_ignore_ascii_case(name))
 }
 
+// ------------------------------------------------------ column positions
+
+/// Words that continue a type name after `::`: `double precision`,
+/// `character varying`, `timestamp with time zone`.
+const TYPE_CONTINUATIONS: [&str; 7] = ["precision", "varying", "with", "without", "time", "zone", "unsigned"];
+
+/// Calls whose `AS` is followed by a type rather than an alias.
+const CAST_CALLS: [&str; 3] = ["cast", "try_cast", "safe_cast"];
+
+fn is_op(tok: Option<&Token>, op: &str) -> bool {
+    matches!(tok.map(|t| &t.kind), Some(TokenKind::Op(o)) if o == op)
+}
+
+fn is_name(tok: Option<&Token>) -> bool {
+    matches!(tok.map(|t| &t.kind), Some(TokenKind::Word(_) | TokenKind::QuotedIdent(_)))
+}
+
+/// The dotted name ending at token `last`: `hll_count.merge`.
+fn dotted_name(tokens: &[Token], last: usize) -> String {
+    let part = |t: &Token| match &t.kind {
+        TokenKind::Word(w) => w.clone(),
+        TokenKind::QuotedIdent(q) => q.clone(),
+        _ => String::new(),
+    };
+    let mut parts = vec![part(&tokens[last])];
+    let mut i = last;
+    while i >= 2 && is_op(tokens.get(i - 1), ".") && is_name(tokens.get(i - 2)) {
+        i -= 2;
+        parts.push(part(&tokens[i]));
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+/// For each `(`, the index of its `)`; for each `)`, the index of its `(`.
+fn paren_pairs(tokens: &[Token]) -> Vec<Option<usize>> {
+    let mut pairs = vec![None; tokens.len()];
+    let mut stack = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match t.kind {
+            TokenKind::LParen => stack.push(i),
+            TokenKind::RParen => {
+                if let Some(open) = stack.pop() {
+                    pairs[open] = Some(i);
+                    pairs[i] = Some(open);
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+/// Which tokens sit where a name is not a table column, whatever the word:
+///
+/// - a type: the rest of `cast(x AS …)` (and `try_cast`, `safe_cast`) after
+///   its top-level `AS`, and the type term after `::`, so `HyperLogLog`,
+///   `STRUCT<a INT64>` and `row(a bigint)` are never columns;
+/// - a name right after a `.`: a struct field or the rest of a qualified
+///   name, never a column of the table;
+/// - a dotted function name: `HLL_COUNT.MERGE(`, `SAFE.DIVIDE(`,
+///   `ds.my_fn(`, where no part is a column;
+/// - a lambda's parameters and their uses in its body: `t -> t <> 'x'`,
+///   `(k, v) -> v > 0`. An arrow followed by a literal is JSON (`data -> 'a'`),
+///   not a lambda.
+///
+/// Rules of position, not lists of names: the list of types and functions a
+/// warehouse has is open-ended, and where a name sits is not.
+pub fn not_column_positions(tokens: &[Token]) -> Vec<bool> {
+    let n = tokens.len();
+    let pairs = paren_pairs(tokens);
+    let mut out = vec![false; n];
+
+    let mut i = 0;
+    while i < n {
+        // A dotted chain of names: `a.b.c`. Ends in a call: all function name.
+        if is_name(tokens.get(i)) && !is_op(i.checked_sub(1).and_then(|p| tokens.get(p)), ".") && is_op(tokens.get(i + 1), ".") {
+            let mut last = i;
+            while is_op(tokens.get(last + 1), ".") && is_name(tokens.get(last + 2)) {
+                last += 2;
+            }
+            if is_lparen(tokens.get(last + 1)) {
+                for flag in out.iter_mut().take(last + 1).skip(i) {
+                    *flag = true;
+                }
+            }
+        }
+        // A name after a `.`.
+        if is_name(tokens.get(i)) && i > 0 && is_op(tokens.get(i - 1), ".") {
+            out[i] = true;
+        }
+        match &tokens[i].kind {
+            // `cast(x AS type)`: everything after the top-level AS.
+            TokenKind::Word(w) if CAST_CALLS.contains(&w.as_str()) && is_lparen(tokens.get(i + 1)) => {
+                if let Some(close) = pairs[i + 1] {
+                    let mut depth = 0i32;
+                    let mut j = i + 2;
+                    while j < close {
+                        match &tokens[j].kind {
+                            TokenKind::LParen => depth += 1,
+                            TokenKind::RParen => depth -= 1,
+                            TokenKind::Word(a) if depth == 0 && a == "as" => {
+                                for flag in out.iter_mut().take(close).skip(j + 1) {
+                                    *flag = true;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            // `x::type`, `x::varchar(20)`, `x::int[]`, `x::double precision`.
+            TokenKind::Op(o) if o == "::" => {
+                let mut j = i + 1;
+                if is_name(tokens.get(j)) {
+                    out[j] = true;
+                    j += 1;
+                    while matches!(tokens.get(j).map(|t| &t.kind), Some(TokenKind::Word(w)) if TYPE_CONTINUATIONS.contains(&w.as_str())) {
+                        out[j] = true;
+                        j += 1;
+                    }
+                    if is_lparen(tokens.get(j)) {
+                        if let Some(close) = pairs[j] {
+                            for flag in out.iter_mut().take(close + 1).skip(j) {
+                                *flag = true;
+                            }
+                            j = close + 1;
+                        }
+                    }
+                    if is_op(tokens.get(j), "<") {
+                        let mut depth = 0i32;
+                        while j < n {
+                            if is_op(tokens.get(j), "<") {
+                                depth += 1;
+                            } else if is_op(tokens.get(j), ">") {
+                                depth -= 1;
+                            }
+                            out[j] = true;
+                            j += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    while matches!(tokens.get(j).map(|t| &t.kind), Some(TokenKind::BracketRef { name, .. }) if name.is_empty()) {
+                        out[j] = true;
+                        j += 1;
+                    }
+                }
+            }
+            // A lambda: `x -> body` or `(x, y) -> body`, as a call's argument.
+            TokenKind::Op(o)
+                if o == "->" && !matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::StringLit | TokenKind::Number)) =>
+            {
+                let argument_start = |at: usize| at == 0 || matches!(tokens[at - 1].kind, TokenKind::LParen | TokenKind::Comma);
+                let mut params: Vec<(usize, String)> = Vec::new();
+                match i.checked_sub(1).map(|p| (p, &tokens[p].kind)) {
+                    Some((p, TokenKind::Word(w))) if argument_start(p) => params.push((p, w.clone())),
+                    Some((p, TokenKind::RParen)) => {
+                        if let Some(open) = pairs[p] {
+                            let inner = &tokens[open + 1..p];
+                            let simple = !inner.is_empty() && inner.iter().all(|t| matches!(t.kind, TokenKind::Word(_) | TokenKind::Comma));
+                            if simple && argument_start(open) {
+                                for (k, t) in inner.iter().enumerate() {
+                                    if let TokenKind::Word(w) = &t.kind {
+                                        params.push((open + 1 + k, w.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !params.is_empty() {
+                    for (p, _) in &params {
+                        out[*p] = true;
+                    }
+                    let mut depth = 0i32;
+                    let mut j = i + 1;
+                    while j < n {
+                        match &tokens[j].kind {
+                            TokenKind::LParen => depth += 1,
+                            TokenKind::RParen if depth == 0 => break,
+                            TokenKind::RParen => depth -= 1,
+                            TokenKind::Comma if depth == 0 => break,
+                            TokenKind::Word(w) if params.iter().any(|(_, name)| name == w) && !is_op(tokens.get(j - 1), ".") => {
+                                out[j] = true
+                            }
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 // ------------------------------------------------------- aggregate analysis
 
 /// One outermost grouping aggregate call inside a formula (excluding window
@@ -628,8 +831,18 @@ impl ParsedExpression {
 
         let reserved_set: HashSet<&str> = reserved.iter().map(String::as_str).collect();
         let mut out = ParsedExpression { windowed, aggregate_spans, aggregates: aggregates.to_vec(), ..Default::default() };
+        let not_column = not_column_positions(&tokens);
 
         for (i, tok) in tokens.iter().enumerate() {
+            // A type, a struct field, a dotted function name or a lambda
+            // parameter: read as nothing, neither column nor function.
+            if not_column[i] {
+                // The last part of a dotted call names the function whole.
+                if matches!(tok.kind, TokenKind::Word(_)) && is_lparen(tokens.get(i + 1)) && i > 0 && is_op(tokens.get(i - 1), ".") {
+                    out.functions.push(dotted_name(&tokens, i));
+                }
+                continue;
+            }
             match &tok.kind {
                 TokenKind::BracketRef { name, tag } => {
                     let lower = name.to_ascii_lowercase();
@@ -873,6 +1086,58 @@ mod parser_tests {
         let p = parse("date(substr(\"Date\", 1, 4) || '-01')");
         assert_eq!(p.columns, vec!["Date"]);
         assert_eq!(p.functions, vec!["date", "substr"]);
+    }
+
+    /// Vendor function-page shapes, one warehouse per group: each names the
+    /// table columns it reads and nothing else. Types, struct fields, dotted
+    /// function names and lambda parameters are not columns, whatever the word.
+    #[test]
+    fn types_dotted_calls_and_lambdas_are_not_columns() {
+        let cases: &[(&str, &[&str])] = &[
+            // Trino, Athena
+            ("cardinality(merge(cast(users as HyperLogLog)))", &["users"]),
+            ("value_at_quantile(merge(cast(lat AS tdigest)), 0.95)", &["lat"]),
+            ("value_at_quantile(merge(cast(lat as qdigest(double))), 0.5)", &["lat"]),
+            ("sum(cast(r as row(a bigint, b varchar)).a)", &["r"]),
+            ("sum(cardinality(filter(tags, t -> t <> 'x')))", &["tags"]),
+            ("sum(reduce(xs, 0, (s, x) -> s + x, s -> s))", &["xs"]),
+            ("max(transform(xs, x -> x * rate))", &["xs", "rate"]),
+            ("try_cast(v as P4HyperLogLog)", &["v"]),
+            // BigQuery
+            ("HLL_COUNT.MERGE(users)", &["users"]),
+            ("KLL_QUANTILES.MERGE_POINT_FLOAT64(lat, 0.95)", &["lat"]),
+            ("SAFE.DIVIDE(sum(a), sum(b))", &["a", "b"]),
+            ("sum(cast(x as STRUCT<a INT64, b ARRAY<STRING>>).a)", &["x"]),
+            ("safe_cast(v as NUMERIC)", &["v"]),
+            ("my_dataset.my_fn(v)", &["v"]),
+            // Postgres, Redshift, Snowflake, Databricks
+            ("hll_cardinality(hll_union_agg(users::hll))", &["users"]),
+            ("sum(v::numeric(10, 2))", &["v"]),
+            ("max(v::double precision)", &["v"]),
+            ("count(distinct tags::text[])", &["tags"]),
+            ("public.hll_union_agg(users)", &["users"]),
+            // Druid
+            ("APPROX_COUNT_DISTINCT_DS_HLL(users_hll)", &["users_hll"]),
+            // ClickHouse: a parametric call is still a call.
+            ("quantileTDigestMerge(0.95)(lat)", &["lat"]),
+        ];
+        for (sql, want) in cases {
+            assert_eq!(parse(sql).columns, want.to_vec(), "{sql}");
+        }
+        assert_eq!(parse("HLL_COUNT.MERGE(users)").functions, vec!["hll_count.merge"]);
+    }
+
+    #[test]
+    fn what_stays_a_column() {
+        // A struct column read by field is the column.
+        assert_eq!(parse("sum(payload.amount)").columns, vec!["payload"]);
+        // An arrow into JSON is not a lambda.
+        assert_eq!(parse("max(data -> 'total')").columns, vec!["data"]);
+        assert_eq!(parse("max(data -> 0)").columns, vec!["data"]);
+        // An alias-like AS outside a cast does not hide what follows.
+        assert_eq!(parse("sum(cast(a as int) + b)").columns, vec!["a", "b"]);
+        // A lambda's name is bound only inside its body.
+        assert_eq!(parse("sum(cardinality(filter(xs, t -> t > 0)) + t)").columns, vec!["xs", "t"]);
     }
 
     #[test]
