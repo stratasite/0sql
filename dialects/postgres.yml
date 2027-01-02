@@ -28,3 +28,41 @@ cast: "@exp::@type"
 # array operations
 array_in_list: "@exp && ARRAY[@list]" # list is comma separated
 array_exclude_list: "NOT (@exp && ARRAY[@list])" # list is comma separated
+
+# Stored sketches (0sql): the hll extension (citus/postgresql-hll) and
+# Apache DataSketches (datasketches-postgresql). `read` merges the rows a
+# query groups and reads the answer.
+mergeable_types:
+  - type: "hll"
+    kind: distinct
+    read: "hll_cardinality(hll_union_agg(@exp))"
+    what: "an HLL sketch"
+  - type: "hll_sketch"
+    kind: distinct
+    read: "hll_sketch_get_estimate(hll_sketch_union(@exp))"
+    what: "an HLL sketch"
+  - type: "theta_sketch"
+    kind: distinct
+    read: "theta_sketch_get_estimate(theta_sketch_union(@exp))"
+    what: "a Theta sketch"
+  - type: "cpc_sketch"
+    kind: distinct
+    read: "cpc_sketch_get_estimate(cpc_sketch_union(@exp))"
+    what: "a CPC sketch"
+  - type: "kll_float_sketch"
+    kind: quantile
+    read: "kll_float_sketch_get_quantile(kll_float_sketch_merge(@exp), @level)"
+    what: "a KLL sketch"
+  - type: "kll_double_sketch"
+    kind: quantile
+    read: "kll_double_sketch_get_quantile(kll_double_sketch_merge(@exp), @level)"
+    what: "a KLL sketch"
+
+extra_aggregate_functions:
+  - hll_union_agg
+  - hll_add_agg
+  - hll_sketch_union
+  - theta_sketch_union
+  - cpc_sketch_union
+  - kll_float_sketch_merge
+  - kll_double_sketch_merge

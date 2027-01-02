@@ -131,3 +131,17 @@ extra_aggregate_functions:
 string_contains: "position(@exp, @needle) > 0"
 string_starts_with: "position(@exp, @needle) = 1"
 string_ends_with: "position(reverse(@exp), reverse(@needle)) = 1"
+
+# Aggregate states (0sql). AggregateFunction(f(params), T) holds f's state,
+# read with fMerge(params)(col): the parameters that shape a state are
+# repeated (uniqCombined(17) needs uniqCombinedMerge(17)), and a quantile's
+# level is not part of its state, so it is the query's. A name with
+# "exact" in it is an exact answer, the rest estimates.
+aggregate_function_states:
+  distinct: [uniq, uniqHLL12, uniqCombined, uniqCombined64, uniqTheta, uniqExact]
+  quantile: [quantile, quantileExact, quantileTDigest, quantileTiming, quantileBFloat16]
+  measure: [sum, count, avg, min, max, sumWithOverflow]
+# SimpleAggregateFunction(f, T) holds a plain value, read with f.
+simple_aggregate_functions:
+  measure: [sum, min, max, sumWithOverflow]
+  dimension: [any, anyLast]

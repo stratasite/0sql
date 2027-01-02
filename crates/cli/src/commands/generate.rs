@@ -256,6 +256,7 @@ fn yaml(s: &str) -> String {
 pub(crate) struct Lists {
     reserved: Vec<String>,
     quote: (String, String),
+    dialect: Option<std::sync::Arc<zsql_dialect::Dialect>>,
 }
 
 impl Lists {
@@ -266,7 +267,20 @@ impl Lists {
             .as_ref()
             .and_then(|d| d.get("quote").and_then(|v| v.as_str()).map(zsql_spec::expr::quote_pair))
             .unwrap_or_else(|| ("\"".into(), "\"".into()));
-        Lists { reserved, quote }
+        Lists { reserved, quote, dialect }
+    }
+
+    /// A column that stores a sketch or an aggregate state, and how the
+    /// warehouse reads it.
+    pub(crate) fn mergeable(&self, data_type: &str) -> Option<zsql_dialect::Mergeable> {
+        self.dialect.as_ref()?.mergeable(data_type)
+    }
+
+    /// Whether a column can be drafted at all: a type 0sql has, or a state
+    /// the warehouse merges.
+    pub(crate) fn draftable(&self, column: &Column) -> bool {
+        map_type(&column.data_type) != Mapped::Skip
+            || self.mergeable(&column.data_type).is_some_and(|m| self.state_fields(column, &m).is_some())
     }
 
     /// A column as an expression reads it: bare when the warehouse would
@@ -383,9 +397,19 @@ fn declared_types(tables: &[&Table], have: &[Existing]) -> Declared {
 struct Said {
     described: BTreeSet<String>,
     sampling: BTreeSet<String>,
+    /// The field names the table being drafted already has, lower-cased,
+    /// so two sketches of one thing (an HLL and a Theta of users) do not
+    /// both take "Unique Users" on it.
+    on_table: BTreeSet<String>,
 }
 
 fn field(column: &Column, table: &Table, lists: &Lists, declared: &Declared, said: &mut Said) -> std::result::Result<String, String> {
+    if let Some(m) = lists.mergeable(&column.data_type) {
+        return lists
+            .state_fields(column, &m)
+            .map(|f| f.lines(column, said))
+            .ok_or_else(|| format!("{}: {} has no 0sql type", column.name, column.data_type));
+    }
     let (mapped, mut note) = match map_type(&column.data_type) {
         Mapped::Known(t) => (t.to_string(), column.data_type.clone()),
         Mapped::Text => ("string".to_string(), format!("{}; inferred: text-shaped, so a string", column.data_type)),
@@ -435,6 +459,7 @@ fn field(column: &Column, table: &Table, lists: &Lists, declared: &Declared, sai
     } else {
         out.push_str(&format!("    name: {}\n", yaml(&name)));
     }
+    said.on_table.insert(key.clone());
     if let Some(c) = describe {
         out.push_str(&format!("    description: {}\n", yaml(c)));
         said.described.insert(key.clone());
@@ -476,6 +501,158 @@ fn field(column: &Column, table: &Table, lists: &Lists, declared: &Declared, sai
     Ok(out)
 }
 
+/// Words in a column name that say how it is stored, not what it counts:
+/// `users_hll` counts users.
+const STATE_WORDS: [&str; 23] = [
+    "hll",
+    "hll12",
+    "hyperloglog",
+    "hyperunique",
+    "sketch",
+    "sketches",
+    "theta",
+    "cpc",
+    "kll",
+    "digest",
+    "tdigest",
+    "qdigest",
+    "quantile",
+    "quantiles",
+    "q",
+    "uniq",
+    "uniques",
+    "unique",
+    "distinct",
+    "approx",
+    "state",
+    "states",
+    "agg",
+];
+
+/// What a column counts, in title case, without the words of its storage.
+fn state_subject(column: &str) -> String {
+    let titled = title(column);
+    let kept: Vec<&str> = titled.split(' ').filter(|w| !STATE_WORDS.contains(&w.to_lowercase().as_str())).collect();
+    if kept.is_empty() {
+        titled
+    } else {
+        kept.join(" ")
+    }
+}
+
+/// One field drafted from a sketch or an aggregate state.
+struct StateField {
+    measure: bool,
+    /// "Unique", "Median": the name is this and what the column counts.
+    prefix: &'static str,
+    name: String,
+    data_type: String,
+    sql: String,
+    note: String,
+}
+
+impl Lists {
+    /// The fields a sketch or state column drafts as: one measure, two for
+    /// a quantile (the median and the 95th percentile), or a dimension for
+    /// a simple `any`. Never the raw column as a dimension: grouping or
+    /// filtering on a sketch means nothing. `None` when the value inside
+    /// has no 0sql type.
+    fn state_fields(&self, column: &Column, m: &zsql_dialect::Mergeable) -> Option<Vec<StateField>> {
+        use zsql_dialect::MergeKind::*;
+        let col = self.column(&column.name);
+        let subject = state_subject(&column.name);
+        let estimate = if m.approximate { "an approximate" } else { "an exact" };
+        let inner = || m.value_type.as_deref().map(map_type);
+        Some(match m.kind {
+            Distinct => vec![StateField {
+                measure: true,
+                prefix: "Unique",
+                name: format!("Unique {subject}"),
+                data_type: "bigint".into(),
+                sql: m.render(&col, None),
+                note: format!("inferred: {}, read as {estimate} distinct count", m.what),
+            }],
+            Quantile => [(0.5, "Median", "the median"), (0.95, "95th Percentile", "the 95th percentile")]
+                .into_iter()
+                .map(|(level, prefix, reads)| StateField {
+                    measure: true,
+                    prefix,
+                    name: format!("{prefix} {subject}"),
+                    data_type: "decimal".into(),
+                    sql: m.render(&col, Some(level)),
+                    note: format!("inferred: {}, read as {reads}{}", m.what, if m.approximate { ", approximate" } else { "" }),
+                })
+                .collect(),
+            Measure => {
+                let data_type = match inner() {
+                    Some(Mapped::Known(t @ ("integer" | "bigint" | "decimal"))) => t.to_string(),
+                    // `AggregateFunction(count)` says no type: a count is whole.
+                    _ if m.read.starts_with("countMerge") => "bigint".to_string(),
+                    _ => "decimal".to_string(),
+                };
+                vec![StateField {
+                    measure: true,
+                    prefix: "",
+                    name: subject,
+                    data_type,
+                    sql: m.render(&col, None),
+                    note: format!("inferred: {}, whose rows merge", m.what),
+                }]
+            }
+            Dimension => {
+                let data_type = match inner()? {
+                    Mapped::Known(t) => t.to_string(),
+                    Mapped::Text => "string".to_string(),
+                    Mapped::Skip => return None,
+                };
+                vec![StateField {
+                    measure: false,
+                    prefix: "",
+                    name: title(&column.name),
+                    data_type,
+                    sql: col,
+                    note: format!("inferred: {}", m.what),
+                }]
+            }
+        })
+    }
+}
+
+impl StateField {
+    fn lines(&mut self, column: &Column, said: &mut Said) -> String {
+        // Taken on this table: the column's own words, storage included,
+        // say which sketch this one is ("Unique Users Theta").
+        if said.on_table.contains(&self.name.to_lowercase()) {
+            self.name = format!("{} {}", self.prefix, title(&column.name)).trim().to_string();
+        }
+        said.on_table.insert(self.name.to_lowercase());
+        let mut out = String::new();
+        let kind = if self.measure { "measure" } else { "dimension" };
+        out.push_str(&noted(format!("  - type: {kind}"), &self.note));
+        out.push_str(&format!("    name: {}\n", yaml(&self.name)));
+        let key = self.name.to_lowercase();
+        if let Some(c) = column.comment.as_deref().filter(|_| !said.described.contains(&key)) {
+            out.push_str(&format!("    description: {}\n", yaml(c)));
+            said.described.insert(key);
+        }
+        out.push_str(&noted(format!("    data_type: {}", self.data_type), &column.data_type));
+        out.push_str("    expression:\n");
+        out.push_str(&format!("      sql: {}\n", yaml(&self.sql)));
+        out
+    }
+}
+
+/// The lines of every field a sketch or state column drafts as.
+trait StateLines {
+    fn lines(self, column: &Column, said: &mut Said) -> String;
+}
+
+impl StateLines for Vec<StateField> {
+    fn lines(self, column: &Column, said: &mut Said) -> String {
+        self.into_iter().map(|mut f| f.lines(column, said)).collect()
+    }
+}
+
 struct Drafted {
     text: String,
     fields: usize,
@@ -487,13 +664,13 @@ fn table_yml(cat: &Catalog, table: &Table, today: &str, lists: &Lists, declared:
     let (cost, why) = cost(table.rows);
     let mut body = String::new();
     let (mut fields, mut measures, mut skipped) = (0, 0, Vec::new());
+    said.on_table.clear();
     for column in &table.columns {
         match field(column, table, lists, declared, said) {
             Ok(lines) => {
-                fields += 1;
-                if lines.starts_with("  - type: measure") {
-                    measures += 1;
-                }
+                // A quantile sketch drafts two measures.
+                fields += lines.matches("  - type: ").count();
+                measures += lines.matches("  - type: measure").count();
                 body.push_str(&lines);
             }
             Err(why) => skipped.push(why),
@@ -850,6 +1027,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
             cat = catalog::load(&project.dir, &uid)?.ok_or_else(|| anyhow::anyhow!("{uid}: no catalog"))?;
         }
     }
+    let lists = Lists::of(&cat.adapter);
     let today = cat.read_at.get(..10).unwrap_or(&cat.read_at).to_string();
     if let Some(s) = opts.schema {
         if !cat.tables.iter().any(|t| t.schema.as_deref().is_some_and(|ts| ts.eq_ignore_ascii_case(s))) {
@@ -885,11 +1063,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
             .map(|t| {
                 let state = match find_existing(t) {
                     Some(e) => {
-                        let new = t
-                            .columns
-                            .iter()
-                            .filter(|c| !e.columns.contains(&c.name.to_lowercase()) && map_type(&c.data_type) != Mapped::Skip)
-                            .count();
+                        let new = t.columns.iter().filter(|c| !e.columns.contains(&c.name.to_lowercase()) && lists.draftable(c)).count();
                         if new == 0 {
                             "model exists, up to date".to_string()
                         } else {
@@ -917,7 +1091,6 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
         bail!("the catalog has no table matching that; `zsql catalog search <pattern>` finds names");
     }
     // What the warehouse reads as a name, and one type per field name.
-    let lists = Lists::of(&cat.adapter);
     let declared = declared_types(&tables, &have);
     // A model matches a catalog table by its last two name parts, and
     // by datasource when the model says one: the same `public.orders` on
@@ -939,6 +1112,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
     let mut said = Said {
         described: have.iter().flat_map(|e| e.described.iter().cloned()).collect(),
         sampling: have.iter().flat_map(|e| e.samples.iter().cloned()).collect(),
+        on_table: BTreeSet::new(),
     };
     let mut created = 0;
     let mut listed = 0;
@@ -963,7 +1137,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
                         asked_seen.insert(want.to_lowercase());
                         if e.columns.contains(&c.name.to_lowercase()) {
                             asked_present.insert(want.to_lowercase(), rel(&e.path));
-                        } else if map_type(&c.data_type) == Mapped::Skip {
+                        } else if !lists.draftable(c) {
                             asked_untyped.insert(want.to_lowercase(), c.data_type.clone());
                         }
                     }
@@ -1005,8 +1179,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
                         continue;
                     }
                     let absent: Vec<&Column> = t.columns.iter().filter(|c| !e.columns.contains(&c.name.to_lowercase())).collect();
-                    let (new, untyped): (Vec<&Column>, Vec<&Column>) =
-                        absent.into_iter().partition(|c| map_type(&c.data_type) != Mapped::Skip);
+                    let (new, untyped): (Vec<&Column>, Vec<&Column>) = absent.into_iter().partition(|c| lists.draftable(c));
                     if !untyped.is_empty() && !opts.new_columns && opts.columns.is_empty() {
                         let names: Vec<String> = untyped.iter().map(|c| format!("{} ({})", c.name, c.data_type)).collect();
                         println!("        {}: no 0sql type, so not a field: {}", rel(&e.path), names.join(", "));
@@ -1035,6 +1208,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
                     }
                     let mut entries = String::new();
                     let mut skipped = Vec::new();
+                    said.on_table = e.declared.iter().map(|(n, _)| n.to_lowercase()).collect();
                     for c in &chosen {
                         match field(c, t, &lists, &declared, &mut said) {
                             Ok(lines) => entries.push_str(&lines),
@@ -1075,7 +1249,7 @@ pub fn run(project_dir: Option<&Path>, opts: Options<'_>) -> Result<()> {
                     for want in opts.columns {
                         let Some(c) = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(want)) else { continue };
                         asked_seen.insert(want.to_lowercase());
-                        if map_type(&c.data_type) == Mapped::Skip {
+                        if !lists.draftable(c) {
                             asked_untyped.insert(want.to_lowercase(), c.data_type.clone());
                         } else {
                             asked_added.insert(want.to_lowercase());
