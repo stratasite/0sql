@@ -1,79 +1,54 @@
 //! Rewrites inside user SQL fragments: qualifying column references with a
 //! table alias, and substituting `[Entity]@m` references.
 
-use regex::Regex;
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
 use zsql_dialect::Dialect;
+use zsql_spec::expr::{not_column_positions, tokenize, TokenKind};
 
 pub use zsql_spec::expr::{literal_pattern, quote_pair};
 
 /// Rails `ExpressionParser.qualify`: every column reference in `sql` gets the
-/// table alias. Each column is applied once and the pass is idempotent, so a
-/// column repeated in the list is harmless.
-pub fn qualify(sql: &str, columns: &[String], dialect: &Dialect, table_alias: &str) -> String {
-    let mut seen: Vec<&str> = Vec::new();
-    let mut acc = sql.to_string();
-    for col in columns {
-        if seen.contains(&col.as_str()) {
-            continue;
-        }
-        seen.push(col);
-        acc = column_gsub(&acc, col, dialect, table_alias);
-    }
-    acc
-}
-
-/// Rails `ExpressionParser.column_gsub`: qualifies one column reference with
-/// `table_alias`, walking the SQL token by token so that
+/// table alias, in one pass over the tokens the expression parser reads, so
+/// the two agree on what is a column:
 /// - a quoted identifier is one opaque unit, matched whole and case-sensitively,
 ///   and its interior is never touched (`"Enrollment (K-12)"` stays intact);
 /// - a bare word matches case-insensitively, but never when it is a function
-///   call (`date(...)` beside a `Date` column) or already qualified (`T0.date`);
-/// - string literals pass through untouched.
-pub fn column_gsub(sql: &str, col: &str, dialect: &Dialect, table_alias: &str) -> String {
-    let (open, close) = quote_pair(dialect.get("quote").and_then(|v| v.as_str()).unwrap_or(""));
-    let qualified = format!("{}.{}", table_alias, dialect.quote(col).unwrap_or_else(|_| format!("\"{col}\"")));
-    let re = token_regex(&open, &close);
-    let mut out = String::with_capacity(sql.len());
+///   call (`date(...)` beside a `Date` column), already qualified (`T0.date`),
+///   a type (`cast(x as HyperLogLog)`, `x::hll`), part of a dotted function
+///   name (`HLL_COUNT.MERGE(`) or a lambda's parameter (`t -> t > 0`);
+/// - string literals and comments pass through untouched.
+///
+/// Idempotent, so a column repeated in the list, or a second pass, is harmless.
+pub fn qualify(sql: &str, columns: &[String], dialect: &Dialect, table_alias: &str) -> String {
+    let tokens = tokenize(sql, dialect.get("quote").and_then(|v| v.as_str()).unwrap_or(""));
+    let not_column = not_column_positions(&tokens);
+    let mut out = String::with_capacity(sql.len() + 16);
     let mut last = 0;
-    for caps in re.captures_iter(sql) {
-        let m = caps.get(0).unwrap();
-        out.push_str(&sql[last..m.start()]);
-        last = m.end();
-        let after_dot = sql[..m.start()].ends_with('.');
-        let replacement = if after_dot {
-            None
-        } else if let Some(ident) = caps.name("ident") {
-            (ident.as_str() == col).then_some(&qualified)
-        } else if let Some(word) = caps.name("word") {
-            (caps.name("call").is_none() && word.as_str().eq_ignore_ascii_case(col)).then_some(&qualified)
-        } else {
-            None
+    for (i, tok) in tokens.iter().enumerate() {
+        if not_column[i] {
+            continue;
+        }
+        let col = match &tok.kind {
+            TokenKind::QuotedIdent(ident) => columns.iter().find(|c| *c == ident),
+            TokenKind::Word(w) if !matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen)) => {
+                columns.iter().find(|c| c.eq_ignore_ascii_case(w))
+            }
+            _ => None,
         };
-        out.push_str(replacement.map(String::as_str).unwrap_or(m.as_str()));
+        if let Some(col) = col {
+            out.push_str(&sql[last..tok.start]);
+            out.push_str(table_alias);
+            out.push('.');
+            out.push_str(&dialect.quote(col).unwrap_or_else(|_| format!("\"{col}\"")));
+            last = tok.end;
+        }
     }
     out.push_str(&sql[last..]);
     out
 }
 
-/// One token at a time: a string literal, a quoted identifier, or a bare word
-/// (with a trailing paren captured when it is a call). One regex per quote
-/// pair, compiled once: the same few pairs serve every expression.
-fn token_regex(open: &str, close: &str) -> Arc<Regex> {
-    static CACHE: LazyLock<Mutex<HashMap<(String, String), Arc<Regex>>>> = LazyLock::new(Default::default);
-    let key = (open.to_string(), close.to_string());
-    if let Some(re) = CACHE.lock().unwrap().get(&key) {
-        return re.clone();
-    }
-    let (o, c) = (regex::escape(open), regex::escape(close));
-    let pattern = format!(
-        r"{lit}|\[[^\]]*\]|{o}(?P<ident>(?:[^{c}]|{c}{c})+){c}|(?P<word>\b[a-zA-Z_][a-zA-Z0-9_]*\b)(?P<call>\s*\()?",
-        lit = literal_pattern(open)
-    );
-    let re = Arc::new(Regex::new(&pattern).expect("token regex"));
-    CACHE.lock().unwrap().insert(key, re.clone());
-    re
+/// Rails `ExpressionParser.column_gsub`: qualifies one column, as `qualify`.
+pub fn column_gsub(sql: &str, col: &str, dialect: &Dialect, table_alias: &str) -> String {
+    qualify(sql, &[col.to_string()], dialect, table_alias)
 }
 
 /// Rails `ExpressionParser.entity_gsub`: `[Name]`, `[Name]@m`, `[Name]@d`
@@ -678,6 +653,38 @@ mod tests {
         assert_eq!(entity_gsub("[Other]@d + [Net Paid]", "Net Paid", "X"), "[Other]@d + X");
         assert_eq!(entity_gsub("no refs here", "Net Paid", "X"), "no refs here");
         assert_eq!(entity_gsub("[Net Paid]@M@d", "Net Paid", "X"), "X@d");
+    }
+
+    #[test]
+    fn types_dotted_calls_and_lambdas_are_left_alone() {
+        let b = zsql_dialect::Dialects::builtin();
+        let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let trino = b.get("trino").unwrap();
+        assert_eq!(
+            qualify("cardinality(merge(cast(users as HyperLogLog)))", &cols(&["users"]), &trino, "T0"),
+            "cardinality(merge(cast(T0.\"users\" as HyperLogLog)))"
+        );
+        // A real column named like a lambda parameter or a struct field is
+        // qualified where it is a column, and only there.
+        assert_eq!(
+            qualify("sum(cardinality(filter(tags, t -> t <> 'x')) + t)", &cols(&["tags", "t"]), &trino, "T0"),
+            "sum(cardinality(filter(T0.\"tags\", t -> t <> 'x')) + T0.\"t\")"
+        );
+        assert_eq!(
+            qualify("sum(cast(r as row(a bigint)).a + a)", &cols(&["r", "a"]), &trino, "T0"),
+            "sum(cast(T0.\"r\" as row(a bigint)).a + T0.\"a\")"
+        );
+        let bq = b.get("bigquery").unwrap();
+        assert_eq!(qualify("HLL_COUNT.MERGE(users)", &cols(&["users"]), &bq, "T0"), "HLL_COUNT.MERGE(T0.`users`)");
+        // Even when a column shares the dotted name's first part.
+        assert_eq!(qualify("SAFE.DIVIDE(sum(safe), 2)", &cols(&["safe"]), &bq, "T0"), "SAFE.DIVIDE(sum(T0.`safe`), 2)");
+        let pg = b.get("postgres").unwrap();
+        assert_eq!(
+            qualify("hll_cardinality(hll_union_agg(users::hll))", &cols(&["users", "hll"]), &pg, "T0"),
+            "hll_cardinality(hll_union_agg(T0.\"users\"::hll))"
+        );
+        // A comment is not SQL to qualify.
+        assert_eq!(qualify("sum(a) -- a total", &cols(&["a"]), &pg, "T0"), "sum(T0.\"a\") -- a total");
     }
 
     #[test]
