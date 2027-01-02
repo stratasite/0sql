@@ -8,6 +8,15 @@
 //! Read-only is DuckDB's, not only the guard's: the file is opened in
 //! `READ_ONLY` mode, so a write fails inside the engine. A statement
 //! past the timeout is interrupted through the engine's own handle.
+//!
+//! The extensions are the ones built in (ICU, JSON, Parquet), and no
+//! other: nothing is downloaded or loaded at query time, whatever a
+//! statement asks. DuckDB fetches and loads an extension itself the first
+//! time a statement needs one, which bound `strftime(current_date, ...)`
+//! wrongly while ICU was loading and crashed the server when queries
+//! loaded it at once. So autoloading and autoinstalling are off, `LOAD`
+//! and `INSTALL` find no directory and no repository, and the settings
+//! are locked so no statement turns any of it back on.
 
 use crate::{Access, Batches, Connection, Error, Result, Rows, Sink, Source};
 use std::path::PathBuf;
@@ -49,6 +58,30 @@ extern "C" {
 #[used]
 static KEEP_STATIC_EXTENSIONS: unsafe extern "C" fn() -> i32 = duckdb_register_static_extensions;
 
+/// Where DuckDB looks for extensions to load and fetch: under `/dev/null`,
+/// which is never a directory.
+const NO_EXTENSIONS: &str = "/dev/null/zsql-duckdb-extensions";
+
+/// DuckDB's refusal of a statement that needs an extension this build
+/// leaves out, in zsql's words: its own advice (`INSTALL`, `LOAD`,
+/// turning autoloading on) is what zsql does not allow.
+fn extension_refusal(why: &str) -> Option<String> {
+    let lower = why.to_lowercase();
+    let named = |after: &str| {
+        let at = lower.find(after)? + after.len();
+        let name: String =
+            lower[at..].trim_start_matches(['"', '\'', ' ']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        (!name.is_empty()).then_some(name)
+    };
+    let extension = named("but it exists in the ")
+        .or_else(|| lower.contains("extension").then(|| named("install ")).flatten())
+        .or_else(|| lower.contains("extension").then(|| named("load ")).flatten())
+        .or_else(|| named("extension \""))?;
+    Some(format!(
+        "this needs DuckDB's {extension} extension, which zsql does not include; zsql installs and loads no extension at query time (built in: icu, json, parquet)"
+    ))
+}
+
 pub struct DuckDb {
     conn: duckdb::Connection,
     uid: String,
@@ -62,12 +95,21 @@ impl DuckDb {
         if !file.exists() {
             return Err(Error::Connect(conn.uid.clone(), format!("{} does not exist", file.display())));
         }
+        let refused = |e: duckdb::Error| Error::Connect(conn.uid.clone(), e.to_string());
         let config = duckdb::Config::default()
             // A writable open takes the file from every other process,
             // so it is only for a caller that means to write.
             .access_mode(if conn.access == Access::Writable { duckdb::AccessMode::ReadWrite } else { duckdb::AccessMode::ReadOnly })
-            .map_err(|e| Error::Connect(conn.uid.clone(), e.to_string()))?;
-        let db = duckdb::Connection::open_with_flags(&file, config).map_err(|e| Error::Connect(conn.uid.clone(), e.to_string()))?;
+            .and_then(|c| c.enable_autoload_extension(false))
+            .and_then(|c| c.with("autoinstall_known_extensions", "false"))
+            // Under a path that can never be a directory: nothing to LOAD,
+            // nowhere to INSTALL to, and no repository to fetch from.
+            .and_then(|c| c.with("extension_directory", NO_EXTENSIONS))
+            .and_then(|c| c.with("custom_extension_repository", NO_EXTENSIONS))
+            .and_then(|c| c.with("autoinstall_extension_repository", NO_EXTENSIONS))
+            .map_err(refused)?;
+        let db = duckdb::Connection::open_with_flags(&file, config).map_err(refused)?;
+        db.execute_batch("SET lock_configuration = true").map_err(refused)?;
         Ok(DuckDb { conn: db, uid: conn.uid.clone(), timeout: conn.timeout(), access: conn.access })
     }
 }
@@ -90,7 +132,10 @@ impl DuckDb {
     ) -> Result<T> {
         self.access.check(sql)?;
         let uid = self.uid.clone();
-        let fail = |e: duckdb::Error| Error::Query(uid.clone(), e.to_string());
+        let fail = |e: duckdb::Error| {
+            let why = e.to_string();
+            Error::Query(uid.clone(), extension_refusal(&why).unwrap_or(why))
+        };
         // The timeout: a watcher interrupts the engine, which then answers
         // the statement with an error naming the interrupt.
         let handle = self.conn.interrupt_handle();
