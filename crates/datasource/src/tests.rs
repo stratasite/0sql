@@ -2512,6 +2512,40 @@ fn duckdb_has_icu_before_the_first_statement_of_every_open() {
     }
 }
 
+/// What is built in answers, and nothing else is fetched or loaded: a
+/// statement needing another extension is refused in zsql's words, and
+/// no statement, even unchecked, installs, loads or re-enables one.
+#[test]
+fn duckdb_uses_its_built_in_extensions_and_fetches_no_other() {
+    let path = duckdb_file("duckdb-extensions");
+    let conn = Connection { uid: "local".into(), adapter: "duckdb".into(), file: Some(path), ..Default::default() };
+    let mut src = open(&conn, Secrets::default()).unwrap();
+    let loaded = src.query("SELECT extension_name, install_mode FROM duckdb_extensions() WHERE loaded ORDER BY 1", 100).unwrap();
+    for name in ["icu", "json", "parquet"] {
+        let row = loaded.rows.iter().find(|r| r[0].as_deref() == Some(name)).unwrap_or_else(|| panic!("{name} loaded: {loaded:?}"));
+        assert_eq!(row[1].as_deref(), Some("STATICALLY_LINKED"), "{name}");
+    }
+    assert!(loaded.rows.iter().all(|r| r[1].as_deref() == Some("STATICALLY_LINKED")), "only what is built in: {loaded:?}");
+    assert_eq!(src.query("SELECT json_extract('{\"a\": 7}', '$.a') AS a", 1).unwrap().rows[0][0].as_deref(), Some("7"));
+
+    let err = src.query("SELECT ST_Point(1, 2) AS p", 1).unwrap_err().to_string();
+    assert!(err.contains("spatial extension, which zsql does not include"), "{err}");
+    assert!(!err.contains("INSTALL"), "DuckDB's advice is not passed on: {err}");
+
+    let mut unchecked = open(&Connection { access: Access::Unchecked, ..conn.clone() }, Secrets::default()).unwrap();
+    for sql in ["INSTALL spatial", "LOAD spatial", "SET autoinstall_known_extensions = true", "SET autoload_known_extensions = true"] {
+        let err = unchecked.query(sql, 1).err().unwrap_or_else(|| panic!("{sql} ran")).to_string();
+        assert!(!err.is_empty(), "{sql}");
+    }
+    let settings = unchecked
+        .query(
+            "SELECT current_setting('autoload_known_extensions'), current_setting('autoinstall_known_extensions'), current_setting('lock_configuration')",
+            1,
+        )
+        .unwrap();
+    assert_eq!(settings.rows[0], vec![Some("false".to_string()), Some("false".to_string()), Some("true".to_string())]);
+}
+
 #[test]
 fn duckdb_interrupts_a_statement_past_the_timeout() {
     let path = duckdb_file("duckdb-interrupt");
