@@ -41,3 +41,16 @@ null_if_zero: "NULLIF(@exp, 0)"
 
 # array operations
 supports_array_functions: false
+
+# Stored sketches (0sql). HLL_COMBINE is the aggregate; HLL_CARDINALITY
+# reads one sketch.
+mergeable_types:
+  - type: "hllsketch"
+    kind: distinct
+    read: "HLL_CARDINALITY(HLL_COMBINE(@exp))"
+    what: "an HLL sketch"
+
+extra_aggregate_functions:
+  - hll
+  - hll_combine
+  - hll_create_sketch

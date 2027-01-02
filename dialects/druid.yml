@@ -60,3 +60,34 @@ final_pass_measure_join_type: "full" # inner left right etc
 apply_advanced_filtering_on_array_projections: true # druid needs a having clause or un-nesting
 greedy_apply_date_filters: false
 cross_universe_measure_filtering_strategy: "both" # both, final, intermediate
+
+# Stored sketches (0sql). `type` is the catalog's data type; `read` merges
+# the rows a query groups and reads the answer. Druid refuses a bare
+# APPROX_COUNT_DISTINCT or COUNT(DISTINCT) over these: the function must
+# match the sketch.
+mergeable_types:
+  - type: "COMPLEX<HLLSketch>"
+    kind: distinct
+    read: "APPROX_COUNT_DISTINCT_DS_HLL(@exp)"
+    what: "an HLL sketch"
+  - type: "COMPLEX<thetaSketch>"
+    kind: distinct
+    read: "APPROX_COUNT_DISTINCT_DS_THETA(@exp)"
+    what: "a Theta sketch"
+  - type: "COMPLEX<hyperUnique>"
+    kind: distinct
+    read: "APPROX_COUNT_DISTINCT_BUILTIN(@exp)"
+    what: "a hyperUnique sketch"
+  - type: "COMPLEX<quantilesDoublesSketch>"
+    kind: quantile
+    read: "APPROX_QUANTILE_DS(@exp, @level)"
+    what: "a quantiles sketch"
+
+extra_aggregate_functions:
+  - approx_count_distinct_ds_hll
+  - approx_count_distinct_ds_theta
+  - approx_count_distinct_builtin
+  - approx_quantile_ds
+  - ds_hll
+  - ds_theta
+  - ds_quantiles_sketch

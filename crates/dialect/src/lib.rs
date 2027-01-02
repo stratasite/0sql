@@ -7,7 +7,9 @@
 //! renders the pieces the planner itself emits.
 
 mod limit;
+mod mergeable;
 pub use limit::Limited;
+pub use mergeable::{MergeKind, Mergeable};
 
 use serde_yaml::Value;
 use std::collections::BTreeMap;
@@ -398,6 +400,17 @@ impl Dialect {
             }
         }
         out
+    }
+
+    /// What a column of `data_type` stores when it is a sketch or an
+    /// aggregate state, and how to read it; `None` for an ordinary value.
+    /// A type that says nothing (bytes) is never one here: that takes a
+    /// probe of the data.
+    pub fn mergeable(&self, data_type: &str) -> Option<Mergeable> {
+        if let Some(m) = self.settings.get("mergeable_types").and_then(|rows| mergeable::from_types(rows, data_type)) {
+            return Some(m);
+        }
+        mergeable::from_states(self.settings.get("aggregate_function_states"), self.settings.get("simple_aggregate_functions"), data_type)
     }
 
     pub fn supports_cte(&self) -> bool {

@@ -710,3 +710,109 @@ fn a_model_is_only_redrafted_when_asked() {
     assert!(ok && out.contains("1 tables"), "{out}");
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
+
+/// A catalog as a warehouse read writes it, with one table of the given
+/// columns: (name, data type).
+fn catalog(project: &Path, ds: &str, adapter: &str, schema: &str, table: &str, columns: &[(&str, &str)]) {
+    let cols: Vec<serde_json::Value> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, (n, t))| serde_json::json!({"name": n, "data_type": t, "nullable": true, "position": i + 1}))
+        .collect();
+    let cat = serde_json::json!({
+        "datasource": ds, "adapter": adapter, "read_at": "2027-01-02T00:00:00Z", "read_by": "test",
+        "scopes": [{"schema": schema, "read_at": "2027-01-02T00:00:00Z"}],
+        "tables": [{"schema": schema, "name": table, "kind": "table", "rows": 100, "columns": cols}],
+    });
+    std::fs::create_dir_all(project.join("catalog")).unwrap();
+    std::fs::write(project.join(format!("catalog/{ds}.json")), serde_json::to_string_pretty(&cat).unwrap()).unwrap();
+}
+
+/// Sketch and state columns, with the types Druid 33 and ClickHouse 26.12
+/// report, become the measures they exist for: never skipped, never a
+/// dimension, two sketches of one thing under two names, and a quantile
+/// as its median and 95th percentile. The loader takes the draft and the
+/// planner reads the SQL unchanged.
+#[test]
+fn sketch_and_state_columns_become_their_measures() {
+    let (home, project) = scratch("sketches");
+    assert!(run(zsql(&home, &project).args(["init", "--name", "Sketches", "--uid", "sketches"])).0);
+    std::fs::write(project.join("datasources.yml"), "dr:\n  adapter: druid\n  tier: hot\nch:\n  adapter: clickhouse\n  tier: hot\n")
+        .unwrap();
+    catalog(
+        &project,
+        "dr",
+        "druid",
+        "druid",
+        "daily_users",
+        &[
+            ("__time", "TIMESTAMP"),
+            ("region_code", "VARCHAR"),
+            ("users_hll", "COMPLEX<HLLSketch>"),
+            ("users_theta", "COMPLEX<thetaSketch>"),
+            ("latency_q", "COMPLEX<quantilesDoublesSketch>"),
+        ],
+    );
+    catalog(
+        &project,
+        "ch",
+        "clickhouse",
+        "default",
+        "sk_daily",
+        &[
+            ("day", "Date"),
+            ("users", "AggregateFunction(1, uniq, String)"),
+            ("users_comb", "AggregateFunction(uniqCombined(17), String)"),
+            ("lat", "AggregateFunction(quantileTDigest(0.5), Float64)"),
+            ("revenue", "SimpleAggregateFunction(sum, Float64)"),
+            ("last_seen", "SimpleAggregateFunction(anyLast, String)"),
+            ("hits", "AggregateFunction(count)"),
+            ("tags", "AggregateFunction(groupArray, String)"),
+        ],
+    );
+
+    let (ok, out) = run(zsql(&home, &project).args(["generate", "-d", "dr", "daily_users"]));
+    assert!(ok && !out.contains("skipped users_hll"), "{out}");
+    let dr = std::fs::read_to_string(project.join("models/druid/tbl.daily_users.yml")).unwrap();
+    for want in [
+        "name: Unique Users\n",
+        "sql: APPROX_COUNT_DISTINCT_DS_HLL(users_hll)",
+        "name: Unique Users Theta\n",
+        "sql: APPROX_COUNT_DISTINCT_DS_THETA(users_theta)",
+        "name: Median Latency\n",
+        "APPROX_QUANTILE_DS(latency_q, 0.5)",
+        "name: 95th Percentile Latency\n",
+        "APPROX_QUANTILE_DS(latency_q, 0.95)",
+        "# inferred: an HLL sketch, read as an approximate distinct count",
+    ] {
+        assert!(dr.contains(want), "{want}:\n{dr}");
+    }
+    assert!(!dr.contains("name: Users Hll"), "a sketch is never a dimension:\n{dr}");
+
+    let (ok, out) = run(zsql(&home, &project).args(["generate", "-d", "ch", "sk_daily"]));
+    assert!(ok, "{out}");
+    assert!(out.contains("skipped tags: AggregateFunction(groupArray, String) has no 0sql type"), "{out}");
+    let ch = std::fs::read_to_string(project.join("models/default/tbl.sk_daily.yml")).unwrap();
+    for want in [
+        "sql: uniqMerge(users)",
+        "sql: uniqCombinedMerge(17)(users_comb)",
+        "sql: quantileTDigestMerge(0.5)(lat)",
+        "sql: quantileTDigestMerge(0.95)(lat)",
+        "sql: sum(revenue)",
+        "name: Last Seen\n",
+        "sql: countMerge(hits)",
+    ] {
+        assert!(ch.contains(want), "{want}:\n{ch}");
+    }
+    let hits = ch.split("  - type: ").find(|f| f.contains("countMerge(hits)")).unwrap();
+    assert!(hits.contains("data_type: bigint"), "a count state is whole:\n{hits}");
+    let last = ch.split("  - type: ").find(|f| f.contains("name: Last Seen")).unwrap();
+    assert!(last.starts_with("dimension"), "a simple anyLast is a value to group by:\n{last}");
+
+    let (ok, out) = run(zsql(&home, &project).arg("check"));
+    assert!(ok && out.contains("2 tables"), "{out}");
+    let (ok, out) = run(zsql(&home, &project).args(["sql", "Region Code, Unique Users, Median Latency"]));
+    assert!(ok && out.contains("APPROX_COUNT_DISTINCT_DS_HLL(T0.\"users_hll\")"), "{out}");
+    let (ok, out) = run(zsql(&home, &project).args(["sql", "Day, Unique Users Comb"]));
+    assert!(ok && out.contains("uniqCombinedMerge(17)(T0.`users_comb`)"), "{out}");
+}
