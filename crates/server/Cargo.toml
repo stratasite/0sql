@@ -35,7 +35,7 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2
 zsql-shorthand.workspace = true
 # The engine is already linked through zsql-datasource; the probe tests
 # build a file with it the way a warehouse would hold one.
-duckdb = { version = "1.20000.0", features = ["bundled"] }
+duckdb = { version = "1.20000.0", features = ["bundled", "bundled-icu"] }
 regex = "1"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

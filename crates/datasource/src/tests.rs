@@ -2473,6 +2473,45 @@ fn duckdb_reads_its_file_renders_every_type_as_text_and_cannot_write_it() {
     assert!(err.contains("absent.duckdb") && err.contains("does not exist"), "{err}");
 }
 
+/// DuckDB 2 keeps `current_date` in its ICU extension. Loaded lazily, the
+/// way an extension left out of the build is, the statement that loads it
+/// is bound wrongly (`time_bucket(DATE, STRING_LITERAL)` for
+/// `strftime(current_date, ...)`), on every database zsql opens, since each
+/// query opens its own; and queries loading it at once ended the server
+/// with SIGSEGV. So ICU is built in: loaded before any statement, from
+/// the binary, never downloaded.
+#[test]
+fn duckdb_has_icu_before_the_first_statement_of_every_open() {
+    let path = duckdb_file("duckdb-icu");
+    {
+        let db = ::duckdb::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE VIEW by_day AS SELECT strftime(current_date + to_days(-id), '%Y%m%d') AS day FROM orders").unwrap();
+    }
+    let conn = Connection { uid: "local".into(), adapter: "duckdb".into(), file: Some(path), ..Default::default() };
+    let mut src = open(&conn, Secrets::default()).unwrap();
+    let year = src.query("SELECT strftime(current_date, '%Y') AS y", 1).expect("the first statement binds");
+    assert_eq!(year.rows[0][0].as_deref().map(str::len), Some(4));
+    let icu = src.query("SELECT install_mode FROM duckdb_extensions() WHERE extension_name = 'icu' AND loaded", 1).unwrap();
+    assert_eq!(icu.rows[0][0].as_deref(), Some("STATICALLY_LINKED"), "built in, not fetched");
+    drop(src);
+    // Fresh opens at once, each reading the view first.
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let conn = conn.clone();
+            std::thread::spawn(move || {
+                for _ in 0..5 {
+                    let mut src = open(&conn, Secrets::default()).unwrap();
+                    let n = src.query("SELECT count(*) AS n FROM by_day", 1).expect("the view binds");
+                    assert_eq!(n.rows[0][0].as_deref(), Some("3"));
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("no thread failed");
+    }
+}
+
 #[test]
 fn duckdb_interrupts_a_statement_past_the_timeout() {
     let path = duckdb_file("duckdb-interrupt");
