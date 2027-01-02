@@ -24,7 +24,7 @@ csv = "1"
 # configuration is locked, and nothing after reaches a file.
 # `appender-arrow` is Rust only; `parquet` builds DuckDB's Parquet
 # extension into the bundled library, so nothing is loaded at run time.
-duckdb = { version = "1.20000.0", features = ["bundled", "appender-arrow", "json", "parquet"] }
+duckdb = { version = "1.20000.0", features = ["bundled", "bundled-icu", "appender-arrow", "json", "parquet"] }
 # Snapshots and materializations are Parquet files: zstd, a page index.
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 arrow-array = "60"

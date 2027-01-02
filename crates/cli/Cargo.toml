@@ -56,4 +56,4 @@ zsql-project.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
 # The engine is already linked through zsql-datasource; the tests build a
 # file with it the way a warehouse would hold one.
-duckdb = { version = "1.20000.0", features = ["bundled"] }
+duckdb = { version = "1.20000.0", features = ["bundled", "bundled-icu"] }
